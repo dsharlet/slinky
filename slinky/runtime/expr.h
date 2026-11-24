@@ -97,11 +97,6 @@ enum class expr_node_type {
 enum class intrinsic {
   none,
 
-  // Some mathematical constants are expressed as calls to functions with no arguments.
-  negative_infinity,
-  positive_infinity,
-  indeterminate,
-
   // Common arithmetic functions.
   abs,
 
@@ -229,6 +224,14 @@ public:
 
 // `expr` is an owner of a reference counted pointer to a `base_expr_node`.
 // Operations that appear to mutate these objects are actually just reassigning this reference counted pointer.
+//
+// Every defined value `expr` denotes a finite `index_t`; value expression nodes never hold undefined operands.
+// An undefined `expr()` (`!defined()`) cannot be evaluated at runtime and is used in three contexts:
+//  - Optional statement/call slots (e.g. `loop::step`, `dim_expr::stride`, `buffer_at` coords), meaning "omitted".
+//  - `interval_expr` endpoints, meaning "unbounded" (-infinity for `min`, +infinity for `max`).
+//  - Expression constructors and `simplify()`, where it denotes an unknown finite `index_t`: operations whose result
+//    is invariant over all finite values (e.g. `0 * x`, `x / 0`, `false && x`, `select(c, x, x)`) fold to that
+//    result, while all other operations propagate `expr()`.
 class expr {
   ref_count<const base_expr_node> n_;
 
@@ -316,6 +319,7 @@ expr max(span<expr> x);
 SLINKY_INLINE constexpr bool should_commute(expr_node_type a, expr_node_type b) { return a > b; }
 inline bool should_commute(const expr& a, const expr& b) { return should_commute(a.type(), b.type()); }
 
+// An inclusive interval [min, max]. An undefined `min` or `max` denotes an unbounded endpoint (-infinity / +infinity).
 struct interval_expr {
   expr min, max;
 
@@ -326,14 +330,11 @@ struct interval_expr {
   bool same_as(const interval_expr& r) const { return min.same_as(r.min) && max.same_as(r.max); }
 
   bool is_point() const { return min.defined() && min.same_as(max); }
-  bool is_point(expr_ref x) const { return min.same_as(x) && max.same_as(x); }
+  bool is_point(expr_ref x) const { return x.defined() && min.same_as(x) && max.same_as(x); }
 
   expr_ref as_point() const { return is_point() ? expr_ref(min) : expr_ref(nullptr); }
 
   static const interval_expr& all();
-  static const interval_expr& none();
-  // An interval_expr x such that x | y == y
-  static const interval_expr& union_identity();
   // An interval_expr x such that x & y == y
   static const interval_expr& intersection_identity();
 
@@ -702,17 +703,7 @@ SLINKY_INLINE const call* as_intrinsic(expr_ref x, intrinsic fn) {
   return c && c->intrinsic == fn ? c : nullptr;
 }
 
-SLINKY_INLINE bool is_positive_infinity(expr_ref x) { return as_intrinsic(x, intrinsic::positive_infinity); }
-SLINKY_INLINE bool is_negative_infinity(expr_ref x) { return as_intrinsic(x, intrinsic::negative_infinity); }
-SLINKY_INLINE bool is_indeterminate(expr_ref x) { return as_intrinsic(x, intrinsic::indeterminate); }
-SLINKY_INLINE int is_infinity(expr_ref x) {
-  if (is_positive_infinity(x)) return 1;
-  if (is_negative_infinity(x)) return -1;
-  return 0;
-}
 bool is_finite(expr_ref x);
-// Returns true if `x` contains an infinity or indeterminate anywhere in its tree.
-bool contains_non_finite(expr_ref x);
 
 SLINKY_INLINE index_t boolean(index_t x) { return x != 0 ? 1 : 0; }
 expr boolean(expr x);
@@ -730,12 +721,6 @@ inline constexpr bool is_boolean_node(expr_node_type t) {
   default: return false;
   }
 }
-
-// Get an expression representing non-numerical constants.
-const expr& positive_infinity();
-const expr& negative_infinity();
-const expr& infinity(int sign = 1);
-const expr& indeterminate();
 
 bool is_positive(expr_ref x);
 bool is_non_negative(expr_ref x);
