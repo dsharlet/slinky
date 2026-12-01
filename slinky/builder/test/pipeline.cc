@@ -1661,4 +1661,445 @@ TEST(add_slices, pipeline) {
   ASSERT_EQ(eval_ctx.heap.allocs.size(), 0);
 }
 
+namespace {
+
+struct output_bounds_options {
+  bool internal_output = false;
+  bool accumulate = false;
+  int in_x_offset = 0;
+  std::function<bool(index_t, index_t)> include_xi = [](index_t xi, index_t yi) { return xi <= yi; };
+  std::function<void(const buffer<int>&, const raw_buffer&)> check_call;
+};
+
+// Common 2-stage reduction pipeline for `func::output::bounds` tests:
+// `intm(x, y) = in(x + in_x_offset, y) + 1`, followed by a reduction over `r(x)`
+// into `red_out(y)` (equal to `out` unless `internal_output` is true, in which
+// case `scale` multiplies `red_out` by 2 into `out`).
+struct output_bounds_fixture {
+  node_context ctx;
+  buffer_expr_ptr in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  buffer_expr_ptr intm = buffer_expr::make(ctx, "intm", 2, sizeof(int));
+  buffer_expr_ptr out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+  buffer_expr_ptr red_out;
+  buffer_expr_ptr r = buffer_expr::make(ctx, "r", 1, 0);
+  var x{ctx, "x"};
+  var y{ctx, "y"};
+  std::atomic<index_t> produced{0};
+  func add;
+  func sum;
+  std::optional<func> scale;
+
+  void init(interval_expr r_bounds, output_bounds_options opts = {}) {
+    red_out = opts.internal_output ? buffer_expr::make(ctx, "red_out", 1, sizeof(int)) : out;
+    r->dim(0).bounds = in->dim(0).bounds;
+    r->dim(0).stride = 0;
+
+    int in_x_offset = opts.in_x_offset;
+    add = func::make(
+        [this, in_x_offset](const buffer<const int>& src, const buffer<int>& dst) -> index_t {
+          produced += dst.elem_count();
+          if (in_x_offset == 0) return add_1<int>(src, dst);
+          for (index_t yi = dst.dim(1).begin(); yi < dst.dim(1).end(); ++yi) {
+            for (index_t xi = dst.dim(0).begin(); xi < dst.dim(0).end(); ++xi) {
+              dst(xi, yi) = src(xi + in_x_offset, yi) + 1;
+            }
+          }
+          return 0;
+        },
+        {{in, {point(x + in_x_offset), point(y)}}}, {{intm, {x, y}}}, call_stmt::attributes{.name = "add"});
+
+    bool accumulate = opts.accumulate;
+    auto include_xi = std::move(opts.include_xi);
+    auto check_call = std::move(opts.check_call);
+    sum = func::make(
+        [accumulate, include_xi = std::move(include_xi), check_call = std::move(check_call)](
+            const buffer<const int>& src, const buffer<int>& dst, const raw_buffer& rx) -> index_t {
+          if (check_call) check_call(dst, rx);
+          for (index_t yi = dst.dim(0).begin(); yi < dst.dim(0).end(); ++yi) {
+            int acc = 0;
+            for (index_t xi = rx.dim(0).begin(); xi < rx.dim(0).end(); ++xi) {
+              if (include_xi(xi, yi)) acc += src(xi, yi);
+            }
+            if (accumulate) {
+              dst(yi) += acc;
+            } else {
+              dst(yi) = acc;
+            }
+          }
+          return 0;
+        },
+        {{intm, {point(x), point(y)}}}, {{red_out, {y}}, {r, {x}, {std::move(r_bounds)}}},
+        call_stmt::attributes{.name = "sum"});
+
+    if (opts.internal_output) {
+      scale = func::make(multiply_2<int>, {{red_out, {point(y)}}}, {{out, {y}}},
+          call_stmt::attributes{.name = "scale"});
+    }
+  }
+
+  std::pair<buffer<int, 2>, buffer<int, 1>> run(pipeline& p, int W, int H, bool zero_init_out = false) {
+    buffer<int, 2> in_buf({W, H});
+    init_random(in_buf);
+    buffer<int, 1> out_buf({H});
+    out_buf.allocate();
+    if (zero_init_out) std::fill_n(&out_buf(0), H, 0);
+    const raw_buffer* inputs[] = {&in_buf};
+    const raw_buffer* outputs[] = {&out_buf};
+    test_context eval_ctx;
+    EXPECT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+    return {std::move(in_buf), std::move(out_buf)};
+  }
+};
+
+}  // namespace
+
+class triangular_sum : public testing::TestWithParam<std::tuple<int, int>> {};
+
+INSTANTIATE_TEST_SUITE_P(split_mode, triangular_sum, testing::Combine(loop_modes, testing::Range(0, 4)),
+    test_params_to_string<triangular_sum::ParamType>);
+
+// Computes out(y) = sum_{0 <= x <= y} (in(x, y) + 1) using `func::output::bounds`
+// on a 0-elem-size reduction-domain output so the upstream producer skips elements
+// outside the triangle.
+TEST_P(triangular_sum, pipeline) {
+  int max_workers = std::get<0>(GetParam());
+  int split_y = std::get<1>(GetParam());
+
+  output_bounds_fixture f;
+  f.init({expr(), f.y});
+  if (split_y > 0) {
+    f.sum.loops({{f.y, split_y, max_workers}});
+  }
+
+  pipeline p = build_pipeline(f.ctx, {f.in}, {f.out});
+  const int W = 20;
+  const int H = 16;
+  auto [in_buf, out_buf] = f.run(p, W, H);
+
+  for (int yi = 0; yi < H; ++yi) {
+    int expected = 0;
+    for (int xi = 0; xi <= std::min(yi, W - 1); ++xi) {
+      expected += in_buf(xi, yi) + 1;
+    }
+    ASSERT_EQ(out_buf(yi), expected) << "y=" << yi;
+  }
+
+  const int step = split_y > 0 ? split_y : H;
+  index_t expected_produced = 0;
+  for (int y0 = 0; y0 < H; y0 += step) {
+    const int tile_h = std::min(step, H - y0);
+    const int x_end = std::min(W, y0 + tile_h);
+    expected_produced += tile_h * x_end;
+  }
+  EXPECT_EQ(f.produced.load(), expected_produced);
+}
+
+// Verifies `func::output::bounds` under explicit `loop_nest` schedules with both
+// loop orderings (`y` outside `x` and later output `x` outside earlier output `y`),
+// inner vs root intermediate storage, and parallel `y` loops.
+TEST(output_bounds, loop_order) {
+  constexpr int W = 16;
+  constexpr int H = 16;
+  constexpr int tile = 4;
+
+  for (bool x_outer : {false, true}) {
+    for (bool store_root : {false, true}) {
+      for (int y_workers : {loop::serial, loop::parallel}) {
+        output_bounds_fixture f;
+        f.init({expr(), f.y}, {.accumulate = true});
+
+        loop_nest loops;
+        loop_ref inner;
+        if (x_outer) {
+          loop_ref l_x = loops.add_loop(loops.root(), {f.r, f.x}, tile, loop::serial);
+          inner = loops.add_loop(l_x, {f.out, f.y}, tile, y_workers);
+        } else {
+          loop_ref l_y = loops.add_loop(loops.root(), {f.out, f.y}, tile, y_workers);
+          inner = loops.add_loop(l_y, {f.r, f.x}, tile, loop::serial);
+        }
+        loops.place(f.intm, inner);
+        loops.store(f.intm, store_root ? loops.root() : inner);
+
+        pipeline p = build_pipeline(f.ctx, {f.in}, {f.out}, loops);
+        auto [in_buf, out_buf] = f.run(p, W, H, /*zero_init_out=*/true);
+
+        for (int yi = 0; yi < H; ++yi) {
+          int expected = 0;
+          for (int xi = 0; xi <= yi; ++xi) {
+            expected += in_buf(xi, yi) + 1;
+          }
+          ASSERT_EQ(out_buf(yi), expected)
+              << "x_outer=" << x_outer << " store_root=" << store_root << " y_workers=" << y_workers << " y=" << yi;
+        }
+
+        // 4x4 grid of 4x4 tiles: only the 10 lower-triangular tiles (1 + 2 + 3 + 4)
+        // are non-empty, producing 10 * 16 = 160 elements (vs 256).
+        EXPECT_EQ(f.produced.load(), 160)
+            << "x_outer=" << x_outer << " store_root=" << store_root << " y_workers=" << y_workers;
+      }
+    }
+  }
+}
+
+// Verifies two-sided `func::output::bounds` (sliding window `[max(0, y - 3), y]`)
+// with both external and internal primary outputs.
+TEST(output_bounds, sliding_window_and_internal_output) {
+  constexpr int W = 16;
+  constexpr int H = 16;
+  constexpr int tile = 4;
+
+  for (bool internal_output : {false, true}) {
+    for (bool x_outer : {false, true}) {
+      // An internal primary output cannot be consumed inside a reduction loop over `x`.
+      if (internal_output && x_outer) continue;
+
+      output_bounds_fixture f;
+      f.init({max(0, f.y - 3), f.y}, {
+          .internal_output = internal_output,
+          .accumulate = x_outer,
+          .include_xi = [](index_t xi, index_t yi) { return xi <= yi && xi >= yi - 3; },
+      });
+
+      loop_nest loops;
+      if (x_outer) {
+        loop_ref l_x = loops.add_loop(loops.root(), {f.r, f.x}, tile, loop::serial);
+        loop_ref l_y = loops.add_loop(l_x, {f.out, f.y}, tile, loop::serial);
+        loops.place(f.intm, l_y);
+        loops.store(f.intm, l_y);
+      } else {
+        loop_ref l_y = loops.add_loop(loops.root(), {f.out, f.y}, tile, loop::serial);
+        loops.place(f.intm, l_y);
+        loops.store(f.intm, l_y);
+        if (internal_output) {
+          loops.place(f.red_out, l_y);
+          loops.store(f.red_out, l_y);
+        }
+      }
+
+      pipeline p = build_pipeline(f.ctx, {f.in}, {f.out}, loops);
+      auto [in_buf, out_buf] = f.run(p, W, H, /*zero_init_out=*/true);
+
+      const int mult = internal_output ? 2 : 1;
+      for (int yi = 0; yi < H; ++yi) {
+        int expected = 0;
+        for (int xi = std::max(0, yi - 3); xi <= yi; ++xi) {
+          expected += in_buf(xi, yi) + 1;
+        }
+        ASSERT_EQ(out_buf(yi), expected * mult)
+            << "internal_output=" << internal_output << " x_outer=" << x_outer << " y=" << yi;
+      }
+
+      // Tile 0 (y in [0,3]) demands x in [0,3] (4*4 = 16).
+      // Tiles 1..3 (y in [4t, 4t+3]) demand x in [4t-3, 4t+3] (7 cols, or clipped
+      // to 2 tiles of 4x4 -> 4*3 + 4*4 = 28 each -> 16 + 3*28 = 100).
+      EXPECT_EQ(f.produced.load(), 100) << "internal_output=" << internal_output << " x_outer=" << x_outer;
+    }
+  }
+}
+
+// Verifies that co-iterating an earlier output and a later output with
+// `func::output::bounds` in the same loop still applies the narrowed bounds.
+TEST(output_bounds, co_iterated_loop) {
+  constexpr int W = 16;
+  constexpr int H = 16;
+  constexpr int tile = 4;
+
+  output_bounds_fixture f;
+  f.init({expr(), f.y - 2}, {
+      .include_xi = [](index_t, index_t) { return true; },
+      .check_call = [](const buffer<int>& dst, const raw_buffer& rx) {
+        // Every call must observe the narrowed bound `rx.max <= dst.max - 2`.
+        EXPECT_LE(rx.dim(0).max(), dst.dim(0).max() - 2);
+      },
+  });
+
+  loop_nest loops;
+  loop_ref l = loops.add_loop(loops.root(), {{f.out, f.y}, {f.r, f.x}}, tile);
+  loops.place(f.intm, l);
+  loops.store(f.intm, l);
+
+  pipeline p = build_pipeline(f.ctx, {f.in}, {f.out}, loops);
+  auto [in_buf, out_buf] = f.run(p, W, H);
+
+  // For tile t (t = 0..3): out covers [4t, 4t+3], r is narrowed to [4t, 4t+1]
+  // (2 elements per tile -> 4 * 4 * 2 = 32 produced elements).
+  for (int t = 0; t < H / tile; ++t) {
+    for (int yi = t * tile; yi < (t + 1) * tile; ++yi) {
+      int expected = (in_buf(t * tile, yi) + 1) + (in_buf(t * tile + 1, yi) + 1);
+      ASSERT_EQ(out_buf(yi), expected) << "y=" << yi;
+    }
+  }
+  EXPECT_EQ(f.produced.load(), 32);
+}
+
+// Verifies that co-iterating a buffer with `func::output::bounds` still applies
+// the narrowed bounds even when that buffer is also already in `all_deps` (for
+// example, as an unallocated-in-loop input to a `func::make_copy`).
+TEST(output_bounds, co_iterated_loop_with_copy_input) {
+  constexpr int W = 16;
+  constexpr int H = 16;
+  constexpr int tile = 4;
+
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+  auto aux = buffer_expr::make(ctx, "aux", 1, sizeof(int));
+  auto aux_copy = buffer_expr::make(ctx, "aux_copy", 1, sizeof(int));
+  auto out2 = buffer_expr::make(ctx, "out2", 1, sizeof(int));
+  aux->dim(0).bounds = in->dim(0).bounds;
+
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  func producer = func::make(
+      [](const buffer<const int>& src, const buffer<int>& dst, const buffer<int>& aux_buf) -> index_t {
+        EXPECT_LE(aux_buf.dim(0).max(), dst.dim(0).max() - 2);
+        for (index_t xi = aux_buf.dim(0).begin(); xi < aux_buf.dim(0).end(); ++xi) {
+          aux_buf(xi) = static_cast<int>(xi * 10);
+        }
+        for (index_t yi = dst.dim(0).begin(); yi < dst.dim(0).end(); ++yi) {
+          int acc = 0;
+          for (index_t xi = aux_buf.dim(0).begin(); xi < aux_buf.dim(0).end(); ++xi) {
+            acc += src(xi, yi);
+          }
+          dst(yi) = acc;
+        }
+        return 0;
+      },
+      {{in, {point(x), point(y)}}}, {{out, {y}}, {aux, {x}, {{expr(), y - 2}}}},
+      call_stmt::attributes{.name = "producer"});
+
+  func copy_aux = func::make_copy({aux, {point(x)}}, {aux_copy, {x}});
+
+  func consumer = func::make(
+      [](const buffer<const int>& copied_aux, const buffer<int>& dst) -> index_t {
+        for (index_t yi = dst.dim(0).begin(); yi < dst.dim(0).end(); ++yi) {
+          dst(yi) = copied_aux((yi / tile) * tile);
+        }
+        return 0;
+      },
+      {{aux_copy, {point(align_down(y, tile))}}}, {{out2, {y}}}, call_stmt::attributes{.name = "consumer"});
+
+  loop_nest loops;
+  loop_ref l = loops.add_loop(loops.root(), {{out, y}, {aux, x}, {out2, y}}, tile);
+  loops.store(aux, loops.root());
+  loops.place(aux_copy, l);
+  loops.store(aux_copy, l);
+
+  pipeline p = build_pipeline(ctx, {in}, {out, out2}, loops);
+
+  buffer<int, 2> in_buf({W, H});
+  init_random(in_buf);
+  buffer<int, 1> out_buf({H});
+  buffer<int, 1> out2_buf({H});
+  out_buf.allocate();
+  out2_buf.allocate();
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf, &out2_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  for (int t = 0; t < H / tile; ++t) {
+    for (int yi = t * tile; yi < (t + 1) * tile; ++yi) {
+      ASSERT_EQ(out_buf(yi), in_buf(t * tile, yi) + in_buf(t * tile + 1, yi)) << "y=" << yi;
+      ASSERT_EQ(out2_buf(yi), (t * tile) * 10) << "y=" << yi;
+    }
+  }
+}
+
+// Verifies that when two internal sibling outputs share the same `store_at`
+// scope and lifetime and the later sibling's `func::output::bounds` references
+// the earlier sibling, `lay_out_allocations` places the earlier sibling's
+// allocation outside the later sibling's allocation.
+TEST(output_bounds, sibling_allocation_nesting) {
+  constexpr int W = 8;
+  constexpr int H = 8;
+
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto o0 = buffer_expr::make(ctx, "o0", 1, sizeof(int));
+  auto o1 = buffer_expr::make(ctx, "o1", 1, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+  o1->dim(0).bounds = in->dim(0).bounds;
+
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  func producer = func::make(
+      [](const buffer<const int>& src, const buffer<int>& b0, const buffer<int>& b1) -> index_t {
+        for (index_t yi = b0.dim(0).begin(); yi < b0.dim(0).end(); ++yi) {
+          b0(yi) = src(0, yi);
+        }
+        for (index_t xi = b1.dim(0).begin(); xi < b1.dim(0).end(); ++xi) {
+          b1(xi) = src(xi, 0);
+        }
+        return 0;
+      },
+      {{in, {point(x), point(y)}}}, {{o0, {y}}, {o1, {x}, {{expr(), y}}}},
+      call_stmt::attributes{.name = "producer"});
+
+  func consumer = func::make(
+      [](const buffer<const int>& b0, const buffer<const int>& b1, const buffer<int>& dst) -> index_t {
+        for (index_t yi = dst.dim(0).begin(); yi < dst.dim(0).end(); ++yi) {
+          dst(yi) = b0(yi) + b1(yi);
+        }
+        return 0;
+      },
+      {{o0, {point(y)}}, {o1, {point(y)}}}, {{out, {y}}}, call_stmt::attributes{.name = "consumer"});
+
+  pipeline p = build_pipeline(ctx, {in}, {out}, build_options{.no_alias_buffers = true});
+
+  class alloc_order_checker : public recursive_node_visitor {
+  public:
+    std::vector<var> alloc_order;
+    std::vector<var> producer_outputs;
+    void visit(const allocate* op) override {
+      alloc_order.push_back(op->sym);
+      recursive_node_visitor::visit(op);
+    }
+    void visit(const call_stmt* op) override {
+      if (op->attrs->name == "producer") {
+        producer_outputs.assign(op->outputs.begin(), op->outputs.end());
+      }
+      recursive_node_visitor::visit(op);
+    }
+  };
+  alloc_order_checker checker;
+  p.body.accept(&checker);
+  ASSERT_EQ(checker.alloc_order.size(), 2);
+  ASSERT_EQ(checker.producer_outputs.size(), 2);
+  EXPECT_EQ(checker.alloc_order[0], checker.producer_outputs[0]);
+  EXPECT_EQ(checker.alloc_order[1], checker.producer_outputs[1]);
+
+  buffer<int, 2> in_buf({W, H});
+  init_random(in_buf);
+  buffer<int, 1> out_buf({H});
+  out_buf.allocate();
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+  for (int yi = 0; yi < H; ++yi) {
+    ASSERT_EQ(out_buf(yi), in_buf(0, yi) + in_buf(yi, 0)) << "y=" << yi;
+  }
+}
+
+// Verifies that when `func::output::bounds` narrows a reduction domain to empty
+// over the entire pipeline, both `produce_allocation` and `add_input_checks`
+// (exercised via shifted `in(x - 1, y)` demanding `[-1, -2]`) pass without error.
+TEST(output_bounds, empty_bounds) {
+  output_bounds_fixture f;
+  // Strict lower triangle `x <= y - 1`: empty when H == 1 (y == 0 -> x in [0, -1],
+  // shifted input `in` demands x in [-1, -2], whose min < in.min (0)).
+  f.init({expr(), f.y - 1}, {
+      .in_x_offset = -1,
+      .include_xi = [](index_t xi, index_t yi) { return xi <= yi - 1; },
+  });
+
+  pipeline p = build_pipeline(f.ctx, {f.in}, {f.out});
+  auto [in_buf, out_buf] = f.run(p, /*W=*/4, /*H=*/1);
+  EXPECT_EQ(out_buf(0), 0);
+  EXPECT_EQ(f.produced.load(), 0);
+}
+
 }  // namespace slinky

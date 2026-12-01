@@ -362,10 +362,10 @@ function pipeline(__in, out) {
   {
     let _c = buffer_min(out, 0);
     let _d = buffer_max(out, 0);
-    check((buffer_min(__in, 0) <= _c));
-    check((_d <= buffer_max(__in, 0)));
-    check((buffer_min(__in, 1) <= buffer_min(out, 1)));
-    check((buffer_max(out, 1) <= buffer_max(__in, 1)));
+    check(((_d < _c) || (buffer_min(__in, 0) <= _c)));
+    check(((_d < _c) || (_d <= buffer_max(__in, 0))));
+    check(((buffer_max(out, 1) < buffer_min(out, 1)) || (buffer_min(__in, 1) <= buffer_min(out, 1))));
+    check(((buffer_max(out, 1) < buffer_min(out, 1)) || (buffer_max(out, 1) <= buffer_max(__in, 1))));
     { let _e = allocate('.e', 4, [
         {bounds:[buffer_min(out, 0), buffer_max(out, 0)], stride:NaN, fold_factor:NaN},
         {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:4}
