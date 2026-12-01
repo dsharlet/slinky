@@ -1743,19 +1743,40 @@ public:
   }
 
   void visit(const make_buffer* op) override {
-    expr base = mutate(op->base);
-    expr elem_size = mutate(op->elem_size);
-    std::vector<dim_expr> dims;
-    dims.reserve(op->dims.size());
-    for (const dim_expr& i : op->dims) {
-      dims.push_back({mutate(i.bounds), mutate(i.stride), mutate(i.fold_factor)});
+    struct mutated_make_buffer {
+      var sym;
+      expr base;
+      expr elem_size;
+      std::vector<dim_expr> dims;
+    };
+    std::vector<mutated_make_buffer> ops;
+    std::vector<scoped_value_in_symbol_map<var>> scopes;
+    stmt body;
+    for (const make_buffer* i = op; i; i = i->body.as<make_buffer>()) {
+      expr base = mutate(i->base);
+      expr elem_size = mutate(i->elem_size);
+      std::vector<dim_expr> dims;
+      dims.reserve(i->dims.size());
+      for (const dim_expr& d : i->dims) {
+        dims.push_back({mutate(d.bounds), mutate(d.stride), mutate(d.fold_factor)});
+      }
+      // We want to keep the name of allocates that shadow make_buffers, so rename the make_buffer instead.
+      // TODO: We should only do this if there is actually an allocate shadowing this buffer.
+      var sym = rename(i->sym);
+      scopes.push_back(set_value_in_scope(symbols, i->sym, sym));
+      ops.push_back({sym, std::move(base), std::move(elem_size), std::move(dims)});
+      body = i->body;
     }
-    // We want to keep the name of allocates that shadow make_buffers, so rename the make_buffer instead.
-    // TODO: We should only do this if there is actually an allocate shadowing this buffer.
-    var sym = rename(op->sym);
-    auto s = set_value_in_scope(symbols, op->sym, sym);
-    stmt body = mutate(op->body);
-    set_result(make_buffer::make(sym, std::move(base), std::move(elem_size), std::move(dims), std::move(body)));
+    body = mutate(body);
+    // Exit the scopes innermost first, because these buffers might shadow each other.
+    while (!scopes.empty()) {
+      scopes.pop_back();
+    }
+    for (auto i = ops.rbegin(); i != ops.rend(); ++i) {
+      body = make_buffer::make(
+          i->sym, std::move(i->base), std::move(i->elem_size), std::move(i->dims), std::move(body));
+    }
+    set_result(std::move(body));
   }
 
   using node_mutator::visit;
