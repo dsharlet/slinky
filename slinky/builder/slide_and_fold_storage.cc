@@ -416,39 +416,16 @@ public:
 
     expr loop_var = variable::make(loop.sym);
 
-    // Returns true if every dimension of `box` (except `skip_dim`) in the
-    // current loop iteration is covered by the previous iteration's bounds.
-    // Sliding along dimension `d` reuses elements in `prev[d] & cur[d]`, which
-    // is only sound when no other dimension (nor any sibling output of the same
-    // call) exposes elements that were not produced in the previous iteration.
-    // Drop `loop.sym`'s lower bound and alignment during this check because
-    // sliding (here or in a later stage of the same loop) may shift
-    // `loop.bounds.min` backwards for warmup iterations.
-    std::optional<interval_expr> loop_upper_only = expr_bounds[loop.sym];
-    if (loop_upper_only) {
-      loop_upper_only->min = expr();
-    }
-    auto box_covered_by_prev = [&](const box_expr& box, int skip_dim) -> bool {
-      auto set_loop_bounds =
-          set_value_in_scope(expr_bounds, loop.sym, loop_upper_only);
-      auto set_loop_alignment =
-          set_value_in_scope(expr_alignment, loop.sym, std::nullopt);
+    // Returns true if any dimension of `box` (except `skip_dim`) depends on
+    // `loop.sym`. Sliding along dimension `d` reuses elements in
+    // `prev[d] & cur[d]`, which is only sound when no other dimension (nor any
+    // sibling output of the same call) varies with `loop.sym`.
+    auto box_depends_on_loop = [&](const box_expr& box, int skip_dim) -> bool {
       for (int other = 0; other < static_cast<int>(box.size()); ++other) {
         if (other == skip_dim) continue;
-        interval_expr cur = box[other];
-        if (!depends_on(cur, loop.sym).any()) continue;
-        cur = simplify(cur, expr_bounds, expr_alignment);
-        if (!depends_on(cur, loop.sym).any()) continue;
-        interval_expr prev = {
-            substitute(cur.min, loop.sym, loop_var - loop.step),
-            substitute(cur.max, loop.sym, loop_var - loop.step),
-        };
-        if (!prove_true(prev.min <= cur.min && cur.max <= prev.max, expr_bounds,
-                        expr_alignment)) {
-          return false;
-        }
+        if (depends_on(box[other], loop.sym).any()) return true;
       }
-      return true;
+      return false;
     };
 
     for (int d = 0; d < static_cast<int>(bounds->size()); ++d) {
@@ -485,14 +462,14 @@ public:
         continue;
       }
 
-      bool can_slide = box_covered_by_prev(*bounds, d);
+      bool can_slide = !box_depends_on_loop(*bounds, d);
       if (can_slide) {
         for (var sib : produced.siblings) {
           const bool sib_modified_in_body =
               std::find(produced.modified.begin(), produced.modified.end(),
                         sib) != produced.modified.end();
           if (sib_modified_in_body || !buffer_bounds[sib] ||
-              !box_covered_by_prev(*buffer_bounds[sib], -1)) {
+              box_depends_on_loop(*buffer_bounds[sib], -1)) {
             can_slide = false;
             break;
           }
