@@ -37,6 +37,7 @@ slinky_add_test(optimizations LINK slinky::builder slinky::runtime GTest::gmock)
 slinky_add_test(slide_and_fold_storage LINK slinky::builder slinky::runtime GTest::gmock)
 slinky_add_test(stencil LINK ${common})
 slinky_add_test(stencil_pipeline LINK ${common} slinky::base_test_util)
+slinky_add_test(functional_bounds LINK ${common} slinky::thread_pool_impl)
 slinky_add_test(rewrite LINK slinky::builder GTest::gmock)
 
 add_subdirectory(simplify)

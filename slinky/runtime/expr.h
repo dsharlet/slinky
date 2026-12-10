@@ -97,6 +97,12 @@ enum class expr_node_type {
 enum class intrinsic {
   none,
 
+  // Calls to a pure user-defined function whose arguments are passed as `(lo, hi)` pairs representing the interval
+  // `[lo, hi]` for each logical argument. `range_min` returns a lower bound and `range_max` returns an upper bound
+  // of the function over those intervals (and both return the exact value when `lo == hi` for every pair).
+  range_min,
+  range_max,
+
   // Common arithmetic functions.
   abs,
 
@@ -568,7 +574,8 @@ public:
   // If the call is an intrinsic operation, which intrinsic it is.
   slinky::intrinsic intrinsic;
 
-  // Implementation of the call as a user defined function. This function must be a pure function of the inputs.
+  // Implementation of the call as a user defined function. This function must be a pure function of the inputs. If the
+  // function depends on the contents of a buffer, the buffer should be one of the arguments.
   callable target;
 
   // Arguments to the function.

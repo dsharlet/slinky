@@ -256,6 +256,20 @@ cc_test(
 )
 
 cc_test(
+    name = "functional_bounds",
+    srcs = ["functional_bounds.cc"],
+    deps = [
+        ":util",
+        "//slinky/base",
+        "//slinky/base:thread_pool_impl",
+        "//slinky/builder",
+        "//slinky/runtime",
+        "@googletest//:gtest_main",
+    ],
+    size = "small",
+)
+
+cc_test(
     name = "rewrite",
     srcs = ["rewrite.cc"],
     deps = [
