@@ -405,7 +405,9 @@ SLINKY_NO_INLINE index_t eval_call(const call* op, eval_context& ctx) {
 
 SLINKY_INLINE index_t eval(const call* op, eval_context& ctx) {
   switch (op->intrinsic) {
-  case intrinsic::none: return eval_call(op, ctx);
+  case intrinsic::none:
+  case intrinsic::range_min:
+  case intrinsic::range_max: return eval_call(op, ctx);
 
   case intrinsic::abs: assert(op->args.size() == 1); return std::abs(eval(op->args[0], ctx));
 
@@ -543,6 +545,9 @@ SLINKY_NO_INLINE index_t eval_loop_parallel(const loop* op, index_t max_workers,
   interval bounds = eval(op->bounds, ctx);
   index_t step = eval(op->step, 1, ctx);
   assert(step != 0);
+  if (step > 0 && bounds.max < bounds.min) {
+    return 0;
+  }
   std::size_t n = ceil_div(bounds.max - bounds.min + 1, step);
 
   if (n == 0) {

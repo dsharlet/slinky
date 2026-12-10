@@ -1,4 +1,5 @@
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -500,6 +501,40 @@ interval_expr bounds_of(const call* op, std::vector<interval_expr> args) {
     } else {
       return {0, max_upper(abs_or_unbounded(op, args[0].min), abs_or_unbounded(op, args[0].max))};
     }
+  case intrinsic::range_min:
+  case intrinsic::range_max: {
+    assert(op->target);
+    assert(args.size() % 2 == 0);
+    bool all_points = true;
+    bool all_bounded = true;
+    bool changed = false;
+    std::vector<expr> range_args;
+    range_args.reserve(args.size());
+    for (std::size_t i = 0; i < args.size(); i += 2) {
+      const expr& lo = args[i].min;
+      const expr& hi = args[i + 1].max;
+      if (!lo.defined() || !hi.defined()) {
+        all_bounded = false;
+        break;
+      }
+      all_points = all_points && args[i].is_point() && args[i + 1].is_point();
+      changed =
+          changed || !lo.same_as(op->args[i]) || !hi.same_as(op->args[i + 1]);
+      range_args.push_back(lo);
+      range_args.push_back(hi);
+    }
+    if (!all_bounded) return interval_expr{};
+    if (all_points) {
+      return point(
+          changed ? call::make(op->intrinsic, op->target, std::move(range_args))
+                  : expr(op));
+    }
+    std::vector<expr> max_args = range_args;
+    return {
+        call::make(intrinsic::range_min, op->target, std::move(range_args)),
+        call::make(intrinsic::range_max, op->target, std::move(max_args)),
+    };
+  }
   default: return point(expr(op));
   }
 }
