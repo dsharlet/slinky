@@ -366,27 +366,31 @@ function pipeline(__in, out) {
       let _e = buffer_min(__in, 1);
       let _f = buffer_max(__in, 0);
       let _g = buffer_max(__in, 1);
-      { let _h = allocate('.h', 2, [
-          {bounds:[(buffer_min(out, 0) + -1), (buffer_max(out, 0) + 1)], stride:NaN, fold_factor:NaN},
-          {bounds:[(buffer_min(out, 1) + -1), (buffer_max(out, 1) + 1)], stride:NaN, fold_factor:NaN}
+      let _h = buffer_min(out, 0);
+      let _i = buffer_min(out, 1);
+      let _j = buffer_max(out, 0);
+      let _k = buffer_max(out, 1);
+      { let _l = allocate('.l', 2, [
+          {bounds:[(_h + -1), (_j + 1)], stride:NaN, fold_factor:NaN},
+          {bounds:[(_i + -1), (_k + 1)], stride:NaN, fold_factor:NaN}
         ]);
-        { let ___i = crop_buffer(_h, [
+        { let ___m = crop_buffer(_l, [
             [_d, _f],
             [_e, _g]
         ]); {
-          let _i = ___i;
+          let _m = ___m;
           consume(__in);
-          produce(_i);
+          produce(_m);
           __event_t++;
-          produce(_i);
-          produce(_h);
+          produce(_m);
+          produce(_l);
           produce(_c);
           __event_t++;
         }}
-        consume(_h);
+        consume(_l);
         produce(out);
         __event_t++;
-        free(_h);
+        free(_l);
       }
     }
   }

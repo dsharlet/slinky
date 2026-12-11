@@ -7,7 +7,6 @@ slinky_add_library(builder
         simplify.cc
         simplify_bounds.cc
         simplify_exprs.cc
-        slide_and_fold_storage.cc
         substitute.cc
     HEADERS
         node_mutator.h
@@ -16,7 +15,6 @@ slinky_add_library(builder
         rewrite.h
         simplify.h
         simplify_rules.h
-        slide_and_fold_storage.h
         substitute.h
     LINK
         PUBLIC

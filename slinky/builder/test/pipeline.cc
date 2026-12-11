@@ -1057,9 +1057,8 @@ TEST_P(padded_stencil, pipeline) {
   }
 
   if (schedule == 2) {
-    const int intm_size = W * sizeof(short);
     const int padded_intm_size = (W + 2) * 3 * sizeof(short);
-    ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(intm_size, padded_intm_size));
+    ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(padded_intm_size));
   } else {
     ASSERT_EQ(eval_ctx.heap.allocs.size(), 1);
   }
@@ -1193,9 +1192,8 @@ TEST_P(padded_stencil_separable, pipeline) {
     const index_t padded_intm_size = W * (split_y + 2) * sizeof(short);
 
     if (!require_dense_x) {
-      // We can't alias stencil_intm and padded_intm like we can without splitting because of fold factor constraints.
       ASSERT_THAT(eval_ctx.heap.allocs,
-          testing::UnorderedElementsAre(std::max(intm_size, padded_intm_t_size), stencil_intm_size, padded_intm_size));
+          testing::UnorderedElementsAre(std::max(intm_size, padded_intm_t_size), padded_intm_size));
     } else {
       // We can't alias anything when we require the strides to be dense.
       ASSERT_THAT(eval_ctx.heap.allocs,
@@ -1659,6 +1657,367 @@ TEST(add_slices, pipeline) {
   }
 
   ASSERT_EQ(eval_ctx.heap.allocs.size(), 0);
+}
+
+TEST(slide_and_fold, growing_other_dim_blocks_sliding) {
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto buf = buffer_expr::make(ctx, "buf", 2, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  int prod_calls = 0;
+  func prod = func::make(
+      [&](const buffer<const int>& src, const buffer<int>& dst) -> index_t {
+        ++prod_calls;
+        EXPECT_EQ(dst.dim(0).min(), 0);
+        for (index_t j = dst.dim(1).begin(); j < dst.dim(1).end(); ++j) {
+          for (index_t i = dst.dim(0).begin(); i < dst.dim(0).end(); ++i) {
+            dst(i, j) = src(i, j) + 1;
+          }
+        }
+        return 0;
+      },
+      {{in, {point(x), point(y)}}}, {{buf, {x, y}}});
+  func cons = func::make(
+      [](const buffer<const int>& src, const buffer<int>& dst) -> index_t {
+        for (index_t j = dst.dim(0).begin(); j < dst.dim(0).end(); ++j) {
+          int sum = 0;
+          for (index_t i = 0; i <= j; ++i) {
+            sum += src(i, j);
+          }
+          dst(j) = sum;
+        }
+        return 0;
+      },
+      {{buf, {{0, y}, point(y)}}}, {{out, {y}}});
+
+  cons.loops({{y, 1}});
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  const int N = 16;
+  buffer<int, 2> in_buf({N, N});
+  buffer<int, 1> out_buf({N});
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  EXPECT_EQ(prod_calls, N);
+  // Dim 1 folds to 1, while dim 0 stays unfolded (extent N).
+  ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(N * 1 * sizeof(int)));
+  for (int j = 0; j < N; ++j) {
+    int expected = 0;
+    for (int i = 0; i <= j; ++i) expected += in_buf(i, j) + 1;
+    ASSERT_EQ(out_buf(j), expected);
+  }
+}
+
+TEST(slide_and_fold, warmup_loop_min_shift_invalidates_other_dim_clamp) {
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto buf = buffer_expr::make(ctx, "buf", 2, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  func prod = func::make(add_1<int>, {{in, {point(x), point(y)}}}, {{buf, {x, y}}});
+  func cons = func::make(
+      [](const buffer<const int>& src, const buffer<int>& dst) -> index_t {
+        for (index_t j = dst.dim(0).begin(); j < dst.dim(0).end(); ++j) {
+          int sum = 0;
+          for (index_t dy = -2; dy <= 0; ++dy) {
+            for (index_t i = 0; i <= std::min<index_t>(10, j); ++i) {
+              sum += src(i, j + dy);
+            }
+          }
+          dst(j) = sum;
+        }
+        return 0;
+      },
+      {{buf, {{0, min(10, y)}, {y - 2, y}}}}, {{out, {y}}});
+
+  cons.loops({{y, 1}});
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  buffer<int, 2> in_buf({16, 16});
+  buffer<int, 1> out_buf({6});
+  out_buf.translate(10);
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  for (int j = 10; j <= 15; ++j) {
+    int expected = 0;
+    for (int dy = -2; dy <= 0; ++dy) {
+      for (int i = 0; i <= std::min(10, j); ++i) {
+        expected += in_buf(i, j + dy) + 1;
+      }
+    }
+    ASSERT_EQ(out_buf(j), expected) << "j=" << j;
+  }
+}
+
+TEST(slide_and_fold, multi_output_inner_allocated_and_cropped_siblings_block_sliding) {
+  for (bool inner_alloc_b : {false, true}) {
+    node_context ctx;
+    auto in = buffer_expr::make(ctx, "in", 1, sizeof(int));
+    auto a = buffer_expr::make(ctx, "a", 1, sizeof(int));
+    auto b = buffer_expr::make(ctx, "b", 1, sizeof(int));
+    auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+    var y(ctx, "y");
+
+    func prod = func::make(
+        [](const buffer<const int>& src, const buffer<int>& oa, const buffer<int>& ob) -> index_t {
+          for (index_t i = oa.dim(0).begin(); i < oa.dim(0).end(); ++i) oa(i) = src(i) + 1;
+          for (index_t i = ob.dim(0).begin(); i < ob.dim(0).end(); ++i) ob(i) = src(i) * 2;
+          return 0;
+        },
+        {{in, {point(y)}}}, {{a, {y}}, {b, {y}}});
+    func cons = func::make(
+        [](const buffer<const int>& ia, const buffer<const int>& ib, const buffer<int>& dst) -> index_t {
+          for (index_t j = dst.dim(0).begin(); j < dst.dim(0).end(); ++j) {
+            int sum = ib(j);
+            for (index_t i = 0; i <= j; ++i) sum += ia(i);
+            dst(j) = sum;
+          }
+          return 0;
+        },
+        {{a, {{0, y}}}, {b, {point(y)}}}, {{out, {y}}});
+
+    cons.loops({{y, 1}});
+    if (inner_alloc_b) {
+      b->store_at({&cons, y});
+    }
+    pipeline p = build_pipeline(ctx, {in}, {out});
+
+    const int N = 16;
+    buffer<int, 1> in_buf({N});
+    buffer<int, 1> out_buf({N});
+    init_random(in_buf);
+    out_buf.allocate();
+
+    const raw_buffer* inputs[] = {&in_buf};
+    const raw_buffer* outputs[] = {&out_buf};
+    test_context eval_ctx;
+    ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+    for (int j = 0; j < N; ++j) {
+      int expected = in_buf(j) * 2;
+      for (int i = 0; i <= j; ++i) expected += in_buf(i) + 1;
+      ASSERT_EQ(out_buf(j), expected) << "inner_alloc_b=" << inner_alloc_b << " j=" << j;
+    }
+    if (!inner_alloc_b) {
+      // `a` cannot slide (unfolded, N ints), while `b` still folds to 1 int.
+      ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(N * sizeof(int), 1 * sizeof(int)));
+    }
+  }
+}
+
+TEST(slide_and_fold, multi_output_symmetric_stencil_keeps_consistent_bounds) {
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 1, sizeof(int));
+  auto a = buffer_expr::make(ctx, "a", 1, sizeof(int));
+  auto b = buffer_expr::make(ctx, "b", 1, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  var y(ctx, "y");
+
+  func prod = func::make(
+      [](const buffer<const int>& src, const buffer<int>& oa, const buffer<int>& ob) -> index_t {
+        EXPECT_EQ(oa.dim(0).min(), ob.dim(0).min());
+        EXPECT_EQ(oa.dim(0).max(), ob.dim(0).max());
+        for (index_t i = oa.dim(0).begin(); i < oa.dim(0).end(); ++i) {
+          oa(i) = src(i) + 1;
+          ob(i) = src(i) * 2;
+        }
+        return 0;
+      },
+      {{in, {point(y)}}}, {{a, {y}}, {b, {y}}});
+  func cons = func::make(
+      [](const buffer<const int>& ia, const buffer<const int>& ib, const buffer<int>& dst) -> index_t {
+        for (index_t j = dst.dim(0).begin(); j < dst.dim(0).end(); ++j) {
+          dst(j) = ia(j - 1) + ia(j) + ia(j + 1) + ib(j - 1) + ib(j) + ib(j + 1);
+        }
+        return 0;
+      },
+      {{a, {bounds(-1, 1) + y}}, {b, {bounds(-1, 1) + y}}}, {{out, {y}}});
+
+  cons.loops({{y, 1}});
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  const int N = 16;
+  buffer<int, 1> in_buf({N + 2});
+  in_buf.translate(-1);
+  buffer<int, 1> out_buf({N});
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  for (int j = 0; j < N; ++j) {
+    int expected = 0;
+    for (int d = -1; d <= 1; ++d) expected += (in_buf(j + d) + 1) + (in_buf(j + d) * 2);
+    ASSERT_EQ(out_buf(j), expected);
+  }
+}
+
+TEST(slide_and_fold, zero_elem_size_buffer_and_sibling) {
+  node_context ctx;
+  auto in = buffer_expr::make(ctx, "in", 1, sizeof(int));
+  auto a = buffer_expr::make(ctx, "a", 1, sizeof(int));
+  auto r_inv = buffer_expr::make(ctx, "r_inv", 1, 0);
+  auto r_disj = buffer_expr::make(ctx, "r_disj", 1, 0);
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  var y(ctx, "y");
+
+  func prod_a = func::make(
+      [](const buffer<const int>& src, const buffer<int>& oa, const raw_buffer& or_inv) -> index_t {
+        EXPECT_EQ(or_inv.dim(0).fold_factor(), dim::unfolded);
+        for (index_t i = oa.dim(0).begin(); i < oa.dim(0).end(); ++i) oa(i) = src(i) + 1;
+        return 0;
+      },
+      {{in, {point(y)}}}, {{a, {y}}, {r_inv, {y}}});
+  func prod_r = func::make(
+      [](const raw_buffer& or_disj) -> index_t {
+        EXPECT_EQ(or_disj.dim(0).fold_factor(), dim::unfolded);
+        return 0;
+      },
+      {}, {{r_disj, {y}}});
+  func cons = func::make(
+      [](const buffer<const int>& ia, const raw_buffer&, const raw_buffer&, const buffer<int>& dst) -> index_t {
+        for (index_t j = dst.dim(0).begin(); j < dst.dim(0).end(); ++j) {
+          dst(j) = ia(j - 1) + ia(j) + ia(j + 1);
+        }
+        return 0;
+      },
+      {{a, {bounds(-1, 1) + y}}, {r_inv, {{0, 15}}}, {r_disj, {point(y)}}}, {{out, {y}}});
+
+  cons.loops({{y, 1}});
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  const int N = 16;
+  buffer<int, 1> in_buf({N + 2});
+  in_buf.translate(-1);
+  buffer<int, 1> out_buf({N});
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  // `a` slides and folds to 3 ints; zero-elem-size `r_inv` and `r_disj` allocate 0 bytes (not on heap).
+  ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(3 * sizeof(int)));
+  for (int j = 0; j < N; ++j) {
+    ASSERT_EQ(out_buf(j), in_buf(j - 1) + in_buf(j) + in_buf(j + 1) + 3);
+  }
+}
+
+TEST(deep_chain, pipeline) {
+  // Building a long chain of ops + copies with loops should not blow the stack or explode compile time.
+  node_context ctx;
+  const int depth = 300;
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  std::vector<buffer_expr_ptr> bufs;
+  std::vector<func> funcs;
+  bufs.reserve(depth + 1);
+  funcs.reserve(depth);
+  bufs.push_back(in);
+
+  for (int i = 0; i < depth; ++i) {
+    auto next = buffer_expr::make(ctx, "b" + std::to_string(i), 2, sizeof(int));
+    if (i % 3 == 1) {
+      funcs.push_back(func::make_copy({bufs.back(), {point(x), point(y)}}, {next, {x, y}}));
+    } else {
+      funcs.push_back(func::make(add_1<int>, {{bufs.back(), {point(x), point(y)}}}, {{next, {x, y}}}));
+    }
+    bufs.push_back(std::move(next));
+  }
+  funcs.back().loops({{y, 2}});
+
+  pipeline p = build_pipeline(ctx, {in}, {bufs.back()});
+
+  const int W = 8;
+  const int H = 6;
+  buffer<int, 2> in_buf({W, H});
+  buffer<int, 2> out_buf({W, H});
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  const int num_adds = depth - depth / 3;
+  for (int j = 0; j < H; ++j) {
+    for (int i = 0; i < W; ++i) {
+      ASSERT_EQ(out_buf(i, j), in_buf(i, j) + num_adds);
+    }
+  }
+}
+
+TEST(custom_bounds_in_loop, step_larger_than_extent) {
+  // Regression test: an internal buffer with custom bounds stored inside a loop
+  // whose tile step exceeds the buffer's root extent must check against clamped
+  // consumer requirements rather than unclamped loop tiles.
+  node_context ctx;
+  const int W = 16;
+  const int H = 12;
+
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto intm = buffer_expr::make(ctx, "intm", 2, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 2, sizeof(int));
+
+  intm->dim(0).bounds = {0, W - 1};
+  intm->dim(1).bounds = {0, H - 1};
+
+  var x(ctx, "x");
+  var y(ctx, "y");
+
+  func f1 = func::make(add_1<int>, {{in, {point(x), point(y)}}}, {{intm, {x, y}}});
+  func f2 = func::make(add_1<int>, {{intm, {point(x), point(y)}}}, {{out, {x, y}}});
+
+  f2.loops({{y, 64}, {x, 64}});
+  intm->store_at({&f2, x});
+
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  buffer<int, 2> in_buf({W, H});
+  buffer<int, 2> out_buf({W, H});
+  init_random(in_buf);
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+
+  for (int j = 0; j < H; ++j) {
+    for (int i = 0; i < W; ++i) {
+      ASSERT_EQ(out_buf(i, j), in_buf(i, j) + 2);
+    }
+  }
 }
 
 }  // namespace slinky

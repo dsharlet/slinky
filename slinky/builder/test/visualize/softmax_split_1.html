@@ -361,79 +361,81 @@ function pipeline(__in, out) {
   check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
   {
     let _c = buffer_min(out, 0);
-    let _d = buffer_max(out, 0);
+    let _d = buffer_min(out, 1);
+    let _e = buffer_max(out, 0);
+    let _f = buffer_max(out, 1);
     check((buffer_min(__in, 0) <= _c));
-    check((_d <= buffer_max(__in, 0)));
-    check((buffer_min(__in, 1) <= buffer_min(out, 1)));
-    check((buffer_max(out, 1) <= buffer_max(__in, 1)));
-    { let _e = allocate('.e', 4, [
-        {bounds:[buffer_min(out, 0), buffer_max(out, 0)], stride:NaN, fold_factor:NaN},
-        {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:1}
+    check((_e <= buffer_max(__in, 0)));
+    check((buffer_min(__in, 1) <= _d));
+    check((_f <= buffer_max(__in, 1)));
+    { let _g = allocate('.g', 4, [
+        {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+        {bounds:[_d, _f], stride:NaN, fold_factor:1}
       ]);
-      { let _f = allocate('.f', 4, [
-          {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:1}
+      { let _h = allocate('.h', 4, [
+          {bounds:[_d, _f], stride:NaN, fold_factor:1}
         ]);
-        { let _g = allocate('.g', 4, [
-            {bounds:[_c, _d], stride:NaN, fold_factor:NaN},
-            {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:1}
+        { let _i = allocate('.i', 4, [
+            {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+            {bounds:[_d, _f], stride:NaN, fold_factor:1}
           ]);
-          { let _h = allocate('.h', 4, [
-              {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:1}
+          { let _j = allocate('.j', 4, [
+              {bounds:[_d, _f], stride:NaN, fold_factor:1}
             ]);
-            { let _i = allocate('.i', 4, [
-                {bounds:[_c, _d], stride:NaN, fold_factor:NaN},
-                {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:1}
+            { let _k = allocate('.k', 4, [
+                {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+                {bounds:[_d, _f], stride:NaN, fold_factor:1}
               ]);
-              let __loop_min = buffer_min(out, 1);
-              let __loop_max = buffer_max(out, 1);
+              let __loop_min = _d;
+              let __loop_max = _f;
               let __loop_step = 1;
-              for(let _j = __loop_min; _j <= __loop_max; _j += __loop_step) {
-                { let ___i = crop_dim(_i, 1, [_j, _j]); {
-                  let _i = ___i;
-                  consume(__in);
-                  produce(_i);
-                  __event_t++;
-                }}
-                { let ___h = crop_dim(_h, 0, [_j, _j]); {
-                  let _h = ___h;
-                  consume(_i);
-                  produce(_h);
-                  __event_t++;
-                }}
-                { let ___f = crop_dim(_f, 0, [_j, _j]); {
-                  let _f = ___f;
-                  { let ___g = crop_dim(_g, 1, [_j, _j]); {
-                    let _g = ___g;
-                    consume(__in);
-                    consume(_h);
-                    produce(_g);
-                    produce(_f);
-                    __event_t++;
-                  }}
-                }}
-                { let ___e = crop_dim(_e, 1, [_j, _j]); {
-                  let _e = ___e;
-                  consume(_g);
-                  consume(_f);
-                  produce(_e);
-                  __event_t++;
-                }}
-                { let ___k = crop_dim(out, 1, [_j, _j]); {
+              for(let _l = __loop_min; _l <= __loop_max; _l += __loop_step) {
+                { let ___k = crop_dim(_k, 1, [_l, _l]); {
                   let _k = ___k;
-                  consume(_e);
+                  consume(__in);
                   produce(_k);
                   __event_t++;
                 }}
+                { let ___j = crop_dim(_j, 0, [_l, _l]); {
+                  let _j = ___j;
+                  consume(_k);
+                  produce(_j);
+                  __event_t++;
+                }}
+                { let ___h = crop_dim(_h, 0, [_l, _l]); {
+                  let _h = ___h;
+                  { let ___i = crop_dim(_i, 1, [_l, _l]); {
+                    let _i = ___i;
+                    consume(__in);
+                    consume(_j);
+                    produce(_i);
+                    produce(_h);
+                    __event_t++;
+                  }}
+                }}
+                { let ___g = crop_dim(_g, 1, [_l, _l]); {
+                  let _g = ___g;
+                  consume(_i);
+                  consume(_h);
+                  produce(_g);
+                  __event_t++;
+                }}
+                { let ___m = crop_dim(out, 1, [_l, _l]); {
+                  let _m = ___m;
+                  consume(_g);
+                  produce(_m);
+                  __event_t++;
+                }}
               }
-              free(_i);
+              free(_k);
             }
-            free(_h);
+            free(_j);
           }
-          free(_g);
+          free(_i);
         }
-        free(_f);
+        free(_h);
       }
-      free(_e);
+      free(_g);
     }
   }
 }

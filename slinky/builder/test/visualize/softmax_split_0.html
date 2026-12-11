@@ -361,50 +361,52 @@ function pipeline(__in, out) {
   check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
   {
     let _c = buffer_min(out, 0);
-    let _d = buffer_max(out, 0);
+    let _d = buffer_min(out, 1);
+    let _e = buffer_max(out, 0);
+    let _f = buffer_max(out, 1);
     check((buffer_min(__in, 0) <= _c));
-    check((_d <= buffer_max(__in, 0)));
-    check((buffer_min(__in, 1) <= buffer_min(out, 1)));
-    check((buffer_max(out, 1) <= buffer_max(__in, 1)));
-    { let _e = allocate('.e', 4, [
-        {bounds:[buffer_min(out, 0), buffer_max(out, 0)], stride:NaN, fold_factor:NaN},
-        {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:NaN}
+    check((_e <= buffer_max(__in, 0)));
+    check((buffer_min(__in, 1) <= _d));
+    check((_f <= buffer_max(__in, 1)));
+    { let _g = allocate('.g', 4, [
+        {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+        {bounds:[_d, _f], stride:NaN, fold_factor:NaN}
       ]);
-      { let _f = allocate('.f', 4, [
-          {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:NaN}
+      { let _h = allocate('.h', 4, [
+          {bounds:[_d, _f], stride:NaN, fold_factor:NaN}
         ]);
-        { let _g = allocate('.g', 4, [
-            {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:NaN}
+        { let _i = allocate('.i', 4, [
+            {bounds:[_d, _f], stride:NaN, fold_factor:NaN}
           ]);
-          { let _h = allocate('.h', 4, [
-              {bounds:[_c, _d], stride:NaN, fold_factor:NaN},
-              {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:NaN}
+          { let _j = allocate('.j', 4, [
+              {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+              {bounds:[_d, _f], stride:NaN, fold_factor:NaN}
             ]);
             consume(__in);
+            produce(_j);
+            __event_t++;
+            consume(_j);
+            produce(_i);
+            __event_t++;
+            consume(__in);
+            consume(_i);
+            produce(_j);
             produce(_h);
             __event_t++;
+            consume(_j);
             consume(_h);
             produce(_g);
             __event_t++;
-            consume(__in);
-            consume(_g);
-            produce(_h);
-            produce(_f);
-            __event_t++;
-            consume(_h);
-            consume(_f);
-            produce(_e);
-            __event_t++;
-            free(_h);
+            free(_j);
           }
-          free(_g);
+          free(_i);
         }
-        free(_f);
+        free(_h);
       }
-      consume(_e);
+      consume(_g);
       produce(out);
       __event_t++;
-      free(_e);
+      free(_g);
     }
   }
 }

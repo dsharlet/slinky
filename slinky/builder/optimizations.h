@@ -10,10 +10,14 @@
 
 namespace slinky {
 
-// Where possible, replace `allocate` with `make_buffer` referring to another buffer with appropriate metadata for
-// copies.
-stmt alias_copies(const stmt& s, node_context& ctx, const std::vector<buffer_expr_ptr>& inputs,
-    const std::vector<buffer_expr_ptr>& outputs);
+// A select that simplifies assuming that if t or f are undefined, the value can be anything.
+expr select_or_undef(const expr& c, expr t, expr f);
+
+// Try to find a, b such that y = a * x + b.
+bool is_linear(const expr& y, var x, expr& a, expr& b);
+
+// Returns true if `dst_x[dst_d]` is used by at most one `src_x` dim; sets `src_d` to that dim or `transpose::new_dim`.
+bool is_copy_dst_dim(span<expr> src_x, span<var> dst_x, int dst_d, int& src_d);
 
 // Replace allocations of input buffers to calls that can be computed in place with crops of the output buffer.
 stmt alias_in_place(const stmt& s, const std::vector<buffer_expr_ptr>& outputs);

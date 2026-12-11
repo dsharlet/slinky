@@ -17,7 +17,6 @@ cc_library(
         "simplify.cc",
         "simplify_bounds.cc",
         "simplify_exprs.cc",
-        "slide_and_fold_storage.cc",
         "substitute.cc",
     ],
     hdrs = [
@@ -27,7 +26,6 @@ cc_library(
         "rewrite.h",
         "simplify.h",
         "simplify_rules.h",
-        "slide_and_fold_storage.h",
         "substitute.h",
     ],
     deps = [

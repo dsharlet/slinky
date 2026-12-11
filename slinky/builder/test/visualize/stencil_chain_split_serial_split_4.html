@@ -363,64 +363,70 @@ function pipeline(__in, out) {
       check((buffer_elem_size(out) == 2));
       check(or_else((buffer_fold_factor(out, 0) <= 0), (buffer_max(out, 0) < (buffer_fold_factor(out, 0) + buffer_min(out, 0)))));
       check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
-      check(((buffer_min(__in, 0) + 2) <= buffer_min(out, 0)));
-      check(((buffer_max(out, 0) + 2) <= buffer_max(__in, 0)));
-      check(((buffer_min(__in, 1) + 2) <= buffer_min(out, 1)));
-      check(((buffer_max(out, 1) + 2) <= buffer_max(__in, 1)));
-      { let _e = allocate('.e', 2, [
-          {bounds:[(buffer_min(out, 0) + -1), (buffer_max(out, 0) + 1)], stride:NaN, fold_factor:NaN},
-          {bounds:[(buffer_min(out, 1) + -1), (buffer_max(out, 1) + 1)], stride:NaN, fold_factor:6}
-        ]);
-        { let _f = allocate('.f', 2, [
-            {bounds:[(buffer_min(_e, 0) + -1), (buffer_max(_e, 0) + 1)], stride:NaN, fold_factor:NaN},
-            {bounds:[(buffer_min(_e, 1) + -1), (buffer_max(_e, 1) + 1)], stride:NaN, fold_factor:6}
+      {
+        let _e = buffer_min(out, 0);
+        let _f = buffer_min(out, 1);
+        let _g = buffer_max(out, 0);
+        let _h = buffer_max(out, 1);
+        check(((buffer_min(__in, 0) + 2) <= _e));
+        check(((_g + 2) <= buffer_max(__in, 0)));
+        check(((buffer_min(__in, 1) + 2) <= _f));
+        check(((_h + 2) <= buffer_max(__in, 1)));
+        { let _i = allocate('.i', 2, [
+            {bounds:[(_e + -1), (_g + 1)], stride:NaN, fold_factor:NaN},
+            {bounds:[(_f + -1), (_h + 1)], stride:NaN, fold_factor:6}
           ]);
-          {
-            let _g = trace_begin(buffer_at(_c, 21));
-            let __loop_min = (buffer_min(out, 1) + -4);
-            let __loop_max = buffer_max(out, 1);
-            let __loop_step = 4;
-            for(let _h = __loop_min; _h <= __loop_max; _h += __loop_step) {
-              {
-                let _i = trace_begin(buffer_at(_c, 0));
-                { let ___f = crop_dim(_f, 1, [(_h + 2), (_h + 5)]); {
-                  let _f = ___f;
-                  {
-                    let _k = trace_begin(buffer_at(_c, 32));
-                    consume(__in);
-                    produce(_f);
-                    __event_t++;
-                    check(trace_end(_k));
-                  }
-                }}
-                { let ___e = crop_dim(_e, 1, [(_h + 1), (_h + 4)]); {
-                  let _e = ___e;
-                  {
-                    let _k = trace_begin(buffer_at(_c, 38));
-                    consume(_f);
-                    produce(_e);
-                    __event_t++;
-                    check(trace_end(_k));
-                  }
-                }}
-                { let ___j = crop_dim(out, 1, [_h, (_h + 3)]); {
-                  let _j = ___j;
-                  {
-                    let _k = trace_begin(buffer_at(_c, 38));
-                    consume(_e);
-                    produce(_j);
-                    __event_t++;
-                    check(trace_end(_k));
-                  }
-                }}
-                check(trace_end(_i));
+          { let _j = allocate('.j', 2, [
+              {bounds:[(_e + -2), (_g + 2)], stride:NaN, fold_factor:NaN},
+              {bounds:[(_f + -2), (_h + 2)], stride:NaN, fold_factor:6}
+            ]);
+            {
+              let _k = trace_begin(buffer_at(_c, 21));
+              let __loop_min = (_f + -4);
+              let __loop_max = _h;
+              let __loop_step = 4;
+              for(let _l = __loop_min; _l <= __loop_max; _l += __loop_step) {
+                {
+                  let _m = trace_begin(buffer_at(_c, 0));
+                  { let ___j = crop_dim(_j, 1, [(_l + 2), (_l + 5)]); {
+                    let _j = ___j;
+                    {
+                      let _o = trace_begin(buffer_at(_c, 32));
+                      consume(__in);
+                      produce(_j);
+                      __event_t++;
+                      check(trace_end(_o));
+                    }
+                  }}
+                  { let ___i = crop_dim(_i, 1, [(_l + 1), (_l + 4)]); {
+                    let _i = ___i;
+                    {
+                      let _o = trace_begin(buffer_at(_c, 38));
+                      consume(_j);
+                      produce(_i);
+                      __event_t++;
+                      check(trace_end(_o));
+                    }
+                  }}
+                  { let ___n = crop_dim(out, 1, [_l, (_l + 3)]); {
+                    let _n = ___n;
+                    {
+                      let _o = trace_begin(buffer_at(_c, 38));
+                      consume(_i);
+                      produce(_n);
+                      __event_t++;
+                      check(trace_end(_o));
+                    }
+                  }}
+                  check(trace_end(_m));
+                }
               }
+              check(trace_end(_k));
             }
-            check(trace_end(_g));
+            free(_j);
           }
-          free(_f);
+          free(_i);
         }
-        free(_e);
       }
       check(trace_end(_d));
     }

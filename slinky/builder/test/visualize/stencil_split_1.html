@@ -349,43 +349,47 @@ function trace_begin(x) { return x; }
 function trace_end(x) { return 1; }
 let __trace_names = allocate('__trace_names', 1, [{bounds:[0, 0], stride:1, fold_factor:1}], true);
 function pipeline(__in, out) {
+  check(__in);
+  check((buffer_rank(__in) == 2));
+  check(validate_buffer(__in));
+  check(out);
+  check((buffer_rank(out) == 2));
+  check(validate_buffer(out));
+  check((buffer_elem_size(__in) == 2));
+  check((buffer_elem_size(out) == 2));
+  check(or_else((buffer_fold_factor(out, 0) <= 0), (buffer_max(out, 0) < (buffer_fold_factor(out, 0) + buffer_min(out, 0)))));
+  check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
   {
-    check(__in);
-    check((buffer_rank(__in) == 2));
-    check(validate_buffer(__in));
-    check(out);
-    check((buffer_rank(out) == 2));
-    check(validate_buffer(out));
-    check((buffer_elem_size(__in) == 2));
-    check((buffer_elem_size(out) == 2));
-    check(or_else((buffer_fold_factor(out, 0) <= 0), (buffer_max(out, 0) < (buffer_fold_factor(out, 0) + buffer_min(out, 0)))));
-    check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
-    check((buffer_min(__in, 0) < buffer_min(out, 0)));
-    check((buffer_max(out, 0) < buffer_max(__in, 0)));
-    check((buffer_min(__in, 1) < buffer_min(out, 1)));
-    check((buffer_max(out, 1) < buffer_max(__in, 1)));
-    { let _c = allocate('.c', 2, [
-        {bounds:[(buffer_min(out, 0) + -1), (buffer_max(out, 0) + 1)], stride:NaN, fold_factor:NaN},
-        {bounds:[(buffer_min(out, 1) + -1), (buffer_max(out, 1) + 1)], stride:NaN, fold_factor:3}
+    let _c = buffer_min(out, 0);
+    let _d = buffer_min(out, 1);
+    let _e = buffer_max(out, 0);
+    let _f = buffer_max(out, 1);
+    check((buffer_min(__in, 0) < _c));
+    check((_e < buffer_max(__in, 0)));
+    check((buffer_min(__in, 1) < _d));
+    check((_f < buffer_max(__in, 1)));
+    { let _g = allocate('.g', 2, [
+        {bounds:[(_c + -1), (_e + 1)], stride:NaN, fold_factor:NaN},
+        {bounds:[(_d + -1), (_f + 1)], stride:NaN, fold_factor:3}
       ]);
-      let __loop_min = (buffer_min(out, 1) + -2);
-      let __loop_max = buffer_max(out, 1);
+      let __loop_min = (_d + -2);
+      let __loop_max = _f;
       let __loop_step = 1;
-      for(let _d = __loop_min; _d <= __loop_max; _d += __loop_step) {
-        { let ___c = crop_dim(_c, 1, [(_d + 1), (_d + 1)]); {
-          let _c = ___c;
+      for(let _h = __loop_min; _h <= __loop_max; _h += __loop_step) {
+        { let ___g = crop_dim(_g, 1, [(_h + 1), (_h + 1)]); {
+          let _g = ___g;
           consume(__in);
-          produce(_c);
+          produce(_g);
           __event_t++;
         }}
-        { let ___e = crop_dim(out, 1, [_d, _d]); {
-          let _e = ___e;
-          consume(_c);
-          produce(_e);
+        { let ___i = crop_dim(out, 1, [_h, _h]); {
+          let _i = ___i;
+          consume(_g);
+          produce(_i);
           __event_t++;
         }}
       }
-      free(_c);
+      free(_g);
     }
   }
 }

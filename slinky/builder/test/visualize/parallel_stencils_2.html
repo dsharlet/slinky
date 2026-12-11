@@ -349,88 +349,92 @@ function trace_begin(x) { return x; }
 function trace_end(x) { return 1; }
 let __trace_names = allocate('__trace_names', 1, [{bounds:[0, 0], stride:1, fold_factor:1}], true);
 function pipeline(in1, in2, out) {
+  check(in1);
+  check((buffer_rank(in1) == 2));
+  check(validate_buffer(in1));
+  check(in2);
+  check((buffer_rank(in2) == 2));
+  check(validate_buffer(in2));
+  check(out);
+  check((buffer_rank(out) == 2));
+  check(validate_buffer(out));
+  check((buffer_elem_size(in1) == 2));
+  check((buffer_elem_size(in2) == 2));
+  check((buffer_elem_size(out) == 2));
+  check(or_else((buffer_fold_factor(out, 0) <= 0), (buffer_max(out, 0) < (buffer_fold_factor(out, 0) + buffer_min(out, 0)))));
+  check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
   {
-    check(in1);
-    check((buffer_rank(in1) == 2));
-    check(validate_buffer(in1));
-    check(in2);
-    check((buffer_rank(in2) == 2));
-    check(validate_buffer(in2));
-    check(out);
-    check((buffer_rank(out) == 2));
-    check(validate_buffer(out));
-    check((buffer_elem_size(in1) == 2));
-    check((buffer_elem_size(in2) == 2));
-    check((buffer_elem_size(out) == 2));
-    check(or_else((buffer_fold_factor(out, 0) <= 0), (buffer_max(out, 0) < (buffer_fold_factor(out, 0) + buffer_min(out, 0)))));
-    check(or_else((buffer_fold_factor(out, 1) <= 0), (buffer_max(out, 1) < (buffer_fold_factor(out, 1) + buffer_min(out, 1)))));
-    check((buffer_min(in1, 0) < buffer_min(out, 0)));
-    check((buffer_max(out, 0) < buffer_max(in1, 0)));
-    check((buffer_min(in1, 1) < buffer_min(out, 1)));
-    check((buffer_max(out, 1) < buffer_max(in1, 1)));
-    check(((buffer_min(in2, 0) + 2) <= buffer_min(out, 0)));
-    check(((buffer_max(out, 0) + 2) <= buffer_max(in2, 0)));
-    check(((buffer_min(in2, 1) + 2) <= buffer_min(out, 1)));
-    check(((buffer_max(out, 1) + 2) <= buffer_max(in2, 1)));
-    { let _c = allocate('.c', 2, [
-        {bounds:[buffer_min(out, 0), buffer_max(out, 0)], stride:NaN, fold_factor:NaN},
-        {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:2}
+    let _c = buffer_min(out, 0);
+    let _d = buffer_min(out, 1);
+    let _e = buffer_max(out, 0);
+    let _f = buffer_max(out, 1);
+    check((buffer_min(in1, 0) < _c));
+    check((_e < buffer_max(in1, 0)));
+    check((buffer_min(in1, 1) < _d));
+    check((_f < buffer_max(in1, 1)));
+    check(((buffer_min(in2, 0) + 2) <= _c));
+    check(((_e + 2) <= buffer_max(in2, 0)));
+    check(((buffer_min(in2, 1) + 2) <= _d));
+    check(((_f + 2) <= buffer_max(in2, 1)));
+    { let _h = allocate('.h', 2, [
+        {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+        {bounds:[_d, _f], stride:NaN, fold_factor:2}
       ]);
-      { let _d = allocate('.d', 2, [
-          {bounds:[buffer_min(out, 0), buffer_max(out, 0)], stride:NaN, fold_factor:NaN},
-          {bounds:[buffer_min(out, 1), buffer_max(out, 1)], stride:NaN, fold_factor:2}
+      { let _i = allocate('.i', 2, [
+          {bounds:[_c, _e], stride:NaN, fold_factor:NaN},
+          {bounds:[_d, _f], stride:NaN, fold_factor:2}
         ]);
-        { let _e = allocate('.e', 2, [
-            {bounds:[(buffer_min(out, 0) + -2), (buffer_max(out, 0) + 2)], stride:NaN, fold_factor:NaN},
-            {bounds:[(buffer_min(out, 1) + -2), (buffer_max(out, 1) + 2)], stride:NaN, fold_factor:6}
+        { let _j = allocate('.j', 2, [
+            {bounds:[(_c + -2), (_e + 2)], stride:NaN, fold_factor:NaN},
+            {bounds:[(_d + -2), (_f + 2)], stride:NaN, fold_factor:6}
           ]);
-          { let _f = allocate('.f', 2, [
-              {bounds:[(buffer_min(out, 0) + -1), (buffer_max(out, 0) + 1)], stride:NaN, fold_factor:NaN},
-              {bounds:[(buffer_min(out, 1) + -1), (buffer_max(out, 1) + 1)], stride:NaN, fold_factor:4}
+          { let _k = allocate('.k', 2, [
+              {bounds:[(_c + -1), (_e + 1)], stride:NaN, fold_factor:NaN},
+              {bounds:[(_d + -1), (_f + 1)], stride:NaN, fold_factor:4}
             ]);
-            let __loop_min = (buffer_min(out, 1) + -6);
-            let __loop_max = buffer_max(out, 1);
+            let __loop_min = (_d + -6);
+            let __loop_max = _f;
             let __loop_step = 2;
-            for(let _h = __loop_min; _h <= __loop_max; _h += __loop_step) {
-              { let ___f = crop_dim(_f, 1, [(_h + 1), (_h + 2)]); {
-                let _f = ___f;
+            for(let _l = __loop_min; _l <= __loop_max; _l += __loop_step) {
+              { let ___k = crop_dim(_k, 1, [(_l + 1), (_l + 2)]); {
+                let _k = ___k;
                 consume(in1);
-                produce(_f);
+                produce(_k);
                 __event_t++;
               }}
-              { let ___c = crop_dim(_c, 1, [_h, (_h + 1)]); {
-                let _c = ___c;
-                consume(_f);
-                produce(_c);
+              { let ___h = crop_dim(_h, 1, [_l, (_l + 1)]); {
+                let _h = ___h;
+                consume(_k);
+                produce(_h);
                 __event_t++;
               }}
-              { let ___e = crop_dim(_e, 1, [(_h + 2), (_h + 3)]); {
-                let _e = ___e;
+              { let ___j = crop_dim(_j, 1, [(_l + 2), (_l + 3)]); {
+                let _j = ___j;
                 consume(in2);
-                produce(_e);
+                produce(_j);
                 __event_t++;
               }}
-              { let ___d = crop_dim(_d, 1, [_h, (_h + 1)]); {
-                let _d = ___d;
-                consume(_e);
-                produce(_d);
-                __event_t++;
-              }}
-              { let ___i = crop_dim(out, 1, [_h, (_h + 1)]); {
+              { let ___i = crop_dim(_i, 1, [_l, (_l + 1)]); {
                 let _i = ___i;
-                consume(_c);
-                consume(_d);
+                consume(_j);
                 produce(_i);
                 __event_t++;
               }}
+              { let ___m = crop_dim(out, 1, [_l, (_l + 1)]); {
+                let _m = ___m;
+                consume(_h);
+                consume(_i);
+                produce(_m);
+                __event_t++;
+              }}
             }
-            free(_f);
+            free(_k);
           }
-          free(_e);
+          free(_j);
         }
-        free(_d);
+        free(_i);
       }
-      free(_c);
+      free(_h);
     }
   }
 }

@@ -256,7 +256,8 @@ TEST_P(padded_copy, pipeline) {
   }
 
   if (compute_padding) {
-    ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(W * H * sizeof(char), W * H * sizeof(char)));
+    const index_t padding_size = W * (split_y > 0 ? split_y : H) * sizeof(char);
+    ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(W * H * sizeof(char), padding_size));
   } else {
     ASSERT_THAT(eval_ctx.heap.allocs, testing::UnorderedElementsAre(W * H * sizeof(char)));
   }
@@ -1176,8 +1177,8 @@ TEST_P(constrained_transpose, pipeline) {
   }
 
   if (!no_alias_buffers) {
-    if (intm2_fixed_rank == 3 && intm1_fixed_rank >= 1) {
-      // intm2 has all stride constraints and intm1 has at least one stride constraint,
+    if (intm2_fixed_rank == 3 && intm1_fixed_rank > 1) {
+      // Both intm1 and intm2 constrain transposed dimensions (dims 1 and 2),
       // so we cannot alias due to conflicting transposed strides.
       ASSERT_EQ(eval_ctx.heap.allocs.size(), 2);
     } else {
@@ -1582,6 +1583,135 @@ TEST(multiple_shared_aliases, pipeline) {
     int val1 = (i - 6 >= 0 && i - 6 <= 1) ? in_buf(i - 6) + 1 : 0;
     int val2 = (i - 4 >= 0 && i - 4 <= 1) ? in_buf(i - 4) + 1 : 0;
     ASSERT_EQ(out_buf(i), val1 - val2);
+  }
+}
+
+TEST(contiguous_copy_no_checks, pipeline) {
+  // Aliased memcpy emits a size check that `options.no_checks` strips; ensure any
+  // `make_buffer` wrapper whose body becomes empty is pruned instead of crashing at runtime.
+  node_context ctx;
+
+  auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+  auto reshaped = buffer_expr::make(ctx, "reshaped", 1, sizeof(int));
+  auto side = buffer_expr::make(ctx, "side", 1, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  in->dim(0).stride = sizeof(int);
+  in->dim(1).stride = in->dim(0).extent() * sizeof(int);
+  reshaped->dim(0).stride = sizeof(int);
+
+  var x(ctx, "x");
+  slinky::call_stmt::attributes attrs;
+  attrs.name = "memcpy";
+  func reshape = func::make(
+      [](const buffer<const void>& src, const buffer<void>& dst) -> index_t {
+        assert(src.size_bytes() == dst.size_bytes());
+        memcpy(dst.base(), src.base(), dst.size_bytes());
+        return 0;
+      },
+      {{in, {{0, 3}, {0, 1}}}}, {{reshaped, {x}}}, attrs);
+
+  // An independent producer between `reshape` and its consumer causes `lift_decl_invariants`
+  // to split `reshaped`'s `make_buffer` around the `buffer_size_bytes` check.
+  auto c1 = buffer_expr::make_scalar<int>(ctx, "c1", 1);
+  func side_fn = func::make(add_1<int>, {{c1, {}}}, {{side, {x}}});
+  func consumer = func::make(subtract<int>, {{reshaped, {point(x)}}, {side, {point(x)}}}, {{out, {x}}});
+
+  build_options opts;
+  opts.no_checks = true;
+  pipeline p = build_pipeline(ctx, {in}, {out}, opts);
+
+  buffer<int, 2> in_buf({4, 2});
+  init_random(in_buf);
+  buffer<int, 1> out_buf({8});
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  test_context eval_ctx;
+  p.evaluate(inputs, outputs, eval_ctx);
+
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_EQ(out_buf(i), in_buf(i % 4, i / 4) - 2);
+  }
+}
+
+TEST(padded_copy_of_broadcast_constant, pipeline) {
+  // Padded copy of a broadcast constant must not alias the constant buffer or overwrite it with padding.
+  node_context ctx;
+
+  auto ones = buffer_expr::make_scalar<int>(ctx, "ones", 1);
+  auto pad_zero = buffer_expr::make_scalar<int>(ctx, "zero", 0);
+  auto bcast = buffer_expr::make(ctx, "bcast", 1, sizeof(int));
+  auto padded = buffer_expr::make(ctx, "padded", 1, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+
+  var x(ctx, "x");
+  test_context eval_ctx;
+
+  func do_bcast = func::make_copy({ones, {}}, {bcast, {x}}, eval_ctx.copy);
+  func do_pad = func::make_copy({bcast, {point(x - 1)}, {bounds(0, 3)}}, {padded, {x}}, {pad_zero}, eval_ctx.copy);
+  func copy_out = func::make(opaque_copy<int>, {{padded, {point(x)}}}, {{out, {x}}});
+
+  pipeline p = build_pipeline(ctx, {}, {out});
+
+  buffer<int, 1> out_buf({6});
+  out_buf.allocate();
+  const raw_buffer* outputs[] = {&out_buf};
+  p.evaluate({}, outputs, eval_ctx);
+
+  for (int i = 0; i < 6; ++i) {
+    int expected = (i >= 1 && i <= 4) ? 1 : 0;
+    ASSERT_EQ(out_buf(i), expected) << "at index " << i;
+  }
+}
+
+TEST(padded_copy_of_sibling_slice, pipeline) {
+  // Padded copy of a slice of an internal buffer must not grow/alias into sibling slices of that buffer.
+  node_context ctx;
+
+  auto in = buffer_expr::make(ctx, "in", 1, sizeof(int));
+  auto big = buffer_expr::make(ctx, "big", 1, sizeof(int));
+  auto left = buffer_expr::make(ctx, "left", 1, sizeof(int));
+  auto right = buffer_expr::make(ctx, "right", 1, sizeof(int));
+  auto padded_left = buffer_expr::make(ctx, "padded_left", 1, sizeof(int));
+  auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+  auto pad_zero = buffer_expr::make_scalar<int>(ctx, "zero", 0);
+
+  var x(ctx, "x");
+  test_context eval_ctx;
+
+  func prod = func::make(add_1<int>, {{in, {point(x)}}}, {{big, {x}}});
+  func slice_left = func::make_copy({big, {point(x)}}, {left, {x}}, eval_ctx.copy);
+  func slice_right = func::make_copy({big, {point(x + 4)}}, {right, {x}}, eval_ctx.copy);
+  func pad_left =
+      func::make_copy({left, {point(x)}, {bounds(0, 3)}}, {padded_left, {x}}, {pad_zero}, eval_ctx.copy);
+  // Consume both `padded_left` ([0, 7]) and `right` ([0, 3] aliasing `big[4..7]`).
+  func consumer = func::make(
+      [](const buffer<const int>& pl, const buffer<const int>& r, const buffer<int>& o) -> index_t {
+        for (index_t i = o.dim(0).begin(); i != o.dim(0).end(); ++i) {
+          o(i) = pl(i) - r(i % 4);
+        }
+        return 0;
+      },
+      {{padded_left, {point(x)}}, {right, {point(x % 4)}}}, {{out, {x}}});
+
+  pipeline p = build_pipeline(ctx, {in}, {out});
+
+  buffer<int, 1> in_buf({8});
+  in_buf.allocate();
+  for (int i = 0; i < 8; ++i) in_buf(i) = (i + 1) * 10;
+  buffer<int, 1> out_buf({8});
+  out_buf.allocate();
+
+  const raw_buffer* inputs[] = {&in_buf};
+  const raw_buffer* outputs[] = {&out_buf};
+  p.evaluate(inputs, outputs, eval_ctx);
+
+  for (int i = 0; i < 8; ++i) {
+    int expected_left = (i < 4) ? (in_buf(i) + 1) : 0;
+    int expected_right = in_buf(4 + (i % 4)) + 1;
+    ASSERT_EQ(out_buf(i), expected_left - expected_right) << "at index " << i;
   }
 }
 
