@@ -11,8 +11,19 @@
 #include <utility>
 #include <vector>
 
+#if !defined(__APPLE__)
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#endif
+
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
 #include <immintrin.h>
+#endif
+
+#if defined(__ANDROID__)
+#include <cstring>
+#include <sys/system_properties.h>
 #endif
 
 namespace slinky {
@@ -148,6 +159,43 @@ void yield() { _mm_pause(); }
 void yield() { std::this_thread::yield(); }
 #endif
 
+#if !defined(__APPLE__)
+struct spin_policy {
+  int64_t spin_ns;
+  int64_t yield_period_ns;
+};
+
+const spin_policy& get_spin_policy() {
+  static const spin_policy policy = []() -> spin_policy {
+#if defined(__ANDROID__)
+    // Most Android SoCs (Qualcomm WALT, Tensor G4/G5) hold clocks across short
+    // sleeps and regress if idle workers spin across multi-millisecond
+    // competing ops (e.g. XNNPACK), so default to a 1 ms spin with 100 us
+    // yields. Tensor G6's sched_pixel governor aggressively drops clocks when
+    // workers sleep between layers, so keep a 25 ms spin budget with a 250 us
+    // periodic yield there.
+    char soc_model[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.soc.model", soc_model) > 0 &&
+        std::strcmp(soc_model, "Tensor G6") == 0) {
+      return {25000000LL, 250000LL};
+    }
+    return {1000000LL, 100000LL};
+#else
+    // Keep desktop/server cores warm across short inter-op gaps without burning
+    // CPU when truly idle.
+    return {500000LL, 50000LL};
+#endif
+  }();
+  return policy;
+}
+
+int64_t monotonic_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+#endif
+
 }  // namespace
 
 ref_count<thread_pool_impl::task_impl> thread_pool_impl::dequeue(int& worker) {
@@ -185,13 +233,25 @@ ref_count<thread_pool_impl::task_impl> thread_pool_impl::dequeue(int& worker) {
 }
 
 void thread_pool_impl::wait_for(predicate_ref condition, std::condition_variable& cv, bool lock_free_condition) {
-  // We want to spin a few times before letting the OS take over.
-#if defined(__ANDROID__)
-  const int spin_count = lock_free_condition ? 10000000 : 0;
-#else
+#if defined(__APPLE__)
+  // Apple Silicon (particularly 2P+4E A-series chips) regresses if idle
+  // workers spin longer and contend for P-cores, so keep a brief fixed spin.
   const int spin_count = lock_free_condition ? 700 : 0;
-#endif
   int spins = spin_count;
+  auto reset_spin = [&]() { spins = spin_count; };
+  auto can_spin = [&]() { return spins > 0; };
+#else
+  // Spin for a bounded duration before sleeping in the OS so back-to-back
+  // dispatches stay hot without starving competing pools or burning power.
+  const spin_policy& policy = get_spin_policy();
+  bool spin_enabled = lock_free_condition && policy.spin_ns > 0;
+  int64_t spin_start_ns = 0;
+  auto reset_spin = [&]() {
+    spin_enabled = lock_free_condition && policy.spin_ns > 0;
+    spin_start_ns = 0;
+  };
+  auto can_spin = [&]() { return spin_enabled; };
+#endif
 
   std::unique_lock l(mutex_);
   while (!condition()) {
@@ -202,8 +262,8 @@ void thread_pool_impl::wait_for(predicate_ref condition, std::condition_variable
       // Run the task.
       bool completed = work_on_task(task, worker);
 
-      // We did a task, reset the spin counter.
-      spins = spin_count;
+      // We did a task, reset the spin budget.
+      reset_spin();
 
       l.lock();
 
@@ -211,15 +271,49 @@ void thread_pool_impl::wait_for(predicate_ref condition, std::condition_variable
         // We completed the loop, notify the helper CV in case it is waiting for this loop to complete.
         cv_helper_.notify_all();
       }
-    } else if (spins > 0 && task_queue_.empty()) {
+    } else if (can_spin() && task_queue_.empty()) {
       l.unlock();
+#if defined(__APPLE__)
       while (spins-- > 0 && !has_queued_work_.load(std::memory_order_acquire) && !condition()) {
         yield();
       }
+#else
+      constexpr int min_polls_per_clock_read = 1 << 9;
+      constexpr int max_polls_per_clock_read = 1 << 16;
+      int64_t next_yield =
+          policy.yield_period_ns > 0 ? policy.yield_period_ns : std::numeric_limits<int64_t>::max();
+      for (int i = 0;; ++i) {
+        if (has_queued_work_.load(std::memory_order_acquire) || condition()) {
+          break;
+        }
+        yield();
+        // Amortize clock reads: skip the first 512 polls so short waits never
+        // read the clock, then sample at powers of two up to 65,536 and once
+        // every 65,536 polls thereafter.
+        if (i < min_polls_per_clock_read ||
+            ((i & (i - 1)) != 0 && (i % max_polls_per_clock_read) != 0)) {
+          continue;
+        }
+        const int64_t now = monotonic_ns();
+        if (spin_start_ns == 0) {
+          spin_start_ns = now;
+          continue;
+        }
+        const int64_t elapsed = now - spin_start_ns;
+        if (elapsed >= policy.spin_ns) {
+          spin_enabled = false;
+          break;
+        }
+        if (elapsed >= next_yield) {
+          std::this_thread::yield();
+          next_yield = elapsed + policy.yield_period_ns;
+        }
+      }
+#endif
       l.lock();
     } else {
       cv.wait(l);
-      spins = spin_count;
+      reset_spin();
     }
   }
 }
@@ -292,3 +386,4 @@ void thread_pool_impl::wait_for(task* t) {
 }
 
 }  // namespace slinky
+
