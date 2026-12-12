@@ -1,0 +1,33 @@
+/-
+Root module for the Slinky Lean 4 formalization.
+
+Covers both IRs on either side of `build_pipeline`:
+- Input IR (`Slinky.Input.*`): functional buffers, funcs, detached `loop_nest` schedules,
+  well-formedness invariants, and schedule-independent functional semantics.
+- Output IR (`Slinky.Output.*`): imperative `Stmt`/`Pipeline` AST, sequential big-step &
+  executable semantics, and concurrent small-step interleaving semantics.
+- Correctness (`Slinky.Correctness`): end-to-end soundness, completeness, and concurrent
+  refinement contracts for `build_pipeline`.
+- Examples (`Slinky.Examples.*`): worked examples and mechanized refinement proofs.
+-/
+
+module
+
+public import Slinky.Core.Var
+public import Slinky.Core.Arithmetic
+public import Slinky.Core.Interval
+public import Slinky.Core.Buffer
+public import Slinky.Core.Expr
+public import Slinky.Semantics.Memory
+public import Slinky.Semantics.ExprEval
+public import Slinky.Input.IR
+public import Slinky.Input.WellFormed
+public import Slinky.Input.Semantics
+public import Slinky.Output.IR
+public import Slinky.Output.Semantics
+public import Slinky.Output.Concurrent
+public import Slinky.Correctness
+public import Slinky.Examples.Elementwise
+public import Slinky.Examples.StencilFold
+public import Slinky.Examples.CopyOps
+public import Slinky.Examples.Concurrent
