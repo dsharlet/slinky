@@ -20,7 +20,25 @@ public def main : IO UInt32 := do
     ("CopyOps.Stack (make_stack via slice_dim + copy_stmt)",
       Slinky.Examples.CopyOps.runStackTest),
     ("CopyOps.Transpose (transpose view + copy_stmt)",
-      Slinky.Examples.CopyOps.runTransposeTest)
+      Slinky.Examples.CopyOps.runTransposeTest),
+    ("BuildPipeline.Elementwise (compiled 1D tiled mul2 -> add1 vs functional spec)",
+      Slinky.Examples.BuildPipelineTests.runElementwiseBuildTest),
+    ("BuildPipeline.Stencil (compiled 2D add1 -> 3x3 stencil with LoopNest place/store)",
+      Slinky.Examples.BuildPipelineTests.runStencilBuildTest),
+    ("BuildPipeline.Diamond (compiled diamond DAG in -> a, b -> out)",
+      Slinky.Examples.BuildPipelineTests.runDiamondBuildTest),
+    ("BuildPipeline.PaddedCopy (compiled external & internal inputCrop padded copies)",
+      Slinky.Examples.BuildPipelineTests.runPaddedCopyBuildTest),
+    ("BuildPipeline.Concat (compiled makeConcat vs functional spec)",
+      Slinky.Examples.BuildPipelineTests.runConcatBuildTest),
+    ("BuildPipeline.Stack (compiled makeStack vs functional spec)",
+      Slinky.Examples.BuildPipelineTests.runStackBuildTest),
+    ("BuildPipeline.ConstLetsMeta (compiled const buffer + lets + bufMin/Max + call scalars)",
+      Slinky.Examples.BuildPipelineTests.runConstLetsMetaBuildTest),
+    ("BuildPipeline.Nested2DTiled (compiled 2D nested LoopNest ly/lx with place & store)",
+      Slinky.Examples.BuildPipelineTests.runNested2DTiledBuildTest),
+    ("BuildPipeline.NegativeRejections (rejects cyclic DAGs and invalid schedules)",
+      Slinky.Examples.BuildPipelineTests.runNegativeRejectionTests)
   ]
   let mut failed : Nat := 0
   for (name, ok) in checks do

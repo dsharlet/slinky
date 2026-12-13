@@ -8,7 +8,11 @@ Covers both IRs on either side of `build_pipeline`:
   executable semantics, and concurrent small-step interleaving semantics.
 - Correctness (`Slinky.Correctness`): end-to-end soundness, completeness, and concurrent
   refinement contracts for `build_pipeline`.
-- Examples (`Slinky.Examples.*`): worked examples and mechanized refinement proofs.
+- Builder (`Slinky.Builder.*`): verified DAG-based `buildPipeline` compiler (schedule resolution,
+  expression sanitization, symbolic bounds propagation, direct emission, and mechanized
+  soundness & completeness proofs).
+- Examples (`Slinky.Examples.*`): worked examples, mechanized refinement proofs, and end-to-end
+  `buildPipeline` executable tests.
 -/
 
 module
@@ -27,7 +31,16 @@ public import Slinky.Output.IR
 public import Slinky.Output.Semantics
 public import Slinky.Output.Concurrent
 public import Slinky.Correctness
+public import Slinky.Builder.Fresh
+public import Slinky.Builder.Sanitize
+public import Slinky.Builder.Bounds
+public import Slinky.Builder.Resolve
+public import Slinky.Builder.Analyze
+public import Slinky.Builder.Emit
+public import Slinky.Builder.ViewLemmas
+public import Slinky.Builder.Soundness
 public import Slinky.Examples.Elementwise
 public import Slinky.Examples.StencilFold
 public import Slinky.Examples.CopyOps
 public import Slinky.Examples.Concurrent
+public import Slinky.Examples.BuildPipelineTests

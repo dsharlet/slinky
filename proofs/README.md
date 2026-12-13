@@ -472,9 +472,29 @@ For any candidate compiler $\texttt{build} : \texttt{PipelineSpec} \to \mathsf{E
 
 ---
 
-## 7. Worked Examples and Verified Theorems
+## 7. Verified `buildPipeline` Compiler ([`Slinky/Builder/`](Slinky/Builder/))
 
-Four worked examples validate the definitions and demonstrate end-to-end proofs (all proved with zero `sorry` and standard Lean axioms only):
+A formally verified DAG-based compiler `Slinky.Builder.buildPipeline : PipelineSpec → Except BuildError Pipeline` lowers functional Input IR graphs directly to imperative Output IR `Pipeline`s in three modular stages:
+
+1. **Stage 1 — Schedule & DAG Resolution ([`Resolve.lean`](Slinky/Builder/Resolve.lean))**: Validates graph acyclicity, unique buffer/func/arg/let symbols, `LoopNest` tree well-formedness, and detached scheduling invariants; computes reverse-topological producer-before-consumer ordering, per-func `computeAt`, per-buffer `storeAt`, per-scope ordered `scopeItems`, and `loopCrops` (`resolveSchedule_valid : ResolvedValid`).
+2. **Stage 2 — Expression Sanitization & Symbolic Bounds Propagation ([`Fresh.lean`](Slinky/Builder/Fresh.lean), [`Sanitize.lean`](Slinky/Builder/Sanitize.lean), [`Bounds.lean`](Slinky/Builder/Bounds.lean), [`Analyze.lean`](Slinky/Builder/Analyze.lean))**:
+   - Captures external buffer metadata (`bufMin`, `bufMax`, `bufStride`, `bufFoldFactor`, `bufElemSize`, `bufRank`) into fresh root scalar bindings so downstream bounds expressions remain invariant under nested `cropDim`/`cropBuffer` shadowing.
+   - Hoists call scalar arguments to root bindings.
+   - Propagates symbolic interval bounds backward over the DAG at root and per loop scope, intersecting tiled dimensions with `[loopVar, loopVar + step - 1]` and deriving tight `loopBounds` covering all tiled consumers (`analyzePipeline_valid : AnalyzedValid`, `analyze_mono_reqBox`).
+3. **Stage 4 — Direct Emission ([`Emit.lean`](Slinky/Builder/Emit.lean))**: Emits structural buffer checks, top-level `spec.lets`, external buffer constraint checks, sanitizer replacements, hoisted scalars, constant buffer bindings, input-sufficiency checks, external-output copy coverage checks, and recursive `makeLoop` scopes with `allocate`, `.uncropped` clones, `cropDim`/`cropBuffer`, and `callStmt`/`copyStmt`.
+
+### End-to-End Mechanized Theorems ([`Soundness.lean`](Slinky/Builder/Soundness.lean), [`ViewLemmas.lean`](Slinky/Builder/ViewLemmas.lean))
+
+Both top-level sequential contracts from Section 6.3 are proved unconditionally with zero `sorry` and standard Lean axioms only (`propext`, `Classical.choice`, `Quot.sound`):
+
+- **`Slinky.Builder.buildPipeline_sound : BuildPipelineSound buildPipeline`**: Every succeeding execution of a compiled pipeline matches `EvalFuncGraph` and satisfies `HeapFrame`.
+- **`Slinky.Builder.buildPipeline_complete : BuildPipelineComplete buildPipeline`**: Under `ExternalInputsValid` and `FunctionalInputsSufficient`, every compiled pipeline executes cleanly to `.ok st₁` matching `EvalFuncGraph` and `HeapFrame`.
+
+---
+
+## 8. Worked Examples, Tests, and Verified Theorems
+
+Five example and test modules validate the semantics and end-to-end verified compiler (all proved with zero `sorry` and standard Lean axioms only):
 
 | Example | File | What It Demonstrates & Proves |
 | --- | --- | --- |
@@ -482,10 +502,11 @@ Four worked examples validate the definitions and demonstrate end-to-end proofs 
 | **2D Sliding-Window Stencil** | [`Slinky/Examples/StencilFold.lean`](Slinky/Examples/StencilFold.lean) | `add1 → sum3x3` scheduled with `LoopNest` (`store(intm, root)`) and lowered with 2 warmup iterations and `foldFactor = 3`. Theorem `stencil_fold3_distinct_slots` proves pairwise non-interference of any 3-row window $[y-1, y+1]$ under `foldCoord`. |
 | **Copy & View Operations** | [`Slinky/Examples/CopyOps.lean`](Slinky/Examples/CopyOps.lean) | Executable tests covering padded `copyStmt`, `makeConcat` (`cropDim` + `copyStmt`), `makeStack` (`sliceDim` + `copyStmt`), and 2D `transpose` + `copyStmt`. |
 | **Concurrent Execution** | [`Slinky/Examples/Concurrent.lean`](Slinky/Examples/Concurrent.lean) | Mechanized `ConcSteps` derivations: `parallel_loop_out_of_order_trace` (parallel loop with closure where worker 1 completes before worker 0) and `async_semaphore_handoff_trace` (`async` producer writing a buffer and calling `semaphore_signal`, unblocking a consumer calling `semaphore_wait`, copying to output, and calling `wait_for`). |
+| **Verified `buildPipeline` Tests** | [`Slinky/Examples/BuildPipelineTests.lean`](Slinky/Examples/BuildPipelineTests.lean) | End-to-end executable tests compiling 1D tiled elementwise, 2D stencil, diamond DAGs, external/internal padded copies, `makeConcat`, `makeStack`, constant buffers + `lets` + metadata + call scalars, and 2D nested tiled `LoopNest`s via `buildPipeline` and checking cell-by-cell agreement against `evalFuncGraphOrdered`, plus negative rejection tests for cyclic graphs and invalid schedules. |
 
 ---
 
-## 8. Module Map
+## 9. Module Map
 
 | Directory / File | Contents |
 | --- | --- |
@@ -506,4 +527,5 @@ Four worked examples validate the definitions and demonstrate end-to-end proofs 
 | [`Slinky/Output/Semantics.lean`](Slinky/Output/Semantics.lean) | `EvalOutcome`, `loopIters`, `execCopyStmt`, `EvalStmt`, `EvalPipeline`, `execStmt`, `execPipeline` |
 | [`Slinky/Output/Concurrent.lean`](Slinky/Output/Concurrent.lean) | `KontFrame`, `TaskStatus`, `ConcState`, `initWorkerTask`, `ConcStep`, `ConcSteps`, `ConcEvalPipeline` |
 | [`Slinky/Correctness.lean`](Slinky/Correctness.lean) | `readMathBuf`, `RuntimeOpEnv.Refines`, `HeapFrame`, `BuildPipelineSound`, `BuildPipelineComplete`, `BuildPipelineConcSound` |
-| [`Slinky/Examples/`](Slinky/Examples/) | `Elementwise.lean`, `StencilFold.lean`, `CopyOps.lean`, `Concurrent.lean` |
+| [`Slinky/Builder/`](Slinky/Builder/) | `Fresh.lean`, `Sanitize.lean`, `Bounds.lean`, `Resolve.lean`, `Analyze.lean`, `Emit.lean`, `ViewLemmas.lean`, `Soundness.lean` (`buildPipeline`, `buildPipeline_sound`, `buildPipeline_complete`) |
+| [`Slinky/Examples/`](Slinky/Examples/) | `Elementwise.lean`, `StencilFold.lean`, `CopyOps.lean`, `Concurrent.lean`, `BuildPipelineTests.lean` |
