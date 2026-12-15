@@ -201,6 +201,28 @@ expr add_constant(const expr& a, index_t b) {
 }
 
 // This is based on the simplifier in Halide: https://github.com/halide/Halide/blob/main/src/Simplify_Internal.h
+struct derived_raw_buffer {
+  const_raw_buffer_ptr owner;
+  raw_buffer buf;
+  std::vector<slinky::dim> dims;
+};
+
+const_raw_buffer_ptr make_derived_constant_buffer(
+    const_raw_buffer_ptr owner, void* base, std::size_t elem_size, std::vector<slinky::dim> dims) {
+  while (!dims.empty() && dims.back().is_broadcast()) {
+    dims.pop_back();
+  }
+  auto holder = std::make_shared<derived_raw_buffer>();
+  holder->owner = std::move(owner);
+  holder->dims = std::move(dims);
+  holder->buf.base = base;
+  holder->buf.elem_size = elem_size;
+  holder->buf.rank = holder->dims.size();
+  holder->buf.dims = holder->dims.empty() ? nullptr : holder->dims.data();
+  const raw_buffer* buf_ptr = &holder->buf;
+  return const_raw_buffer_ptr(std::move(holder), buf_ptr);
+}
+
 class simplifier : public node_mutator {
 public:
   struct expr_info {
@@ -1965,7 +1987,20 @@ public:
     set_result(lift_decl_invariants(body, op->sym, make_make_buffer));
   }
 
-  void visit(const constant_buffer* op) override { set_result(op, {point(expr(op)), alignment_type()}); }
+  void visit(const constant_buffer* op) override {
+    if (op->value && op->value->rank > 0 && op->value->dims[op->value->rank - 1].is_broadcast()) {
+      std::size_t new_rank = op->value->rank;
+      while (new_rank > 0 && op->value->dims[new_rank - 1].is_broadcast()) {
+        --new_rank;
+      }
+      auto view = make_derived_constant_buffer(op->value, op->value->base, op->value->elem_size,
+          std::vector<slinky::dim>(op->value->dims, op->value->dims + new_rank));
+      expr res = constant_buffer::make(std::move(view));
+      set_result(res, {point(res), alignment_type()});
+      return;
+    }
+    set_result(op, {point(expr(op)), alignment_type()});
+  }
 
   std::optional<buffer_info> get_buffer_info(var buf) {
     std::optional<buffer_info> info = buffers[buf];
@@ -2186,6 +2221,9 @@ public:
       }
     }
 
+    const_raw_buffer_ptr src_constant = info ? info->constant : nullptr;
+    if (info) info->constant = nullptr;
+
     // If possible, rewrite crop_buffer of one dimension to crop_dim.
     bool changed = op == nullptr;
     box_expr bounds(op_bounds.size());
@@ -2222,6 +2260,42 @@ public:
         set_result(mutate(op_body));
       }
       return;
+    }
+
+    if (src_constant) {
+      bool all_constant = true;
+      for (const interval_expr& b : bounds) {
+        if ((b.min.defined() && !as_constant(b.min)) || (b.max.defined() && !as_constant(b.max))) {
+          all_constant = false;
+          break;
+        }
+      }
+      if (all_constant) {
+        raw_buffer tmp = *src_constant;
+        std::vector<slinky::dim> new_dims(src_constant->dims, src_constant->dims + src_constant->rank);
+        tmp.dims = new_dims.empty() ? nullptr : new_dims.data();
+        const std::size_t crop_rank = std::min(bounds.size(), new_dims.size());
+        for (std::size_t d = 0; d < crop_rank; ++d) {
+          if (bounds[d].min.defined() || bounds[d].max.defined()) {
+            const index_t lo = bounds[d].min.defined() ? *as_constant(bounds[d].min) : tmp.dims[d].min();
+            const index_t hi = bounds[d].max.defined() ? *as_constant(bounds[d].max) : tmp.dims[d].max();
+            tmp.crop(d, lo, hi);
+          }
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer(std::move(src_constant), tmp.base, tmp.elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op_body, op_sym, std::move(folded_info));
+        auto deps = depends_on(body, op_sym);
+        if (!deps.any()) {
+          set_result(std::move(body));
+        } else if (!crop_needed(deps)) {
+          set_result(substitute(body, op_sym, op_src));
+        } else {
+          set_result(let_stmt::make(op_sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
+      }
     }
 
     stmt body = mutate_with_buffer(op, op_body, op_sym, op_src, std::move(info));
@@ -2326,6 +2400,9 @@ public:
 
     bool changed = op == nullptr;
 
+    const_raw_buffer_ptr src_constant = info ? info->constant : nullptr;
+    if (info) info->constant = nullptr;
+
     // Remove slices of trailing broadcast dimensions.
     const int src_rank = info ? info->rank : -1;
     if (src_rank >= 0 && static_cast<int>(at.size()) > src_rank) {
@@ -2336,12 +2413,17 @@ public:
       if (op_at[i].defined()) {
         if (info && i < static_cast<index_t>(info->dims.size()) &&
             prove_constant_true(info->dims[i].value().is_broadcast())) {
-          at[i] = expr();
+          // Slicing a non-trailing broadcast dimension still removes it and shifts
+          // higher dimensions down, though the slice coordinate does not matter.
+          at[i] = 0;
         } else {
           at[i] = mutate(op_at[i]);
         }
         changed = changed || !at[i].same_as(op_at[i]);
-        if (info && static_cast<index_t>(info->dims.size()) > i) info->dims.erase(info->dims.begin() + i);
+        if (info) {
+          if (static_cast<index_t>(info->dims.size()) > i) info->dims.erase(info->dims.begin() + i);
+          if (info->rank > i) --info->rank;
+        }
       }
     }
 
@@ -2354,6 +2436,46 @@ public:
       // This slice is a no-op.
       set_result(mutate(substitute(op_body, op_sym, op_src)));
       return;
+    }
+
+    if (src_constant) {
+      bool all_constant = true;
+      for (const expr& e : at) {
+        if (e.defined() && !as_constant(e)) {
+          all_constant = false;
+          break;
+        }
+      }
+      if (all_constant) {
+        void* base = src_constant->base;
+        const std::size_t elem_size = src_constant->elem_size;
+        std::vector<slinky::dim> new_dims;
+        new_dims.reserve(src_constant->rank);
+        for (std::size_t d = 0; d < src_constant->rank; ++d) {
+          if (d < at.size() && at[d].defined()) {
+            const index_t c = *as_constant(at[d]);
+            if (base) {
+              if (src_constant->dims[d].contains(c)) {
+                base = offset_bytes_non_null(base, src_constant->dims[d].flat_offset_bytes(c));
+              } else {
+                base = nullptr;
+              }
+            }
+          } else {
+            new_dims.push_back(src_constant->dims[d]);
+          }
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer(std::move(src_constant), base, elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op_body, op_sym, std::move(folded_info));
+        if (!depends_on(body, op_sym).any()) {
+          set_result(std::move(body));
+        } else {
+          set_result(let_stmt::make(op_sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
+      }
     }
 
     stmt body = mutate_with_buffer(op, op_body, op_sym, op_src, std::move(info));
@@ -2438,10 +2560,36 @@ public:
 
         if (transpose::is_truncate(dims) && src_rank <= static_cast<int>(dims.size())) {
           // This truncate is a no-op.
-          auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
-          set_result(mutate(op->body));
+          if (src != op->sym) {
+            auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
+            set_result(mutate(op->body));
+          } else {
+            set_result(mutate(op->body));
+          }
           return;
         }
+      }
+
+      if ((*src_info)->constant) {
+        const raw_buffer& src_buf = *(*src_info)->constant;
+        std::vector<slinky::dim> new_dims(dims.size());
+        for (std::size_t i = 0; i < dims.size(); ++i) {
+          new_dims[i] = (0 <= dims[i] && dims[i] < static_cast<int>(src_buf.rank)) ? src_buf.dims[dims[i]]
+                                                                                   : slinky::dim::broadcast();
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer((*src_info)->constant, src_buf.base, src_buf.elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op->body, op->sym, std::move(folded_info));
+        auto deps = depends_on(body, op->sym);
+        if (!deps.any()) {
+          set_result(std::move(body));
+        } else if (!deps.buffer_dims) {
+          set_result(substitute(body, op->sym, src));
+        } else {
+          set_result(let_stmt::make(op->sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
       }
 
       sym_info.elem_size = (*src_info)->elem_size;
