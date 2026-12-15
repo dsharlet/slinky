@@ -1776,7 +1776,10 @@ def CopyCellPost (st st' : RuntimeState) (srcBuf dstBuf : BufferVal)
     | none =>
       st'.heap.readBuf dstBuf c = st.heap.readBuf dstBuf c
 
-theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
+/-- **Aliased-safe Soundness of `execCopyStmt`**: generalizes `execCopyStmt_sound` to allow
+    `srcBuf.backing = .alloc dstId` when every interior destination coordinate maps to the exact
+    same folded storage slot in `a₀` (`foldCoord a₀.dims (srcBuf.toAllocCoord cSrc) = foldCoord a₀.dims (dstBuf.toAllocCoord c)`). -/
+theorem execCopyStmt_aliased_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
     {env : Env} {st st' : RuntimeState}
     {srcBuf dstBuf : BufferVal} {srcX : List Expr} {dstX : List Var} {padBuf? : Option BufferVal}
     (hPureX : isPureExprList srcX = true)
@@ -1791,7 +1794,12 @@ theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
       NonBroadcast dstBuf →
       CoordMapInRange dstBuf →
       InjectiveStorage dstBuf a₀.dims →
-      srcBuf.backing ≠ .alloc dstId →
+      (srcBuf.backing ≠ .alloc dstId ∨
+        (srcBuf.backing = .alloc dstId ∧
+          ∀ c cSrc, dstBuf.ContainsCoord c →
+            srcX.mapM (evalPureInt fnEnv (bindOutputCoords env dstX (canonCoord dstBuf.rank c))) = .ok cSrc →
+            srcBuf.ContainsCoord cSrc →
+            foldCoord a₀.dims (srcBuf.toAllocCoord cSrc) = foldCoord a₀.dims (dstBuf.toAllocCoord c))) →
       (∀ pb, padBuf? = some pb → pb.backing ≠ .alloc dstId) →
       ∃ a₁ : Alloc,
         st'.heap.get? dstId = some a₁ ∧
@@ -1920,7 +1928,7 @@ theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
                       exact ⟨h1, h2, h3, h4.trans hlw, Heap.sameOutside_trans hsw h5⟩
                 · simp [hInP] at hStep
     obtain ⟨hSems, hTrace, hTok, hLen0, hSO⟩ := hPres _ st st' hExec
-    refine ⟨hSems, hTrace, hTok, hLen0, hSO, fun dstId a₀ hBack hGet0 hAlive0 hNb hCM hInj hDisjS hDisjP => ?_⟩
+    refine ⟨hSems, hTrace, hTok, hLen0, hSO, fun dstId a₀ hBack hGet0 hAlive0 hNb hCM hInj hSrcOk hDisjP => ?_⟩
     have hNotEmp : dstBuf.isEmpty = false := by
       cases he : dstBuf.isEmpty <;> simp [he] at hSkip ⊢
     -- Inductive invariant over `done` prefix of `Box.allCoords dstBuf.domain`.
@@ -2045,7 +2053,27 @@ theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
                   | some h' =>
                     simp only [hw, Except.ok.injEq] at hStep; subst sNext
                     have hRd0 : st.heap.readBuf srcBuf cSrc = some v := by
-                      rw [← readBuf_eq_of_sameOutside_len hFrameS0 hLenS0 hDisjS cSrc]; exact hr
+                      rcases hSrcOk with hDisjS | ⟨hSrcBk, hFoldEq⟩
+                      · rw [← readBuf_eq_of_sameOutside_len hFrameS0 hLenS0 hDisjS cSrc]; exact hr
+                      · have hSrcContB : srcBuf.containsCoord cSrc = true := (Bool.and_eq_true _ _ |>.mp hInS).2
+                        have hSrcCont : srcBuf.ContainsCoord cSrc := (containsCoord_iff _ _).mp hSrcContB
+                        have hLenC : c.length = dstBuf.rank := by
+                          simpa [BufferVal.domain, BufferVal.rank] using ((Box.mem_allCoords_iff _ _).mp hcInAll).1
+                        have hCanonC : canonCoord dstBuf.rank c = c := canonCoord_of_length hLenC
+                        have hFEq : foldCoord a₀.dims (srcBuf.toAllocCoord cSrc) =
+                            foldCoord a₀.dims (dstBuf.toAllocCoord c) :=
+                          hFoldEq c cSrc hcCont (by rw [hCanonC]; exact hEv) hSrcCont
+                        have hCellEq : a.cells (foldCoord a₀.dims (srcBuf.toAllocCoord cSrc)) =
+                            a₀.cells (foldCoord a₀.dims (srcBuf.toAllocCoord cSrc)) := by
+                          rw [hFEq]
+                          exact hUntouched _ (fun c' hc' =>
+                            hDistinctKey (hDoneInAll c' hc') hcInAll (fun h => hcNotDone (h ▸ hc')))
+                        unfold Heap.readBuf at hr ⊢
+                        rw [hSrcContB, hSrcBk] at hr ⊢
+                        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hr ⊢
+                        rw [hGetA] at hr; simp only [hAlA, ↓reduceIte] at hr
+                        rw [hGet0]; simp only [hAlive0, ↓reduceIte]
+                        simpa [Alloc.read, hDimsA, hCellEq] using hr
                     obtain ⟨_, _, hReadC, _⟩ := writeBuf_ok_props hBack hGetA hAlA hcCont hw
                     exact hLiftWrite hw (by unfold CopyCellPost; simp [hInS, hRd0, hReadC])
               · simp only [hInS, Bool.false_eq_true, ↓reduceIte] at hStep
@@ -2130,6 +2158,38 @@ theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
       rw [hReadSt', hReadSt]
       exact hRes
 
+theorem execCopyStmt_sound {fnEnv : PureExprEnv} {td : TaskId → Bool}
+    {env : Env} {st st' : RuntimeState}
+    {srcBuf dstBuf : BufferVal} {srcX : List Expr} {dstX : List Var} {padBuf? : Option BufferVal}
+    (hPureX : isPureExprList srcX = true)
+    (hExec : execCopyStmt fnEnv td env st srcBuf srcX dstBuf dstX padBuf? = .ok st') :
+    st'.sems = st.sems ∧ st'.trace = st.trace ∧ st'.nextTraceToken = st.nextTraceToken ∧
+    st'.heap.allocs.length = st.heap.allocs.length ∧
+    Heap.SameOutside (dstBuf.allocId?.toList) st.heap st'.heap ∧
+    (∀ (dstId : AllocId) (a₀ : Alloc),
+      dstBuf.backing = .alloc dstId →
+      st.heap.get? dstId = some a₀ →
+      a₀.alive = true →
+      NonBroadcast dstBuf →
+      CoordMapInRange dstBuf →
+      InjectiveStorage dstBuf a₀.dims →
+      srcBuf.backing ≠ .alloc dstId →
+      (∀ pb, padBuf? = some pb → pb.backing ≠ .alloc dstId) →
+      ∃ a₁ : Alloc,
+        st'.heap.get? dstId = some a₁ ∧
+        a₁.dims = a₀.dims ∧ a₁.elemSize = a₀.elemSize ∧
+        a₁.storage = a₀.storage ∧ a₁.alive = a₀.alive ∧
+        (∀ key : Coord, ¬ CellInWrittenRegion [dstBuf] dstId a₀.dims key →
+          a₁.cells key = a₀.cells key) ∧
+        ∀ c : Coord, dstBuf.ContainsCoord c →
+          let cCanon := canonCoord dstBuf.rank c
+          ∃ cSrc : Coord,
+            srcX.mapM (evalPureInt fnEnv (bindOutputCoords env dstX cCanon)) = .ok cSrc ∧
+            CopyCellPost st st' srcBuf dstBuf padBuf? c cCanon cSrc) := by
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := execCopyStmt_aliased_sound hPureX hExec
+  exact ⟨h1, h2, h3, h4, h5, fun dstId a₀ hB hG hAl hNb hCM hInj hDisjS hDisjP =>
+    h6 dstId a₀ hB hG hAl hNb hCM hInj (Or.inl hDisjS) hDisjP⟩
+
 /-- Precondition for a single destination coordinate `c` in `execCopyStmt_complete`. -/
 def CopyCellPre (st : RuntimeState) (srcBuf : BufferVal)
     (padBuf? : Option BufferVal) (c cSrc : Coord) : Prop :=
@@ -2142,11 +2202,9 @@ def CopyCellPre (st : RuntimeState) (srcBuf : BufferVal)
       (st.heap.readBuf padBuf c).isSome = true
     | none => True
 
-/-- **Progress / Completeness of `execCopyStmt`**:
-    whenever `dstBuf` is either empty/null OR live mutable non-broadcast with disjoint `srcBuf`/`padBuf?`,
-    and every coordinate in `Box.allCoords dstBuf.domain` evaluates `srcX` cleanly and has readable
-    `srcBuf` (or `padBuf` when out of `srcBuf`), `execCopyStmt` succeeds! -/
-theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
+/-- **Aliased-safe Completeness of `execCopyStmt`**: allows `srcBuf.backing = .alloc dstId`
+    unconditionally (since `dstId` remains live throughout the copy loop). -/
+theorem execCopyStmt_aliased_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
     {env : Env} {st : RuntimeState}
     {srcBuf dstBuf : BufferVal} {srcX : List Expr} {dstX : List Var} {padBuf? : Option BufferVal}
     (hPureX : isPureExprList srcX = true)
@@ -2156,7 +2214,6 @@ theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
         st.heap.get? dstId = some a₀ ∧
         a₀.alive = true ∧
         NonBroadcast dstBuf ∧
-        srcBuf.backing ≠ .alloc dstId ∧
         (∀ pb, padBuf? = some pb → pb.backing ≠ .alloc dstId) ∧
         ∀ c ∈ Box.allCoords dstBuf.domain,
           ∃ cSrc : Coord,
@@ -2164,7 +2221,7 @@ theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
             CopyCellPre st srcBuf padBuf? c cSrc) :
     ∃ st', execCopyStmt fnEnv td env st srcBuf srcX dstBuf dstX padBuf? = .ok st' := by
   unfold execCopyStmt
-  rcases hReady with hSkip | ⟨dstId, a₀, hBack, hGet0, hAl0, hNb, hDisjS, hDisjP, hAll⟩
+  rcases hReady with hSkip | ⟨dstId, a₀, hBack, hGet0, hAl0, hNb, hDisjP, hAll⟩
   · exact ⟨st, by simp [hSkip, pure, Except.pure]⟩
   · by_cases hSkip : (dstBuf.isEmpty || dstBuf.isNull) = true
     · exact ⟨st, by simp [hSkip, pure, Except.pure]⟩
@@ -2195,14 +2252,16 @@ theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
           (∀ c ∈ rem, c ∈ Box.allCoords dstBuf.domain) →
           s0.heap.allocs.length = st.heap.allocs.length →
           Heap.SameOutside [dstId] st.heap s0.heap →
-          (∃ a : Alloc, s0.heap.get? dstId = some a ∧ a.alive = true) →
+          (∃ a : Alloc, s0.heap.get? dstId = some a ∧ a.alive = true ∧ a.dims = a₀.dims ∧
+            ∀ key, (a₀.cells key).isSome = true → (a.cells key).isSome = true) →
           ∃ s1, rem.foldlM stepFn s0 = .ok s1 from
-        this (Box.allCoords dstBuf.domain) st (fun _ h => h) rfl (Heap.sameOutside_refl _ _) ⟨a₀, hGet0, hAl0⟩
+        this (Box.allCoords dstBuf.domain) st (fun _ h => h) rfl (Heap.sameOutside_refl _ _)
+          ⟨a₀, hGet0, hAl0, rfl, fun _ h => h⟩
       intro rem
       induction rem with
       | nil => intro s0 _ _ _ _; exact ⟨s0, rfl⟩
       | cons c rest ih =>
-        intro s0 hSub hLenS0 hFrameS0 ⟨a, hGetA, hAlA⟩
+        intro s0 hSub hLenS0 hFrameS0 ⟨a, hGetA, hAlA, hDimsA, hMonoA⟩
         have hcInAll : c ∈ Box.allCoords dstBuf.domain := hSub c List.mem_cons_self
         have hcCont : dstBuf.ContainsCoord c :=
           (containsCoord_iff_domain hNb c).mpr ((Box.mem_allCoords_iff _ _).mp hcInAll).2
@@ -2213,23 +2272,40 @@ theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
         have hStepC : ∃ sNext, stepFn s0 c = .ok sNext ∧
             sNext.heap.allocs.length = st.heap.allocs.length ∧
             Heap.SameOutside [dstId] st.heap sNext.heap ∧
-            ∃ a' : Alloc, sNext.heap.get? dstId = some a' ∧ a'.alive = true := by
+            ∃ a' : Alloc, sNext.heap.get? dstId = some a' ∧ a'.alive = true ∧ a'.dims = a₀.dims ∧
+              ∀ key, (a₀.cells key).isSome = true → (a'.cells key).isSome = true := by
           dsimp only [stepFn]
           simp only [bind, Except.bind, hEvR]
           by_cases hInS : (!srcBuf.isNull && srcBuf.containsCoord cSrc) = true
           · simp only [hInS, ↓reduceIte] at hBranch ⊢
-            obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp hBranch
-            have hvCur : s0.heap.readBuf srcBuf cSrc = some v := by
-              rw [readBuf_eq_of_sameOutside_len hFrameS0 hLenS0 hDisjS cSrc]; exact hv
+            obtain ⟨v, hvCur⟩ : ∃ v, s0.heap.readBuf srcBuf cSrc = some v := by
+              by_cases hSame : srcBuf.backing = .alloc dstId
+              · have hSrcContB : srcBuf.containsCoord cSrc = true := (Bool.and_eq_true _ _ |>.mp hInS).2
+                unfold Heap.readBuf at hBranch
+                rw [hSrcContB, hSame] at hBranch
+                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hGet0, hAl0] at hBranch
+                have hCellA : (a.cells (foldCoord a₀.dims (srcBuf.toAllocCoord cSrc))).isSome = true :=
+                  hMonoA _ hBranch
+                obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp hCellA
+                refine ⟨v, ?_⟩
+                unfold Heap.readBuf
+                rw [hSrcContB, hSame]
+                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hGetA, hAlA, Alloc.read, hDimsA, hv]
+              · obtain ⟨v, hv⟩ := Option.isSome_iff_exists.mp hBranch
+                exact ⟨v, by rw [readBuf_eq_of_sameOutside_len hFrameS0 hLenS0 hSame cSrc]; exact hv⟩
             obtain ⟨h', hw⟩ := writeBuf_exists hBack hGetA hAlA hcCont (v := v)
             obtain ⟨hSOw, hGetA', _, _⟩ := writeBuf_ok_props hBack hGetA hAlA hcCont hw
             exact ⟨{ s0 with heap := h' }, by simp [hvCur, hw],
               (writeBuf_allocs_length hw).trans hLenS0,
               Heap.sameOutside_trans hFrameS0 hSOw,
-              a.write (dstBuf.toAllocCoord c) v, hGetA', by simpa [Alloc.write] using hAlA⟩
+              a.write (dstBuf.toAllocCoord c) v, hGetA', by simpa [Alloc.write] using hAlA,
+              by simpa [Alloc.write] using hDimsA, fun key hk => by
+                simp only [Alloc.write]; split
+                · rfl
+                · exact hMonoA key hk⟩
           · simp only [hInS, Bool.false_eq_true, ↓reduceIte] at hBranch ⊢
             rcases (show padBuf? = none ∨ ∃ pb, padBuf? = some pb by cases padBuf? <;> simp) with hpad | ⟨padBuf, hpad⟩
-            · exact ⟨s0, by simp [hpad], hLenS0, hFrameS0, a, hGetA, hAlA⟩
+            · exact ⟨s0, by simp [hpad], hLenS0, hFrameS0, a, hGetA, hAlA, hDimsA, hMonoA⟩
             · simp only [hpad] at hBranch ⊢
               rcases hBranch with ⟨hInP, hRdP⟩
               simp only [hInP, ↓reduceIte]
@@ -2241,10 +2317,38 @@ theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
               exact ⟨{ s0 with heap := h' }, by simp [hvCur, hw],
                 (writeBuf_allocs_length hw).trans hLenS0,
                 Heap.sameOutside_trans hFrameS0 hSOw,
-                a.write (dstBuf.toAllocCoord c) v, hGetA', by simpa [Alloc.write] using hAlA⟩
+                a.write (dstBuf.toAllocCoord c) v, hGetA', by simpa [Alloc.write] using hAlA,
+                by simpa [Alloc.write] using hDimsA, fun key hk => by
+                  simp only [Alloc.write]; split
+                  · rfl
+                  · exact hMonoA key hk⟩
         obtain ⟨sNext, hStepOk, hLenN, hFrameN, hAliveN⟩ := hStepC
         simp only [bind, Except.bind, hStepOk]
         exact ih sNext (fun x hx => hSub x (List.mem_cons_of_mem _ hx)) hLenN hFrameN hAliveN
+
+/-- **Progress / Completeness of `execCopyStmt`**:
+    whenever `dstBuf` is either empty/null OR live mutable non-broadcast with disjoint `srcBuf`/`padBuf?`,
+    and every coordinate in `Box.allCoords dstBuf.domain` evaluates `srcX` cleanly and has readable
+    `srcBuf` (or `padBuf` when out of `srcBuf`), `execCopyStmt` succeeds! -/
+theorem execCopyStmt_complete {fnEnv : PureExprEnv} {td : TaskId → Bool}
+    {env : Env} {st : RuntimeState}
+    {srcBuf dstBuf : BufferVal} {srcX : List Expr} {dstX : List Var} {padBuf? : Option BufferVal}
+    (hPureX : isPureExprList srcX = true)
+    (hReady : (dstBuf.isEmpty || dstBuf.isNull) = true ∨
+      ∃ (dstId : AllocId) (a₀ : Alloc),
+        dstBuf.backing = .alloc dstId ∧
+        st.heap.get? dstId = some a₀ ∧
+        a₀.alive = true ∧
+        NonBroadcast dstBuf ∧
+        srcBuf.backing ≠ .alloc dstId ∧
+        (∀ pb, padBuf? = some pb → pb.backing ≠ .alloc dstId) ∧
+        ∀ c ∈ Box.allCoords dstBuf.domain,
+          ∃ cSrc : Coord,
+            srcX.mapM (evalPureInt fnEnv (bindOutputCoords env dstX c)) = .ok cSrc ∧
+            CopyCellPre st srcBuf padBuf? c cSrc) :
+    ∃ st', execCopyStmt fnEnv td env st srcBuf srcX dstBuf dstX padBuf? = .ok st' :=
+  execCopyStmt_aliased_complete hPureX (hReady.elim Or.inl fun ⟨dstId, a₀, h1, h2, h3, h4, _, h6, h7⟩ =>
+    Or.inr ⟨dstId, a₀, h1, h2, h3, h4, h6, h7⟩)
 
 /-! ### `bindOutputCoords`, `unslicedDim`, and Copy-Edge Semantic Helpers -/
 
@@ -2995,5 +3099,1003 @@ theorem classifyExtOutputCopy_spec {o : FuncOutput} {rank : Nat} {inputs : List 
                   exact ⟨hSl, rfl, hImp⟩
                 · simp [hOk] at hg
             · simp [hSl] at hg
+
+/-! ### Stage 3b View Lemmas: Bijective `transpose`, `.sliceView` Bridge, and `.shiftedMakeBuffer` -/
+
+/-- Inverse coordinate mapping of a `transpose` view (`c_parent[pd] = c_child[cd]` where `perm[cd] = some pd`).
+    Matches `evalEdgeMap` for `.transposeView perm _`. -/
+def transposeInvCoord (r : Nat) (perm : List (Option Nat)) (c : Coord) : Coord :=
+  (List.range r).map fun pd =>
+    match (perm.zipIdx).find? (fun (p?, _) => p? == some pd) with
+    | some (_, cd) => c.getD cd 0
+    | none => 0
+
+theorem transposeInvCoord_length (r : Nat) (perm : List (Option Nat)) (c : Coord) :
+    (transposeInvCoord r perm c).length = r := by
+  simp [transposeInvCoord]
+
+private theorem zipIdx_nodup {α : Type _} (l : List α) (n : Nat) : (l.zipIdx n).Nodup := by
+  have hGe : ∀ (xs : List α) (m : Nat) (p : α × Nat), p ∈ xs.zipIdx m → m ≤ p.2 := by
+    intro xs; induction xs with
+    | nil => intro _ _ hp; simp at hp
+    | cons x xr ih =>
+      intro m p hp
+      simp only [List.zipIdx_cons, List.mem_cons] at hp
+      rcases hp with rfl | hmem
+      · exact Nat.le_refl _
+      · have := ih (m + 1) p hmem; omega
+  induction l generalizing n with
+  | nil => simp
+  | cons x xr ih =>
+    simp only [List.zipIdx_cons]
+    refine List.nodup_cons.mpr ⟨fun hmem => ?_, ih (n + 1)⟩
+    have := hGe xr (n + 1) (x, n) hmem; omega
+
+private theorem dropTrailingBroadcasts_prefix_props (xs : List DimVal) :
+    (dropTrailingBroadcasts xs).length ≤ xs.length ∧
+    (∀ i < (dropTrailingBroadcasts xs).length, (dropTrailingBroadcasts xs)[i]? = xs[i]?) ∧
+    (∀ i, (dropTrailingBroadcasts xs).length ≤ i → i < xs.length →
+      ∃ d, xs[i]? = some d ∧ d.stride = 0) := by
+  have hRev : ∀ (ys : List DimVal),
+      (ys.dropWhile DimVal.isBroadcast).length ≤ ys.length ∧
+      (∀ j < (ys.dropWhile DimVal.isBroadcast).length,
+        (ys.dropWhile DimVal.isBroadcast)[j]? =
+          ys[j + (ys.length - (ys.dropWhile DimVal.isBroadcast).length)]?) ∧
+      (∀ j < ys.length - (ys.dropWhile DimVal.isBroadcast).length,
+        ∃ d, ys[j]? = some d ∧ d.stride = 0) := by
+    intro ys; induction ys with
+    | nil => simp
+    | cons y yr ih =>
+      rw [List.dropWhile_cons]
+      cases hy : y.isBroadcast with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        refine ⟨Nat.le_refl _, fun _ _ => by simp, fun _ hj => by simp at hj⟩
+      | true =>
+        simp only [↓reduceIte]
+        have hy0 : y.stride = 0 := by simp only [DimVal.isBroadcast, Bool.and_eq_true, beq_iff_eq] at hy; exact hy.2
+        obtain ⟨hL, hG, hZ⟩ := ih
+        refine ⟨by simp; omega, fun j hj => ?_, fun j hj => ?_⟩
+        · have hIdx : j + ((y :: yr).length - (yr.dropWhile DimVal.isBroadcast).length) =
+              (j + (yr.length - (yr.dropWhile DimVal.isBroadcast).length)) + 1 := by
+            simp only [List.length_cons]; omega
+          rw [hIdx, List.getElem?_cons_succ]; exact hG j hj
+        · cases j with
+          | zero => exact ⟨y, rfl, hy0⟩
+          | succ j' => exact hZ j' (by simp at hj; omega)
+  unfold dropTrailingBroadcasts
+  obtain ⟨hL, hG, hZ⟩ := hRev xs.reverse
+  have hRLen : xs.reverse.length = xs.length := List.length_reverse
+  rw [hRLen] at hL hG hZ
+  set dw := xs.reverse.dropWhile DimVal.isBroadcast
+  have hDwRevLen : dw.reverse.length = dw.length := List.length_reverse
+  refine ⟨by rw [hDwRevLen]; exact hL, fun i hi => ?_, fun i hGe hi => ?_⟩
+  · have hiDw : i < dw.length := hDwRevLen ▸ hi
+    rw [List.getElem?_reverse hiDw]
+    have hj : dw.length - 1 - i < dw.length := by omega
+    rw [hG _ hj, List.getElem?_reverse (by omega)]
+    congr 1; omega
+  · have hGeDw : dw.length ≤ i := hDwRevLen ▸ hGe
+    have hj : xs.length - 1 - i < xs.length - dw.length := by omega
+    obtain ⟨d, hd, hs0⟩ := hZ _ hj
+    rw [List.getElem?_reverse (by omega)] at hd
+    exact ⟨d, by simpa [show xs.length - 1 - (xs.length - 1 - i) = i by omega] using hd, hs0⟩
+
+theorem isBijectivePerm_props {r : Nat} {perm : List (Option Nat)}
+    (hBij : isBijectivePerm r perm = true) :
+    perm.length = r ∧
+    (∀ k < r, ∃! i, i < r ∧ perm[i]? = some (some k)) ∧
+    (∀ i < r, ∃ k < r, perm[i]? = some (some k)) := by
+  unfold isBijectivePerm at hBij
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at hBij
+  rcases hBij with ⟨hLen, ⟨⟨hIdxsLen, hIdxsLt⟩, hEraseLen⟩⟩
+  set idxs := perm.filterMap id
+  have hAllSome : ∀ (ps : List (Option Nat)), (ps.filterMap id).length = ps.length →
+      (∀ i < ps.length, ∃ k, ps[i]? = some (some k) ∧ (ps.filterMap id)[i]? = some k) := by
+    intro ps; induction ps with
+    | nil => intro _ i hi; simp at hi
+    | cons p rest ih =>
+      intro hEq
+      have hFmLe : ∀ (l : List (Option Nat)), (l.filterMap id).length ≤ l.length := by
+        intro l; induction l with
+        | nil => simp
+        | cons x lr ihl => cases x <;> simp <;> omega
+      cases p with
+      | none =>
+        simp only [List.filterMap_cons, id_eq, List.length_cons] at hEq
+        have := hFmLe rest; omega
+      | some k =>
+        simp only [List.filterMap_cons, id_eq, List.length_cons, Nat.add_right_cancel_iff] at hEq
+        intro i hi
+        cases i with
+        | zero => exact ⟨k, rfl, rfl⟩
+        | succ i' => exact ih hEq i' (by simpa using hi)
+  have hEachSome : ∀ i < r, ∃ k, perm[i]? = some (some k) ∧ idxs[i]? = some k :=
+    fun i hi => hAllSome perm (hIdxsLen.trans hLen.symm) i (hLen.symm ▸ hi)
+  have hEach : ∀ i < r, ∃ k < r, perm[i]? = some (some k) := by
+    intro i hi
+    obtain ⟨k, hpk, hik⟩ := hEachSome i hi
+    exact ⟨k, hIdxsLt k (List.mem_of_getElem? hik), hpk⟩
+  have hEraseNodup : ∀ (l : List Nat), l.eraseDups.length = l.length → l.Nodup := by
+    intro l hEq
+    have hSub : ∀ (xs acc : List Nat), (List.eraseDupsBy.loop (· == ·) xs acc).length ≤ xs.length + acc.length := by
+      intro xs; induction xs with
+      | nil => intro acc; simp [List.eraseDupsBy.loop]
+      | cons x xr ih =>
+        intro acc; simp only [List.eraseDupsBy.loop]; split
+        · have := ih acc; simp only [List.length_cons]; omega
+        · have := ih (x :: acc); simp only [List.length_cons] at this ⊢; omega
+    have hLoopNd : ∀ (xs acc : List Nat), acc.Nodup →
+        (List.eraseDupsBy.loop (· == ·) xs acc).length = xs.length + acc.length →
+        xs.Nodup ∧ ∀ x ∈ xs, x ∉ acc := by
+      intro xs; induction xs with
+      | nil => intro acc _ _; exact ⟨List.nodup_nil, fun _ h => by simp at h⟩
+      | cons x xr ih =>
+        intro acc hAccNd hLenL
+        simp only [List.eraseDupsBy.loop] at hLenL
+        split at hLenL
+        · have := hSub xr acc; simp only [List.length_cons] at hLenL; omega
+        · rename_i hNotIn
+          have hxNotAcc : x ∉ acc := by
+            intro hmem
+            have : acc.any (fun a => x == a) = true := List.any_eq_true.mpr ⟨x, hmem, beq_self_eq_true x⟩
+            rw [this] at hNotIn; cases hNotIn
+          have hStep := ih (x :: acc) (List.nodup_cons.mpr ⟨hxNotAcc, hAccNd⟩) (by
+            simp only [List.length_cons] at hLenL ⊢; omega)
+          refine ⟨List.nodup_cons.mpr ⟨fun hmem => hStep.2 x hmem List.mem_cons_self, hStep.1⟩,
+            fun y hy => ?_⟩
+          rcases List.mem_cons.mp hy with rfl | hmem
+          · exact hxNotAcc
+          · intro hyAcc; exact hStep.2 y hmem (List.mem_cons_of_mem _ hyAcc)
+    exact (hLoopNd l [] List.nodup_nil (by simpa [List.eraseDups, List.eraseDupsBy] using hEq)).1
+  have hIdxsNd : idxs.Nodup := hEraseNodup idxs (hEraseLen.trans hIdxsLen.symm)
+  have hCard : ∀ (l₁ l₂ : List Nat), l₁.Nodup → (∀ x ∈ l₁, x ∈ l₂) → l₁.length ≤ l₂.length := by
+    intro l₁; induction l₁ with
+    | nil => intros; simp
+    | cons a r' ih' =>
+      intro l₂ hnd hsub
+      obtain ⟨haNot, hndR⟩ := List.nodup_cons.mp hnd
+      have haMem : a ∈ l₂ := hsub a List.mem_cons_self
+      have h1 := ih' (l₂.erase a) hndR (fun x hx =>
+        (List.mem_erase_of_ne (fun (h : x = a) => haNot (h ▸ hx))).mpr (hsub x (List.mem_cons_of_mem _ hx)))
+      have h2 : (l₂.erase a).length + 1 = l₂.length := by
+        rw [List.length_erase_of_mem haMem]; have := List.length_pos_of_mem haMem; omega
+      simp only [List.length_cons]; omega
+  have hMemAll : ∀ k < r, k ∈ idxs := by
+    intro k hk
+    by_contra hNot
+    have hSubErase : ∀ x ∈ idxs, x ∈ (List.range r).erase k := fun x hx =>
+      (List.mem_erase_of_ne (fun (hEq : x = k) => hNot (hEq ▸ hx))).mpr (List.mem_range.mpr (hIdxsLt x hx))
+    have hLe := hCard idxs ((List.range r).erase k) hIdxsNd hSubErase
+    rw [hIdxsLen, List.length_erase_of_mem (List.mem_range.mpr hk), List.length_range] at hLe
+    omega
+  have hUniq : ∀ k < r, ∃! i, i < r ∧ perm[i]? = some (some k) := by
+    intro k hk
+    obtain ⟨i, hi, hik⟩ := List.getElem_of_mem (hMemAll k hk)
+    have hiR : i < r := hIdxsLen ▸ hi
+    obtain ⟨k', hpk', hik'⟩ := hEachSome i hiR
+    rw [List.getElem?_eq_getElem hi, hik, Option.some.injEq] at hik'
+    subst k'
+    refine ⟨i, ⟨hiR, hpk'⟩, fun j ⟨hjR, hpj⟩ => ?_⟩
+    obtain ⟨kj, hpkj, hij⟩ := hEachSome j hjR
+    rw [hpj, Option.some.injEq, Option.some.injEq] at hpkj; subst kj
+    have hNodupInj : ∀ (l : List Nat), l.Nodup → ∀ (a b : Nat), a < l.length → b < l.length →
+        l[a]? = l[b]? → a = b := by
+      intro l; induction l with
+      | nil => intro _ a _ ha; simp at ha
+      | cons x xr ihl =>
+        intro hnd a b ha hb hEq
+        obtain ⟨hxNot, hndR⟩ := List.nodup_cons.mp hnd
+        cases a with
+        | zero =>
+          cases b with
+          | zero => rfl
+          | succ b' =>
+            simp only [List.getElem?_cons_zero, List.getElem?_cons_succ] at hEq
+            exact absurd (List.mem_of_getElem? hEq.symm) hxNot
+        | succ a' =>
+          cases b with
+          | zero =>
+            simp only [List.getElem?_cons_zero, List.getElem?_cons_succ] at hEq
+            exact absurd (List.mem_of_getElem? hEq) hxNot
+          | succ b' =>
+            simp only [List.getElem?_cons_succ] at hEq
+            exact congrArg Nat.succ (ihl hndR a' b' (by simpa using ha) (by simpa using hb) hEq)
+    exact hNodupInj idxs hIdxsNd j i (by omega) hi (by rw [hij, List.getElem?_eq_getElem hi, hik])
+  exact ⟨hLen, hUniq, hEach⟩
+
+theorem transposeInvCoord_getD_of_perm {r i k : Nat} {perm : List (Option Nat)}
+    (hBij : isBijectivePerm r perm = true) (hi : i < r) (hk : k < r)
+    (hp : perm[i]? = some (some k)) (c : Coord) :
+    (transposeInvCoord r perm c).getD k 0 = c.getD i 0 := by
+  obtain ⟨hLen, hUniq, _⟩ := isBijectivePerm_props hBij
+  simp only [transposeInvCoord, List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_range hk, Option.map_some, Option.getD_some]
+  cases hf : (perm.zipIdx).find? (fun (p?, _) => p? == some k) with
+  | none =>
+    have hAll := List.find?_eq_none.mp hf (some k, i) (by
+      have hiL : i < (perm.zipIdx).length := by simp [hLen, hi]
+      have hG : (perm.zipIdx)[i] = (some k, i) := by
+        rw [List.getElem_zipIdx]
+        exact Prod.ext (Option.some.inj ((List.getElem?_eq_getElem (by omega)).symm.trans hp)) (by omega)
+      rw [← hG]; exact List.getElem_mem hiL)
+    simp at hAll
+  | some q =>
+    rcases q with ⟨p?, cd⟩
+    have hPred := List.find?_some hf; simp only [beq_iff_eq] at hPred; subst p?
+    have hMem := List.mem_of_find?_eq_some hf
+    obtain ⟨j, hj, hGj⟩ := List.getElem_of_mem hMem
+    have hjL : j < perm.length := by simpa using hj
+    rw [List.getElem_zipIdx, Prod.mk.injEq] at hGj
+    have hCdEq : cd = j := by omega
+    subst cd
+    have hjP : perm[j]? = some (some k) := by rw [List.getElem?_eq_getElem hjL, hGj.1]
+    obtain ⟨u, _, hu⟩ := hUniq k hk
+    have hEq : j = i := (hu j ⟨by omega, hjP⟩).trans (hu i ⟨hi, hp⟩).symm
+    subst hEq; rfl
+
+theorem transpose_nonBroadcast_props {b : BufferVal} {r : Nat} {perm : List (Option Nat)}
+    (hNb : NonBroadcast b) (hRank : b.rank = r) (hBij : isBijectivePerm r perm = true) :
+    (b.transpose perm).backing = b.backing ∧
+    (b.transpose perm).elemSize = b.elemSize ∧
+    (b.transpose perm).rank = r ∧
+    NonBroadcast (b.transpose perm) ∧
+    (∀ i < r, ∀ k, perm[i]? = some (some k) → (b.transpose perm).dims[i]? = b.dims[k]?) := by
+  obtain ⟨hLen, _, hEach⟩ := isBijectivePerm_props hBij
+  have hRawLen : (perm.map fun p => match p with | some idx => b.dim idx | none => DimVal.broadcast).length = r := by
+    simp [hLen]
+  have hRawNb : ∀ d ∈ perm.map (fun p => match p with | some idx => b.dim idx | none => DimVal.broadcast), d.stride ≠ 0 := by
+    intro d hd
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hd
+    have hiR : i < r := by simpa [hLen] using hi
+    obtain ⟨k, hk, hpk⟩ := hEach i hiR
+    have hpi : perm[i]'(by omega) = some k := Option.some.inj ((List.getElem?_eq_getElem (by omega)).symm.trans hpk)
+    simp only [List.getElem_map, hpi]
+    have hkB : k < b.dims.length := by rw [← BufferVal.rank, hRank]; exact hk
+    have hDimK : b.dim k = b.dims[k] := by simp [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hkB]
+    rw [hDimK]; exact hNb b.dims[k] (List.getElem_mem hkB)
+  have hDimsEq : (b.transpose perm).dims =
+      perm.map (fun p => match p with | some idx => b.dim idx | none => DimVal.broadcast) := by
+    unfold BufferVal.transpose
+    dsimp only
+    exact dropTrailingBroadcasts_of_all_nonzero hRawNb
+  refine ⟨rfl, rfl, ?_, ?_, ?_⟩
+  · unfold BufferVal.rank; rw [hDimsEq, hRawLen]
+  · unfold NonBroadcast; rw [hDimsEq]; exact hRawNb
+  · intro i hi k hpk
+    rw [hDimsEq, List.getElem?_map, hpk]
+    obtain ⟨k', hk', hpk'⟩ := hEach i hi
+    rw [hpk, Option.some.injEq, Option.some.injEq] at hpk'; subst k'
+    have hkB : k < b.dims.length := by rw [← BufferVal.rank, hRank]; exact hk'
+    simp [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hkB]
+
+theorem axisExpr_composeTranspose_eval_bijective {r : Nat} {perm : List (Option Nat)}
+    (hBij : isBijectivePerm r perm = true) (ae : AxisExpr) (defFn : Nat → Int) (c : Coord)
+    (hRange : ∀ p ∈ ae.terms, p.1 < r) :
+    (ae.composeTranspose perm defFn).eval c = ae.eval (transposeInvCoord r perm c) := by
+  obtain ⟨hLen, hUniq, _⟩ := isBijectivePerm_props hBij
+  have hMatch : ∀ (k : Nat) (s : Int), k < r →
+      ∃ i < r, perm[i]? = some (some k) ∧
+        ((perm.zipIdx).filterMap fun (p, newIdx) => if p == some k then some (newIdx, s) else none) = [(i, s)] := by
+    intro k s hk
+    obtain ⟨i, ⟨hi, hpi⟩, hiU⟩ := hUniq k hk
+    refine ⟨i, hi, hpi, ?_⟩
+    set xs := (perm.zipIdx).filterMap fun (p, newIdx) => if p == some k then some (newIdx, s) else none
+    have hMem : ∀ q ∈ xs, q = (i, s) := by
+      intro q hq; rw [List.mem_filterMap] at hq
+      rcases hq with ⟨⟨p?, idx⟩, hmem, hEq⟩
+      by_cases hBeq : (p? == some k) = true
+      · simp only [hBeq, ↓reduceIte, Option.some.injEq] at hEq; subst q
+        have hP : p? = some k := beq_iff_eq.mp hBeq; subst p?
+        obtain ⟨j, hj, hGj⟩ := List.getElem_of_mem hmem
+        have hjL : j < perm.length := by simpa using hj
+        rw [List.getElem_zipIdx, Prod.mk.injEq] at hGj
+        have hIdxEq : idx = j := by omega
+        subst idx
+        have hEqI : j = i := hiU j ⟨by omega, by rw [List.getElem?_eq_getElem hjL, hGj.1]⟩
+        subst hEqI; rfl
+      · simp only [hBeq, Bool.false_eq_true, ↓reduceIte] at hEq; cases hEq
+    have hIn : (i, s) ∈ xs := by
+      rw [List.mem_filterMap]
+      refine ⟨(some k, i), ?_, by simp⟩
+      have hiL : i < (perm.zipIdx).length := by simp [hLen, hi]
+      have hG : (perm.zipIdx)[i] = (some k, i) := by
+        rw [List.getElem_zipIdx]
+        exact Prod.ext (Option.some.inj ((List.getElem?_eq_getElem (by omega)).symm.trans hpi)) (by omega)
+      rw [← hG]; exact List.getElem_mem hiL
+    have hNd : xs.Nodup := by
+      have hZNd : (perm.zipIdx).Nodup := zipIdx_nodup perm 0
+      have hFmNd : ∀ (l : List (Option Nat × Nat)), l.Nodup →
+          (l.filterMap fun (p, newIdx) => if p == some k then some (newIdx, s) else none).Nodup := by
+        intro l; induction l with
+        | nil => intro _; simp
+        | cons x lr ih =>
+          intro hnd; obtain ⟨hxNot, hndR⟩ := List.nodup_cons.mp hnd
+          rcases x with ⟨p?, idx⟩
+          simp only [List.filterMap_cons]
+          by_cases hEq : (p? == some k) = true
+          · simp only [hEq, ↓reduceIte]
+            have hp := beq_iff_eq.mp hEq; subst p?
+            refine List.nodup_cons.mpr ⟨fun hmem => ?_, ih hndR⟩
+            rw [List.mem_filterMap] at hmem; rcases hmem with ⟨⟨p2, idx2⟩, hm2, heq2⟩
+            by_cases h2 : (p2 == some k) = true
+            · simp only [h2, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at heq2
+              have hp2 := beq_iff_eq.mp h2; subst p2
+              rcases heq2 with ⟨rfl, _⟩; exact hxNot hm2
+            · simp only [h2, Bool.false_eq_true, ↓reduceIte] at heq2; cases heq2
+          · simp only [hEq, Bool.false_eq_true, ↓reduceIte]; exact ih hndR
+      exact hFmNd _ hZNd
+    cases hxs : xs with
+    | nil => rw [hxs] at hIn; simp at hIn
+    | cons a rest =>
+      have ha : a = (i, s) := hMem a (by rw [hxs]; exact List.mem_cons_self)
+      subst ha
+      cases rest with
+      | nil => rfl
+      | cons b rest' =>
+        rw [hxs] at hNd
+        have hb : b = (i, s) := hMem b (by rw [hxs]; exact List.mem_cons_of_mem _ List.mem_cons_self)
+        subst hb; exact absurd List.mem_cons_self (List.nodup_cons.mp hNd).1
+  unfold AxisExpr.composeTranspose
+  suffices ∀ (ts : List (Nat × Int)) (acc : AxisExpr),
+      (∀ p ∈ ts, p.1 < r) →
+      (ts.foldl (fun acc (k, s) =>
+        let matchingNew := (perm.zipIdx).filterMap fun (p, newIdx) =>
+          if p == some k then some (newIdx, s) else none
+        if matchingNew.isEmpty then { acc with offset := acc.offset + s * defFn k }
+        else { acc with terms := acc.terms ++ matchingNew }) acc).eval c =
+      acc.eval c + ts.foldl (fun s0 (k, s) => s0 + s * (transposeInvCoord r perm c).getD k 0) 0 by
+    have hMain := this ae.terms ⟨ae.offset, []⟩ hRange
+    simpa [AxisExpr.eval] using hMain
+  intro ts; induction ts with
+  | nil => intro acc _; simp
+  | cons t tr ih =>
+    intro acc hts
+    rcases t with ⟨k, s⟩
+    have hk : k < r := hts (k, s) List.mem_cons_self
+    obtain ⟨i, hi, hpi, hM⟩ := hMatch k s hk
+    simp only [List.foldl_cons, hM, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]
+    rw [ih _ (fun p hp => hts p (List.mem_cons_of_mem _ hp))]
+    have hEvalApp : ({ acc with terms := acc.terms ++ [(i, s)] } : AxisExpr).eval c =
+        acc.eval c + s * c.getD i 0 := by
+      simp [AxisExpr.eval, List.foldl_append]; omega
+    have hShift : ∀ (xs : List (Nat × Int)) (init : Int),
+        xs.foldl (fun s0 (j, w) => s0 + w * (transposeInvCoord r perm c).getD j 0) init =
+        init + xs.foldl (fun s0 (j, w) => s0 + w * (transposeInvCoord r perm c).getD j 0) 0 := by
+      intro xs; induction xs with
+      | nil => intro _; simp
+      | cons x xr ihx =>
+        intro init; rcases x with ⟨j, w⟩
+        simp only [List.foldl_cons]; rw [ihx (init + w * _), ihx (0 + w * _)]; omega
+    rw [hEvalApp, hShift tr (0 + s * (transposeInvCoord r perm c).getD k 0),
+        transposeInvCoord_getD_of_perm hBij hi hk hpi c]
+    omega
+
+theorem transpose_toAllocCoord_of_nonBroadcast {b : BufferVal} {r : Nat} {perm : List (Option Nat)}
+    (hNb : NonBroadcast b) (hRank : b.rank = r) (hCM : CoordMapInRange b)
+    (hBij : isBijectivePerm r perm = true) (c : Coord) :
+    (b.transpose perm).toAllocCoord c = b.toAllocCoord (transposeInvCoord r perm c) := by
+  obtain ⟨_, _, hTRank, _, _⟩ := transpose_nonBroadcast_props hNb hRank hBij
+  obtain ⟨hLen, _, _⟩ := isBijectivePerm_props hBij
+  have hTake : perm.take (b.transpose perm).dims.length = perm := by
+    have hL : (b.transpose perm).dims.length = r := hTRank
+    rw [hL, ← hLen, List.take_length]
+  unfold BufferVal.toAllocCoord CoordMap.eval
+  have hCMT : (b.transpose perm).coordMap = b.coordMap.composeTranspose perm
+      (fun k => let dk := b.dim k; if dk.stride == 0 || dk.foldFactor > 0 then 0 else dk.min) :=
+    congrArg (fun p => b.coordMap.composeTranspose p _) hTake
+  rw [hCMT, CoordMap.composeTranspose, List.map_map]
+  apply List.map_congr_left
+  intro ae hae
+  exact axisExpr_composeTranspose_eval_bijective hBij ae _ c (fun p hp => hRank ▸ hCM ae hae p hp)
+
+theorem transpose_containsCoord_iff {b : BufferVal} {r : Nat} {perm : List (Option Nat)}
+    (hRank : b.rank ≤ r) (hBij : isBijectivePerm r perm = true) (c : Coord) :
+    (b.transpose perm).ContainsCoord c ↔ b.ContainsCoord (transposeInvCoord r perm c) := by
+  obtain ⟨hLen, hUniq, hEach⟩ := isBijectivePerm_props hBij
+  set rawDims := perm.map fun p => match p with | some idx => b.dim idx | none => DimVal.broadcast
+  set finalDims := dropTrailingBroadcasts rawDims
+  obtain ⟨hFLen, hFGet, hFDrop⟩ := dropTrailingBroadcasts_prefix_props rawDims
+  have hFLen' : finalDims.length ≤ rawDims.length := hFLen
+  have hRawLen : rawDims.length = r := by simp [rawDims, hLen]
+  constructor
+  · intro hc k dk hdk
+    have hkB : k < b.dims.length := (List.getElem?_eq_some_iff.mp hdk).1
+    have hkR : k < r := Nat.lt_of_lt_of_le hkB hRank
+    obtain ⟨i, ⟨hi, hpi⟩, _⟩ := hUniq k hkR
+    rw [transposeInvCoord_getD_of_perm hBij hi hkR hpi c]
+    have hRawI : rawDims[i]? = some dk := by
+      simp only [rawDims, List.getElem?_map, hpi, Option.map_some]
+      simp [BufferVal.dim, List.getD_eq_getElem?_getD, hdk]
+    by_cases hLt : i < finalDims.length
+    · have hFI : (b.transpose perm).dims[i]? = some dk := by
+        change finalDims[i]? = some dk; rw [hFGet i hLt, hRawI]
+      exact hc i dk hFI
+    · obtain ⟨d', hd', hs0⟩ := hFDrop i (Nat.le_of_not_lt hLt) (by omega)
+      rw [hRawI, Option.some.injEq] at hd'; subst d'
+      exact Or.inl hs0
+  · intro hc i di hdi
+    have hiF : i < finalDims.length := (List.getElem?_eq_some_iff.mp hdi).1
+    have hiR : i < r := by omega
+    obtain ⟨k, hkR, hpi⟩ := hEach i hiR
+    have hRawI : rawDims[i]? = some di := (hFGet i hiF).symm.trans hdi
+    simp only [rawDims, List.getElem?_map, hpi, Option.map_some, Option.some.injEq] at hRawI
+    rw [← transposeInvCoord_getD_of_perm hBij hiR hkR hpi c]
+    by_cases hkB : k < b.dims.length
+    · have hDimK : b.dim k = b.dims[k] := by
+        simp [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hkB]
+      rw [hDimK] at hRawI; subst di
+      exact hc k b.dims[k] (List.getElem?_eq_getElem hkB)
+    · have hDimK : b.dim k = DimVal.broadcast := by
+        simp [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_none (Nat.le_of_not_lt hkB)]
+      rw [hDimK] at hRawI; subst di
+      exact Or.inl rfl
+
+theorem injectiveStorage_transpose {b : BufferVal} {allocDims : List DimVal} {r : Nat}
+    {perm : List (Option Nat)}
+    (hNb : NonBroadcast b) (hRank : b.rank = r) (hCM : CoordMapInRange b)
+    (hBij : isBijectivePerm r perm = true) (hInj : InjectiveStorage b allocDims) :
+    InjectiveStorage (b.transpose perm) allocDims := by
+  obtain ⟨_, _, hTRank, _, _⟩ := transpose_nonBroadcast_props hNb hRank hBij
+  obtain ⟨_, _, hEach⟩ := isBijectivePerm_props hBij
+  intro c₁ c₂ hc₁ hc₂ hFold d hd
+  rw [hTRank] at hd
+  obtain ⟨k, hk, hpd⟩ := hEach d hd
+  have hc₁' := (transpose_containsCoord_iff (le_of_eq hRank) hBij c₁).mp hc₁
+  have hc₂' := (transpose_containsCoord_iff (le_of_eq hRank) hBij c₂).mp hc₂
+  rw [transpose_toAllocCoord_of_nonBroadcast hNb hRank hCM hBij c₁,
+      transpose_toAllocCoord_of_nonBroadcast hNb hRank hCM hBij c₂] at hFold
+  have hEq := hInj _ _ hc₁' hc₂' hFold k (hRank.symm ▸ hk)
+  rw [transposeInvCoord_getD_of_perm hBij hd hk hpd c₁,
+      transposeInvCoord_getD_of_perm hBij hd hk hpd c₂] at hEq
+  exact hEq
+
+/-- For a possibly-broadcast buffer `b` whose `coordMap = CoordMap.identity b.dims.length`
+    (such as an external input or constant buffer) and storage dims `storageDims = b.dims`,
+    `transpose` preserves `foldCoord storageDims` on every coordinate even when
+    `dropTrailingBroadcasts` drops broadcast dimensions! -/
+theorem transpose_foldCoord_of_identity {b : BufferVal} {r : Nat} {perm : List (Option Nat)}
+    (hRank : b.rank ≤ r) (hId : b.coordMap = CoordMap.identity b.dims.length)
+    (hBij : isBijectivePerm r perm = true) (c : Coord) :
+    foldCoord b.dims ((b.transpose perm).toAllocCoord c) =
+      foldCoord b.dims (b.toAllocCoord (transposeInvCoord r perm c)) := by
+  obtain ⟨hLen, hUniq, _⟩ := isBijectivePerm_props hBij
+  set rawDims := perm.map fun p => match p with | some idx => b.dim idx | none => DimVal.broadcast
+  set finalDims := dropTrailingBroadcasts rawDims
+  set effPerm := perm.take finalDims.length
+  obtain ⟨hFLen, _, hFDrop⟩ := dropTrailingBroadcasts_prefix_props rawDims
+  have hFLen' : finalDims.length ≤ rawDims.length := hFLen
+  have hRawLen : rawDims.length = r := by simp [rawDims, hLen]
+  apply List.ext_getElem?
+  intro k
+  simp only [foldCoord, List.getElem?_map, List.getElem?_zipIdx]
+  by_cases hk : k < b.dims.length
+  · rw [List.getElem?_eq_getElem hk]
+    simp only [Nat.zero_add, Option.map_some, Option.some.injEq]
+    by_cases hStr0 : b.dims[k].stride = 0
+    · simp [DimVal.slotCoord, hStr0]
+    · congr 1
+      have hkR : k < r := Nat.lt_of_lt_of_le hk hRank
+      obtain ⟨i, ⟨hi, hpi⟩, hiU⟩ := hUniq k hkR
+      have hiF : i < finalDims.length := by
+        by_contra hGe
+        obtain ⟨d', hd', hs0⟩ := hFDrop i (Nat.le_of_not_lt hGe) (by omega)
+        have hRawI : rawDims[i]? = some b.dims[k] := by
+          simp only [rawDims, List.getElem?_map, hpi, Option.map_some]
+          simp [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk]
+        rw [hRawI, Option.some.injEq] at hd'; subst d'; exact hStr0 hs0
+      -- Show `effPerm` matches `k` uniquely at `i`.
+      have hEffLen : effPerm.length = finalDims.length := by
+        simp [effPerm, List.length_take]; omega
+      have hEffI : effPerm[i]? = some (some k) := by
+        simp only [effPerm, List.getElem?_take, hiF, ↓reduceIte]; exact hpi
+      have hMatch : ((effPerm.zipIdx).filterMap fun (p, newIdx) =>
+          if p == some k then some (newIdx, (1 : Int)) else none) = [(i, 1)] := by
+        set xs := (effPerm.zipIdx).filterMap fun (p, newIdx) =>
+          if p == some k then some (newIdx, (1 : Int)) else none
+        have hMem : ∀ q ∈ xs, q = (i, 1) := by
+          intro q hq; rw [List.mem_filterMap] at hq
+          rcases hq with ⟨⟨p?, idx⟩, hmem, hEq⟩
+          by_cases hBeq : (p? == some k) = true
+          · simp only [hBeq, ↓reduceIte, Option.some.injEq] at hEq; subst q
+            have hP : p? = some k := beq_iff_eq.mp hBeq; subst p?
+            obtain ⟨j, hj, hGj⟩ := List.getElem_of_mem hmem
+            have hjL : j < effPerm.length := by simpa using hj
+            rw [List.getElem_zipIdx, Prod.mk.injEq] at hGj
+            have hIdxEq : idx = j := by omega
+            subst idx
+            have hjP : perm[j]? = some (some k) := by
+              have hE : effPerm[j]? = some (some k) := by rw [List.getElem?_eq_getElem hjL, hGj.1]
+              simpa [effPerm, List.getElem?_take, show j < finalDims.length by omega] using hE
+            have hEqI : j = i := hiU j ⟨by omega, hjP⟩
+            subst hEqI; rfl
+          · simp only [hBeq, Bool.false_eq_true, ↓reduceIte] at hEq; cases hEq
+        have hIn : (i, (1 : Int)) ∈ xs := by
+          rw [List.mem_filterMap]
+          refine ⟨(some k, i), ?_, by simp⟩
+          have hiL : i < (effPerm.zipIdx).length := by simp [hEffLen, hiF]
+          have hG : (effPerm.zipIdx)[i] = (some k, i) := by
+            rw [List.getElem_zipIdx]
+            exact Prod.ext (Option.some.inj ((List.getElem?_eq_getElem (by omega)).symm.trans hEffI)) (by omega)
+          rw [← hG]; exact List.getElem_mem hiL
+        have hNd : xs.Nodup := by
+          have hZNd : (effPerm.zipIdx).Nodup := zipIdx_nodup effPerm 0
+          have hFmNd : ∀ (l : List (Option Nat × Nat)), l.Nodup →
+              (l.filterMap fun (p, newIdx) => if p == some k then some (newIdx, (1 : Int)) else none).Nodup := by
+            intro l; induction l with
+            | nil => intro _; simp
+            | cons x lr ih =>
+              intro hnd; obtain ⟨hxNot, hndR⟩ := List.nodup_cons.mp hnd
+              rcases x with ⟨p?, idx⟩; simp only [List.filterMap_cons]
+              by_cases hEq : (p? == some k) = true
+              · simp only [hEq, ↓reduceIte]
+                have hp := beq_iff_eq.mp hEq; subst p?
+                refine List.nodup_cons.mpr ⟨fun hmem => ?_, ih hndR⟩
+                rw [List.mem_filterMap] at hmem; rcases hmem with ⟨⟨p2, idx2⟩, hm2, heq2⟩
+                by_cases h2 : (p2 == some k) = true
+                · simp only [h2, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at heq2
+                  have hp2 := beq_iff_eq.mp h2; subst p2
+                  rcases heq2 with ⟨rfl, _⟩; exact hxNot hm2
+                · simp only [h2, Bool.false_eq_true, ↓reduceIte] at heq2; cases heq2
+              · simp only [hEq, Bool.false_eq_true, ↓reduceIte]; exact ih hndR
+          exact hFmNd _ hZNd
+        cases hxs : xs with
+        | nil => rw [hxs] at hIn; simp at hIn
+        | cons a rest =>
+          have ha : a = (i, 1) := hMem a (by rw [hxs]; exact List.mem_cons_self)
+          subst ha
+          cases rest with
+          | nil => rfl
+          | cons b rest' =>
+            rw [hxs] at hNd
+            have hb : b = (i, 1) := hMem b (by rw [hxs]; exact List.mem_cons_of_mem _ List.mem_cons_self)
+            subst hb; exact absurd List.mem_cons_self (List.nodup_cons.mp hNd).1
+      -- Evaluate both sides at axis `k`.
+      have hRhs : (b.toAllocCoord (transposeInvCoord r perm c)).getD k 0 = c.getD i 0 := by
+        simp only [BufferVal.toAllocCoord, hId, CoordMap.eval, CoordMap.identity,
+          List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk,
+          Option.map_some, Option.getD_some, AxisExpr.eval_var]
+        exact transposeInvCoord_getD_of_perm hBij hi hkR hpi c
+      have hLhs : ((b.transpose perm).toAllocCoord c).getD k 0 = c.getD i 0 := by
+        simp only [BufferVal.toAllocCoord, BufferVal.transpose, hId, CoordMap.eval,
+          CoordMap.composeTranspose, CoordMap.identity, List.getD_eq_getElem?_getD,
+          List.getElem?_map, List.getElem?_range hk, Option.map_some, Option.getD_some]
+        change ((AxisExpr.var k).composeTranspose effPerm _).eval c = c.getD i 0
+        unfold AxisExpr.var AxisExpr.composeTranspose
+        simp only [List.foldl_cons, List.foldl_nil, hMatch, List.isEmpty_cons,
+          Bool.false_eq_true, ↓reduceIte, List.nil_append, AxisExpr.eval]
+        omega
+      rw [hLhs, hRhs]
+  · rw [List.getElem?_eq_none (Nat.le_of_not_lt hk)]; rfl
+
+theorem transpose_readBuf_eq_of_identity (h : Heap) {b : BufferVal} {r : Nat}
+    {perm : List (Option Nat)}
+    (hRank : b.rank ≤ r) (hId : b.coordMap = CoordMap.identity b.dims.length)
+    (hBij : isBijectivePerm r perm = true)
+    (hStorageDims : (∀ cb, b.backing = .const cb → cb.dims = b.dims) ∧
+      (∀ id a, b.backing = .alloc id → h.get? id = some a → a.dims = b.dims))
+    (c : Coord) :
+    h.readBuf (b.transpose perm) c = h.readBuf b (transposeInvCoord r perm c) := by
+  unfold Heap.readBuf
+  have hContIff : (b.transpose perm).containsCoord c = b.containsCoord (transposeInvCoord r perm c) := by
+    apply Bool.eq_iff_iff.mpr
+    rw [containsCoord_iff, containsCoord_iff]
+    exact transpose_containsCoord_iff hRank hBij c
+  rw [hContIff]
+  by_cases hC : b.containsCoord (transposeInvCoord r perm c) = true
+  · simp only [hC, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    change (match b.backing with
+      | .none => none
+      | .const cb => cb.read ((b.transpose perm).toAllocCoord c)
+      | .alloc id =>
+        match h.get? id with
+        | some a => if a.alive then a.read ((b.transpose perm).toAllocCoord c) else none
+        | none => none) = _
+    cases hbk : b.backing with
+    | none => rfl
+    | const cb =>
+      dsimp only
+      unfold ConstBuffer.read
+      rw [hStorageDims.1 cb hbk, transpose_foldCoord_of_identity hRank hId hBij c]
+    | alloc id =>
+      dsimp only
+      cases hG : h.get? id with
+      | none => rfl
+      | some a =>
+        dsimp only
+        split
+        · unfold Alloc.read
+          rw [hStorageDims.2 id a hbk hG, transpose_foldCoord_of_identity hRank hId hBij c]
+        · rfl
+  · simp [hC]
+
+/-- Diagonal coordinate-map invariant for Stage 3b `.shiftedMakeBuffer` chains:
+    each axis `d < b.rank` is either `AxisExpr.var d` (when folded) or `⟨offs[d], [(d, 1)]⟩`. -/
+def DiagonalCoordMap (b : BufferVal) (offs : List Int) : Prop :=
+  b.coordMap.length = b.rank ∧ offs.length = b.rank ∧
+  ∀ d < b.rank,
+    b.coordMap[d]? = some (if (b.dim d).foldFactor > 0 then AxisExpr.var d else ⟨offs.getD d 0, [(d, 1)]⟩)
+
+theorem diagonalCoordMap_identity (b : BufferVal) (hId : b.coordMap = CoordMap.identity b.rank) :
+    DiagonalCoordMap b (List.replicate b.rank 0) := by
+  refine ⟨by rw [hId]; simp [CoordMap.identity], by simp, fun d hd => ?_⟩
+  rw [hId]; simp only [CoordMap.identity, List.getElem?_map, List.getElem?_range hd, Option.map_some, Option.some.injEq]
+  split
+  · rfl
+  · simp [AxisExpr.var, List.getD_eq_getElem?_getD, hd]
+
+theorem diagonalCoordMap_cropDim {b : BufferVal} {offs : List Int}
+    (hDiag : DiagonalCoordMap b offs) (d : Nat) (lo hi : Int) :
+    DiagonalCoordMap (b.cropDim d lo hi) offs := by
+  refine ⟨by rw [BufferVal.cropDim_coordMap, BufferVal.cropDim_rank]; exact hDiag.1,
+    by rw [BufferVal.cropDim_rank]; exact hDiag.2.1, fun i hi' => ?_⟩
+  rw [BufferVal.cropDim_rank] at hi'
+  have hFlEq : ((b.cropDim d lo hi).dim i).foldFactor = (b.dim i).foldFactor := by
+    have hMap := (cropDim_dim_props b d lo hi i).2.1
+    unfold BufferVal.dim
+    simp only [List.getD_eq_getElem?_getD]
+    cases h1 : (b.cropDim d lo hi).dims[i]? <;> cases h2 : b.dims[i]? <;> simp_all
+  rw [BufferVal.cropDim_coordMap, hFlEq]
+  exact hDiag.2.2 i hi'
+
+theorem diagonalCoordMap_cropBuffer {b : BufferVal} {offs : List Int}
+    (hDiag : DiagonalCoordMap b offs) (bounds : List (Option Int × Option Int)) :
+    DiagonalCoordMap (b.cropBuffer bounds) offs := by
+  refine ⟨by rw [cropBuffer_coordMap, cropBuffer_rank]; exact hDiag.1,
+    by rw [cropBuffer_rank]; exact hDiag.2.1, fun i hi => ?_⟩
+  rw [cropBuffer_rank] at hi
+  have hFlEq : ((b.cropBuffer bounds).dim i).foldFactor = (b.dim i).foldFactor := by
+    have hMap := (cropBuffer_dim_props b bounds i).2.1
+    unfold BufferVal.dim
+    simp only [List.getD_eq_getElem?_getD]
+    cases h1 : (b.cropBuffer bounds).dims[i]? <;> cases h2 : b.dims[i]? <;> simp_all
+  rw [cropBuffer_coordMap, hFlEq]
+  exact hDiag.2.2 i hi
+
+theorem diagonalCoordMap_coordMapInRange {b : BufferVal} {offs : List Int}
+    (hDiag : DiagonalCoordMap b offs) : CoordMapInRange b := by
+  intro ae hae p hp
+  obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hae
+  have hdR : d < b.rank := hDiag.1 ▸ hd
+  have hGet := hDiag.2.2 d hdR
+  rw [List.getElem?_eq_getElem hd, Option.some.injEq] at hGet
+  rw [hGet] at hp
+  split at hp <;> simp only [AxisExpr.var, List.mem_singleton] at hp <;> subst p <;> exact hdR
+
+/-- Unconditional properties of `buildMakeBufferVal` emitted for `.shiftedMakeBuffer`
+    (valid whether `rawDims` is empty or non-empty). -/
+theorem shiftedMakeBuffer_any_props {parent : BufferVal} {atVals : List (Option Int)}
+    {esV : Int} {rawDims : List DimVal}
+    (hEs : esV ≥ 0)
+    (hRawNb : ∀ d ∈ rawDims, d.stride ≠ 0)
+    (hRawOk : ∀ d ∈ rawDims, d.allocExtent ≥ 0) :
+    ∃ child : BufferVal,
+      buildMakeBufferVal (some (.ptr (parent.bufferAt atVals))) esV rawDims = .ok child ∧
+      child.validate = true ∧
+      child.elemSize = esV ∧
+      child.dims = rawDims ∧
+      NonBroadcast child ∧
+      CoordMapInRange child ∧
+      (child.backing = parent.backing ∨ child.backing = .none) := by
+  have hDrop : dropTrailingBroadcasts rawDims = rawDims :=
+    dropTrailingBroadcasts_of_all_nonzero hRawNb
+  have hVal : ∀ (bk : BufBacking) (cm : CoordMap),
+      ({ backing := bk, elemSize := esV, dims := rawDims, coordMap := cm } : BufferVal).validate = true := by
+    intro bk cm
+    unfold BufferVal.validate
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+    exact ⟨hEs, fun d hd => hRawOk d hd⟩
+  cases hAt : parent.bufferAt atVals with
+  | none =>
+    refine ⟨⟨.none, esV, rawDims, CoordMap.identity rawDims.length⟩, by simp [buildMakeBufferVal, hDrop],
+      hVal _ _, rfl, rfl, hRawNb, ?_, Or.inr rfl⟩
+    intro ae hae p hp
+    simp only [CoordMap.identity, List.mem_map, List.mem_range] at hae
+    rcases hae with ⟨d, hd, rfl⟩
+    simp only [AxisExpr.var, List.mem_singleton] at hp; subst p; exact hd
+  | some ptr =>
+    have hPtrBk : ptr.backing = parent.backing := by
+      unfold BufferVal.bufferAt at hAt
+      split at hAt; · cases hAt
+      · dsimp only at hAt; split at hAt; · cases hAt
+        · simp only [Option.some.injEq] at hAt; rw [← hAt]
+    set child : BufferVal :=
+      { backing := ptr.backing
+        elemSize := esV
+        dims := rawDims
+        coordMap := (ptr.coord.zipIdx).map fun (offset, d) =>
+          if d < rawDims.length then
+            let dd := rawDims.getD d DimVal.broadcast
+            if dd.stride == 0 then AxisExpr.const offset
+            else if dd.foldFactor > 0 then AxisExpr.var d
+            else ⟨offset - dd.min, [(d, 1)]⟩
+          else AxisExpr.const offset }
+    refine ⟨child, by simp [buildMakeBufferVal, hDrop, child], hVal _ _, rfl, rfl, hRawNb, ?_, Or.inl hPtrBk⟩
+    intro ae hae p hp
+    simp only [child, List.mem_map] at hae
+    rcases hae with ⟨⟨off, d⟩, _, rfl⟩
+    dsimp only at hp
+    split at hp
+    · rename_i hd
+      split at hp
+      · simp [AxisExpr.const] at hp
+      · split at hp
+        · simp only [AxisExpr.var, List.mem_singleton] at hp; subst p; exact hd
+        · simp only [List.mem_singleton] at hp; subst p; exact hd
+    · simp [AxisExpr.const] at hp
+
+/-- Exact properties of `buildMakeBufferVal` emitted for `.shiftedMakeBuffer` when the child box
+    is non-empty and `parent` is a live `NonBroadcast` buffer with `DiagonalCoordMap parent pOffs`:
+    `parent.bufferAt atVals` returns `some ptr`, `child` inherits `parent.backing`, preserves
+    `DiagonalCoordMap` with summed offsets `pOffs + offVals`, and satisfies
+    `child.toAllocCoord c = parent.toAllocCoord (c + offVals)` on every coordinate `c`! -/
+theorem shiftedMakeBuffer_nonempty_props {parent : BufferVal} {pOffs offVals : List Int}
+    {inh : List Bool} {atVals : List (Option Int)} {esV : Int} {rawDims : List DimVal}
+    {r : Nat}
+    (hRankP : parent.rank = r)
+    (hBkP : parent.backing.isNone = false)
+    (hDiagP : DiagonalCoordMap parent pOffs)
+    (hEs : esV ≥ 0)
+    (hRawLen : rawDims.length = r)
+    (hOffLen : offVals.length = r)
+    (hAtLen : atVals.length = r)
+    (hRawProps : ∀ d < r, ∀ dv, rawDims[d]? = some dv →
+      dv.stride = 1 ∧ dv.allocExtent ≥ 0 ∧
+      (inh.getD d false = true →
+        dv.foldFactor > 0 ∧ (parent.dim d).foldFactor > 0 ∧ offVals.getD d 0 = 0 ∧ atVals[d]? = some none) ∧
+      (inh.getD d false = false →
+        dv.foldFactor ≤ 0 ∧ (parent.dim d).foldFactor ≤ 0 ∧
+        atVals[d]? = some (some (dv.min + offVals.getD d 0)) ∧
+        (parent.dim d).Contains (dv.min + offVals.getD d 0))) :
+    ∃ child : BufferVal,
+      buildMakeBufferVal (some (.ptr (parent.bufferAt atVals))) esV rawDims = .ok child ∧
+      child.validate = true ∧
+      child.backing = parent.backing ∧
+      child.elemSize = esV ∧
+      child.dims = rawDims ∧
+      NonBroadcast child ∧
+      DiagonalCoordMap child (List.zipWith (· + ·) pOffs offVals) ∧
+      (∀ c : Coord,
+        child.toAllocCoord c =
+          parent.toAllocCoord ((List.range r).map fun d => c.getD d 0 + offVals.getD d 0)) := by
+  have hRawNb : ∀ d ∈ rawDims, d.stride ≠ 0 := by
+    intro d hd; obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hd
+    have h1 := (hRawProps i (hRawLen ▸ hi) rawDims[i] (List.getElem?_eq_getElem hi)).1
+    omega
+  have hDrop : dropTrailingBroadcasts rawDims = rawDims :=
+    dropTrailingBroadcasts_of_all_nonzero hRawNb
+  have hInBounds : ((atVals.zipIdx).all fun (at?, i) =>
+      match at? with | some v => (parent.dim i).contains v | none => true) = true := by
+    rw [List.all_eq_true]; intro p hp
+    obtain ⟨i, hi, hGi⟩ := List.getElem_of_mem hp
+    have hiL : i < atVals.length := by simpa using hi
+    have hiR : i < r := hAtLen ▸ hiL
+    rw [List.getElem_zipIdx] at hGi; rcases p with ⟨at?, idx⟩
+    simp only [Prod.mk.injEq, Nat.zero_add] at hGi; rcases hGi with ⟨hAtI, hIdx⟩; subst hIdx
+    have hiRaw : i < rawDims.length := hRawLen.symm ▸ hiR
+    have hP := hRawProps i hiR rawDims[i] (List.getElem?_eq_getElem hiRaw)
+    have hAtEq : atVals[i]? = some at? := by rw [List.getElem?_eq_getElem hiL, hAtI]
+    dsimp only
+    cases hInh : inh.getD i false with
+    | true =>
+      have hN := (hP.2.2.1 hInh).2.2.2
+      rw [hAtEq, Option.some.injEq] at hN; rw [hN]
+    | false =>
+      obtain ⟨_, _, hS, hCont⟩ := hP.2.2.2 hInh
+      rw [hAtEq, Option.some.injEq] at hS; rw [hS]
+      unfold DimVal.contains
+      rcases hCont with hBr | ⟨hLo, hHi⟩
+      · simp [hBr]
+      · simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+        exact Or.inr ⟨hLo, hHi⟩
+  set fullCoord : Coord := (List.range parent.rank).map fun i =>
+    match atVals.getD i none with
+    | some v => v
+    | none => let di := parent.dim i; if di.stride == 0 || di.foldFactor > 0 then 0 else di.min
+  have hAtSome : parent.bufferAt atVals = some ⟨parent.backing, parent.toAllocCoord fullCoord⟩ := by
+    unfold BufferVal.bufferAt
+    simp only [hBkP, Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i hBad
+      exfalso
+      simp only [Bool.not_eq_true'] at hBad
+      have ⟨p, hpMem, hpFalse⟩ := List.all_eq_false.mp hBad
+      have hpTrue := List.all_eq_true.mp hInBounds p hpMem
+      rcases p with ⟨at?, i⟩
+      cases at? <;> simp_all
+    · rfl
+  set ptr : BufPtr := ⟨parent.backing, parent.toAllocCoord fullCoord⟩
+  have hPtrCoordLen : ptr.coord.length = r := by
+    simp [ptr, BufferVal.toAllocCoord, CoordMap.eval, hDiagP.1, hRankP]
+  have hPtrCoordGet : ∀ (d : Nat) (hd : d < r), ptr.coord[d]? =
+      some (if inh.getD d false then 0 else pOffs.getD d 0 + (rawDims[d]'(hRawLen.symm ▸ hd)).min + offVals.getD d 0) := by
+    intro d hd
+    have hdP : d < parent.rank := hRankP.symm ▸ hd
+    have hRawD : d < rawDims.length := hRawLen.symm ▸ hd
+    have hP := hRawProps d hd rawDims[d] (List.getElem?_eq_getElem hRawD)
+    have hCMd := hDiagP.2.2 d hdP
+    simp only [ptr, BufferVal.toAllocCoord, CoordMap.eval, List.getElem?_map, hCMd, Option.map_some, Option.some.injEq]
+    cases hInh : inh.getD d false with
+    | true =>
+      obtain ⟨_, hFlP, _, hAtN⟩ := hP.2.2.1 hInh
+      simp only [hFlP, ↓reduceIte, AxisExpr.eval_var]
+      simp only [fullCoord, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hdP,
+        Option.map_some, Option.getD_some, hAtN, hFlP, decide_true, Bool.or_true, ↓reduceIte]
+    | false =>
+      obtain ⟨_, hFlP, hAtS, _⟩ := hP.2.2.2 hInh
+      have hNotGt : ¬ ((parent.dim d).foldFactor > 0) := by omega
+      simp only [hNotGt, Bool.false_eq_true, ↓reduceIte, AxisExpr.eval, List.foldl_cons, List.foldl_nil]
+      have hFullD : fullCoord.getD d 0 = rawDims[d].min + offVals.getD d 0 := by
+        simp [fullCoord, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hdP, hAtS]
+      rw [hFullD]; omega
+  set child : BufferVal :=
+    { backing := parent.backing
+      elemSize := esV
+      dims := rawDims
+      coordMap := (ptr.coord.zipIdx).map fun (offset, d) =>
+        if d < rawDims.length then
+          let dd := rawDims.getD d DimVal.broadcast
+          if dd.stride == 0 then AxisExpr.const offset
+          else if dd.foldFactor > 0 then AxisExpr.var d
+          else ⟨offset - dd.min, [(d, 1)]⟩
+        else AxisExpr.const offset }
+  have hBuild : buildMakeBufferVal (some (.ptr (parent.bufferAt atVals))) esV rawDims = .ok child := by
+    rw [hAtSome]; simp [buildMakeBufferVal, hDrop, child, ptr]
+  have hVal : child.validate = true := by
+    unfold BufferVal.validate; simp only [child, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+    exact ⟨hEs, fun d hd => by
+      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hd
+      exact (hRawProps i (hRawLen ▸ hi) rawDims[i] (List.getElem?_eq_getElem hi)).2.1⟩
+  have hDiagC : DiagonalCoordMap child (List.zipWith (· + ·) pOffs offVals) := by
+    have hPOffLen : pOffs.length = r := hRankP ▸ hDiagP.2.1
+    refine ⟨by simp [child, BufferVal.rank, hPtrCoordLen, hRawLen],
+      by simp [BufferVal.rank, child, hPOffLen, hOffLen, hRawLen], fun d hd => ?_⟩
+    have hdR : d < r := by simpa [child, BufferVal.rank, hRawLen] using hd
+    have hRawD : d < rawDims.length := hRawLen.symm ▸ hdR
+    have hP := hRawProps d hdR rawDims[d] (List.getElem?_eq_getElem hRawD)
+    have hDimC : child.dim d = rawDims[d] := by
+      simp [child, BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hRawD]
+    have hZipD : (ptr.coord.zipIdx)[d]? =
+        some (if inh.getD d false then 0 else pOffs.getD d 0 + rawDims[d].min + offVals.getD d 0, d) := by
+      rw [List.getElem?_zipIdx, hPtrCoordGet d hdR]; simp
+    simp only [child, List.getElem?_map, hZipD, Option.map_some, Option.some.injEq, hRawD, ↓reduceIte]
+    have hGetD : rawDims.getD d DimVal.broadcast = rawDims[d] := by
+      simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hRawD]
+    rw [hGetD, hDimC, hP.1]
+    simp only [show ((1 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    cases hInh : inh.getD d false with
+    | true =>
+      obtain ⟨hFlC, _, _, _⟩ := hP.2.2.1 hInh
+      simp [hFlC]
+    | false =>
+      obtain ⟨hFlC, _, _, _⟩ := hP.2.2.2 hInh
+      have hNotGt : ¬ (rawDims[d].foldFactor > 0) := by omega
+      simp only [Bool.false_eq_true, ↓reduceIte, hNotGt]
+      have hSum : (List.zipWith (· + ·) pOffs offVals).getD d 0 = pOffs.getD d 0 + offVals.getD d 0 := by
+        simp [List.getD_eq_getElem?_getD, List.getElem?_zipWith,
+          List.getElem?_eq_getElem (show d < pOffs.length by omega),
+          List.getElem?_eq_getElem (show d < offVals.length by omega)]
+      rw [hSum]; congr 1; omega
+  have hToAlloc : ∀ c : Coord,
+      child.toAllocCoord c =
+        parent.toAllocCoord ((List.range r).map fun d => c.getD d 0 + offVals.getD d 0) := by
+    intro c
+    apply List.ext_getElem?
+    intro d
+    simp only [BufferVal.toAllocCoord, CoordMap.eval, List.getElem?_map]
+    by_cases hd : d < r
+    · have hdC : d < child.rank := by simp [child, BufferVal.rank, hRawLen, hd]
+      have hdP : d < parent.rank := hRankP.symm ▸ hd
+      have hRawD : d < rawDims.length := hRawLen.symm ▸ hd
+      have hP := hRawProps d hd rawDims[d] (List.getElem?_eq_getElem hRawD)
+      have hDimC : child.dim d = rawDims[d] := by
+        simp [child, BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hRawD]
+      rw [hDiagC.2.2 d hdC, hDiagP.2.2 d hdP, hDimC]
+      simp only [Option.map_some, Option.some.injEq]
+      cases hInh : inh.getD d false with
+      | true =>
+        obtain ⟨hFlC, hFlP, hOff0, _⟩ := hP.2.2.1 hInh
+        simp only [hFlC, hFlP, ↓reduceIte, AxisExpr.eval_var]
+        simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hd,
+          Option.map_some, Option.getD_some]
+        rw [List.getD_eq_getElem?_getD] at hOff0
+        rw [hOff0]; omega
+      | false =>
+        obtain ⟨hFlC, hFlP, _, _⟩ := hP.2.2.2 hInh
+        have hNG1 : ¬ (rawDims[d].foldFactor > 0) := by omega
+        have hNG2 : ¬ ((parent.dim d).foldFactor > 0) := by omega
+        have hPOffLen : pOffs.length = r := hRankP ▸ hDiagP.2.1
+        have hSum : (List.zipWith (· + ·) pOffs offVals).getD d 0 = pOffs.getD d 0 + offVals.getD d 0 := by
+          simp [List.getD_eq_getElem?_getD, List.getElem?_zipWith,
+            List.getElem?_eq_getElem (show d < pOffs.length by omega),
+            List.getElem?_eq_getElem (show d < offVals.length by omega)]
+        simp only [hNG1, hNG2, ↓reduceIte, AxisExpr.eval, List.foldl_cons, List.foldl_nil, hSum,
+          List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hd, Option.map_some, Option.getD_some]
+        omega
+    · have hGeC : child.coordMap.length ≤ d := by rw [hDiagC.1, show child.rank = r by simp [child, BufferVal.rank, hRawLen]]; omega
+      have hGeP : parent.coordMap.length ≤ d := by rw [hDiagP.1, hRankP]; omega
+      rw [List.getElem?_eq_none hGeC, List.getElem?_eq_none hGeP]
+      rfl
+  exact ⟨child, hBuild, hVal, rfl, rfl, rfl, hRawNb, hDiagC, hToAlloc⟩
+
+theorem evalEdgeMap_sliceView_getD_eq_insertSlicedCoords {tr : AliasTransform}
+    {slices : List (Option Expr)} (hEk : tr.emitKind = .sliceView slices)
+    (parentRank : Nat) (offVals : List Int) (sliceVals : List (Option Int)) (c : Coord) :
+    ∀ d < parentRank,
+      (evalEdgeMap tr parentRank offVals sliceVals c).getD d 0 =
+        (insertSlicedCoords sliceVals c).getD d 0 := by
+  unfold evalEdgeMap; rw [hEk]; dsimp only
+  suffices ∀ (n : Nat) (svs : List (Option Int)) (ci d : Nat), d < n →
+      (evalEdgeMap.ins c n svs ci).getD d 0 =
+        (match svs with
+         | [] => c.getD (ci + d) 0
+         | _ => (insertSlicedCoords svs (c.drop ci)).getD d 0) by
+    intro d hd
+    have h := this parentRank sliceVals 0 d hd
+    cases sliceVals with
+    | nil => simpa [insertSlicedCoords] using h
+    | cons _ _ => simpa using h
+  intro n; induction n with
+  | zero => intro _ _ _ hd; omega
+  | succ n' ih =>
+    intro svs ci d hd
+    cases svs with
+    | nil =>
+      cases d with
+      | zero => simp [evalEdgeMap.ins]
+      | succ d' =>
+        simp only [evalEdgeMap.ins, List.getD_eq_getElem?_getD, List.getElem?_cons_succ]
+        have h := ih [] (ci + 1) d' (by omega)
+        simpa [List.getD_eq_getElem?_getD, show ci + 1 + d' = ci + (d' + 1) by omega] using h
+    | cons s? sRest =>
+      cases s? with
+      | some v =>
+        cases d with
+        | zero => simp [evalEdgeMap.ins, insertSlicedCoords]
+        | succ d' =>
+          have h := ih sRest ci d' (by omega)
+          cases sRest with
+          | nil =>
+            simpa [evalEdgeMap.ins, insertSlicedCoords, List.getD_eq_getElem?_getD, List.getElem?_drop] using h
+          | cons _ _ =>
+            simpa [evalEdgeMap.ins, insertSlicedCoords, List.getD_eq_getElem?_getD] using h
+      | none =>
+        have hHeadDrop : ∀ (l : List Int) (k : Nat),
+            (match l.drop k with | [] => 0 | v :: _ => v) = l.getD k 0 := by
+          intro l k; induction l generalizing k with
+          | nil => simp
+          | cons x xr ihL => cases k with | zero => simp | succ k' => exact ihL k'
+        have hTailDrop : ∀ (l : List Int) (k : Nat), (l.drop k).tail = l.drop (k + 1) := by
+          intro l k; induction l generalizing k with
+          | nil => simp
+          | cons x xr ihL => cases k with | zero => simp | succ k' => exact ihL k'
+        cases d with
+        | zero =>
+          simp only [evalEdgeMap.ins, List.getD_eq_getElem?_getD, List.getElem?_cons_zero, Option.getD_some]
+          cases hDC : c.drop ci with
+          | nil =>
+            have h0 := hHeadDrop c ci; rw [hDC] at h0
+            simpa [insertSlicedCoords, List.getD_eq_getElem?_getD] using h0.symm
+          | cons v cr =>
+            have h0 := hHeadDrop c ci; rw [hDC] at h0
+            simpa [insertSlicedCoords, List.getD_eq_getElem?_getD] using h0.symm
+        | succ d' =>
+          have h := ih sRest (ci + 1) d' (by omega)
+          have hStep : (insertSlicedCoords (none :: sRest) (c.drop ci)).getD (d' + 1) 0 =
+              (insertSlicedCoords sRest (c.drop (ci + 1))).getD d' 0 := by
+            cases hDC : c.drop ci with
+            | nil =>
+              have hT := hTailDrop c ci; rw [hDC] at hT
+              simp [insertSlicedCoords, ← hT]
+            | cons v cr =>
+              have hT := hTailDrop c ci; rw [hDC] at hT
+              simp [insertSlicedCoords, ← hT]
+          rw [show (evalEdgeMap.ins c (n' + 1) (none :: sRest) ci).getD (d' + 1) 0 =
+              (evalEdgeMap.ins c n' sRest (ci + 1)).getD d' 0 by rfl, hStep]
+          cases sRest with
+          | nil =>
+            simpa [insertSlicedCoords, List.getD_eq_getElem?_getD, List.getElem?_drop,
+              show ci + 1 + d' = ci + (d' + 1) by omega] using h
+          | cons _ _ => exact h
 
 end Slinky.Builder

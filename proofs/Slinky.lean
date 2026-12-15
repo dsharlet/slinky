@@ -9,8 +9,9 @@ Covers both IRs on either side of `build_pipeline`:
 - Correctness (`Slinky.Correctness`): end-to-end soundness, completeness, and concurrent
   refinement contracts for `build_pipeline`.
 - Builder (`Slinky.Builder.*`): verified DAG-based `buildPipeline` compiler (schedule resolution,
-  expression sanitization, symbolic bounds propagation, direct emission, and mechanized
-  soundness & completeness proofs).
+  expression sanitization, symbolic bounds propagation, sliding-window & storage folding,
+  DAG copy aliasing, direct emission, post-emission in-place buffer reuse, copy lowering,
+  and mechanized soundness & completeness proofs).
 - Examples (`Slinky.Examples.*`): worked examples, mechanized refinement proofs, and end-to-end
   `buildPipeline` executable tests.
 -/
@@ -38,6 +39,9 @@ public import Slinky.Builder.Resolve
 public import Slinky.Builder.Analyze
 public import Slinky.Builder.Affine
 public import Slinky.Builder.SlideFold
+public import Slinky.Builder.Alias
+public import Slinky.Builder.LowerCopy
+public import Slinky.Builder.InPlace
 public import Slinky.Builder.Emit
 public import Slinky.Builder.ViewLemmas
 public import Slinky.Builder.Soundness

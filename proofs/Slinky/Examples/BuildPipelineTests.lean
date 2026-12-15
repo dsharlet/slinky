@@ -10,6 +10,9 @@ confirming rejection of cyclic graphs and invalid schedules.
 module
 
 public import Slinky.Builder.Emit
+public import Slinky.Builder.Alias
+public import Slinky.Builder.LowerCopy
+public import Slinky.Builder.InPlace
 public import Slinky.Examples.Elementwise
 public import Slinky.Examples.StencilFold
 public import Slinky.Examples.CopyOps
@@ -799,5 +802,742 @@ def runUserFoldFactorBuildTest : Bool :=
     | .error (.unsupportedFeature _) => true
     | _ => false
   okAccept && okReject
+
+/-! ### 16. Stage 3b AST Inspection Helpers -/
+
+def hasAllocate (target : Var) (s : Stmt) : Bool :=
+  (findAllocateDims? target s).isSome
+
+mutual
+def hasCopyStmt : Stmt → Bool
+  | .copyStmt .. => true
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .sliceDim _ _ _ _ body | .transpose _ _ _ body =>
+    hasCopyStmt body
+  | .block stmts => hasCopyStmtList stmts
+  | .async _ task body => hasCopyStmt task || hasCopyStmt body
+  | .nop | .callStmt .. | .check _ => false
+
+def hasCopyStmtList : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasCopyStmt s || hasCopyStmtList rest
+end
+
+mutual
+def hasMakeBufferWithBase (target : Var) : Stmt → Bool
+  | .makeBuffer sym base? _ _ body =>
+    (sym == target && base?.isSome) || hasMakeBufferWithBase target body
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .sliceDim _ _ _ _ body | .transpose _ _ _ body =>
+    hasMakeBufferWithBase target body
+  | .block stmts => hasMakeBufferWithBaseList target stmts
+  | .async _ task body => hasMakeBufferWithBase target task || hasMakeBufferWithBase target body
+  | .nop | .callStmt .. | .copyStmt .. | .check _ => false
+
+def hasMakeBufferWithBaseList (target : Var) : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasMakeBufferWithBase target s || hasMakeBufferWithBaseList target rest
+end
+
+mutual
+def hasAnyTranspose : Stmt → Bool
+  | .transpose .. => true
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .sliceDim _ _ _ _ body =>
+    hasAnyTranspose body
+  | .block stmts => hasAnyTransposeList stmts
+  | .async _ task body => hasAnyTranspose task || hasAnyTranspose body
+  | .nop | .callStmt .. | .copyStmt .. | .check _ => false
+
+def hasAnyTransposeList : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasAnyTranspose s || hasAnyTransposeList rest
+end
+
+mutual
+def hasAnySliceBuffer : Stmt → Bool
+  | .sliceBuffer .. => true
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceDim _ _ _ _ body | .transpose _ _ _ body =>
+    hasAnySliceBuffer body
+  | .block stmts => hasAnySliceBufferList stmts
+  | .async _ task body => hasAnySliceBuffer task || hasAnySliceBuffer body
+  | .nop | .callStmt .. | .copyStmt .. | .check _ => false
+
+def hasAnySliceBufferList : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasAnySliceBuffer s || hasAnySliceBufferList rest
+end
+
+mutual
+def hasAnySliceDim : Stmt → Bool
+  | .sliceDim .. => true
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .transpose _ _ _ body =>
+    hasAnySliceDim body
+  | .block stmts => hasAnySliceDimList stmts
+  | .async _ task body => hasAnySliceDim task || hasAnySliceDim body
+  | .nop | .callStmt .. | .copyStmt .. | .check _ => false
+
+def hasAnySliceDimList : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasAnySliceDim s || hasAnySliceDimList rest
+end
+
+mutual
+def hasCloneBuffer (target : Var) : Stmt → Bool
+  | .cloneBuffer sym _ body => (sym == target) || hasCloneBuffer target body
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .sliceDim _ _ _ _ body | .transpose _ _ _ body =>
+    hasCloneBuffer target body
+  | .block stmts => hasCloneBufferList target stmts
+  | .async _ task body => hasCloneBuffer target task || hasCloneBuffer target body
+  | .nop | .callStmt .. | .copyStmt .. | .check _ => false
+
+def hasCloneBufferList (target : Var) : List Stmt → Bool
+  | [] => false
+  | s :: rest => hasCloneBuffer target s || hasCloneBufferList target rest
+end
+
+mutual
+def allCopiesPrimitive : Stmt → Bool
+  | .copyStmt _ _ srcX _ dstX _ => isPrimitiveCopyStmt srcX dstX
+  | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
+  | .cloneBuffer _ _ body | .cropBuffer _ _ _ body | .cropDim _ _ _ _ body
+  | .sliceBuffer _ _ _ body | .sliceDim _ _ _ _ body | .transpose _ _ _ body =>
+    allCopiesPrimitive body
+  | .block stmts => allCopiesPrimitiveList stmts
+  | .async _ task body => allCopiesPrimitive task && allCopiesPrimitive body
+  | .nop | .callStmt .. | .check _ => true
+
+def allCopiesPrimitiveList : List Stmt → Bool
+  | [] => true
+  | s :: rest => allCopiesPrimitive s && allCopiesPrimitiveList rest
+end
+
+def compileToAliased (spec : PipelineSpec) : Except BuildError (AliasedPipeline × Pipeline) := do
+  let sched ← resolveSchedule spec
+  let ap ← analyzePipeline spec sched
+  let fp ← slideAndFold ap
+  let al ← aliasCopies fp
+  .ok (al, emitRawPipeline al)
+
+/-! ### 17. Stage 3b Test 1: Forward Identity Alias (`mul2 → copy(id) → add1`) -/
+
+def runForwardIdentityAliasBuildTest : Bool :=
+  let vIn   : Var := ⟨0⟩
+  let vTmp1 : Var := ⟨1⟩
+  let vTmp2 : Var := ⟨2⟩
+  let vOut  : Var := ⟨3⟩
+  let vX    : Var := ⟨4⟩
+  let spec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vTmp1 1 (.const 4),
+                   BufferExpr.make vTmp2 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vTmp1, dims := [vX] }] },
+        Func.makeCopy ⟨1⟩ { buffer := vTmp1, bounds := [IntervalExpr.point (.var vX)] }
+          { buffer := vTmp2, dims := [vX] },
+        { id := ⟨2⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vTmp2, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  match compileToAliased spec, buildPipeline spec with
+  | .ok (al, _), .ok pipe =>
+    let astOk :=
+      (al.forest.parentOf? vTmp2).isSome &&
+      !hasAllocate vTmp2 pipe.body &&
+      !hasCopyStmt pipe.body &&
+      allCopiesPrimitive pipe.body
+    let dim8 : DimVal := ⟨0, 7, 4, DimVal.unfolded⟩
+    let (_, inBuf, h1) := Heap.empty.allocInit [dim8] 4 (fun c => some (c.getD 0 0 * 3 + 2))
+    let (_, outBuf, h2) := h1.alloc [dim8] 4
+    astOk && checkCompiledMatchesFunctional Elementwise.testOpEnv Elementwise.testRtEnv
+      spec [] [inBuf] [outBuf] h2
+  | _, _ => false
+
+/-! ### 18. Stage 3b Test 2: Backward Alias to External Output (`mul2 → copy(id) → extOut`) -/
+
+def runBackwardExtOutAliasBuildTest : Bool :=
+  let vIn  : Var := ⟨0⟩
+  let vTmp : Var := ⟨1⟩
+  let vOut : Var := ⟨2⟩
+  let vX   : Var := ⟨3⟩
+  let spec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vTmp 1 (.const 4),
+                   BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vTmp, dims := [vX] }] },
+        Func.makeCopy ⟨1⟩ { buffer := vTmp, bounds := [IntervalExpr.point (.var vX)] }
+          { buffer := vOut, dims := [vX] } ] }
+  match compileToAliased spec, buildPipeline spec with
+  | .ok (al, _), .ok pipe =>
+    let astOk :=
+      (al.forest.parentOf? vTmp).isSome &&
+      !hasAllocate vTmp pipe.body &&
+      !hasCopyStmt pipe.body
+    let dim8 : DimVal := ⟨0, 7, 4, DimVal.unfolded⟩
+    let (_, inBuf, h1) := Heap.empty.allocInit [dim8] 4 (fun c => some (c.getD 0 0 + 11))
+    let (_, outBuf, h2) := h1.alloc [dim8] 4
+    astOk && checkCompiledMatchesFunctional Elementwise.testOpEnv Elementwise.testRtEnv
+      spec [] [inBuf] [outBuf] h2
+  | _, _ => false
+
+/-! ### 19. Stage 3b Test 3: Shifted Alias (`.shiftedMakeBuffer` with `.bufferAt` Pointer Offset) -/
+
+def runShiftedAliasBuildTest : Bool :=
+  let vIn   : Var := ⟨0⟩
+  let vTmp1 : Var := ⟨1⟩
+  let vTmp2 : Var := ⟨2⟩
+  let vOut  : Var := ⟨3⟩
+  let vX    : Var := ⟨4⟩
+  let spec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vTmp1 1 (.const 4),
+                   BufferExpr.make vTmp2 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vTmp1, dims := [vX] }] },
+        Func.makeCopy ⟨1⟩ { buffer := vTmp1, bounds := [IntervalExpr.point (.add (.var vX) (.const 2))] }
+          { buffer := vTmp2, dims := [vX] },
+        { id := ⟨2⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vTmp2, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  match buildPipeline spec with
+  | .error _ => false
+  | .ok pipe =>
+    let astOk :=
+      !hasAllocate vTmp2 pipe.body &&
+      !hasCopyStmt pipe.body &&
+      hasMakeBufferWithBase vTmp2 pipe.body
+    let (_, inBuf, h1) := Heap.empty.allocInit [⟨0, 11, 4, DimVal.unfolded⟩] 4
+      (fun c => some (c.getD 0 0 * 5 + 1))
+    let (_, outBuf, h2) := h1.alloc [⟨0, 7, 4, DimVal.unfolded⟩] 4
+    astOk && checkCompiledMatchesFunctional Elementwise.testOpEnv Elementwise.testRtEnv
+      spec [] [inBuf] [outBuf] h2
+
+/-! ### 20. Stage 3b Test 4: 2D Transpose Alias (`.transposeView`) -/
+
+def runTransposeAliasBuildTest : Bool :=
+  let vIn   : Var := ⟨0⟩
+  let vTmp1 : Var := ⟨1⟩
+  let vTmp2 : Var := ⟨2⟩
+  let vOut  : Var := ⟨3⟩
+  let vX    : Var := ⟨4⟩
+  let vY    : Var := ⟨5⟩
+  let spec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 2 (.const 4), BufferExpr.make vTmp1 2 (.const 4),
+                   BufferExpr.make vTmp2 2 (.const 4), BufferExpr.make vOut 2 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call opMul2_2D [] { name := "mul2_2d" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX), IntervalExpr.point (.var vY)] }]
+          outputs := [{ buffer := vTmp1, dims := [vX, vY] }] },
+        Func.makeCopy ⟨1⟩
+          { buffer := vTmp1, bounds := [IntervalExpr.point (.var vY), IntervalExpr.point (.var vX)] }
+          { buffer := vTmp2, dims := [vX, vY] },
+        { id := ⟨2⟩, kind := .call StencilFold.opAdd1 [] { name := "add1_2d" }
+          inputs := [{ buffer := vTmp2, bounds := [IntervalExpr.point (.var vX), IntervalExpr.point (.var vY)] }]
+          outputs := [{ buffer := vOut, dims := [vX, vY] }] } ] }
+  let opEnv : OpEnv :=
+    { ops := fun id =>
+        if id == opMul2_2D then some mul2Spec2D
+        else if id == StencilFold.opAdd1 then some StencilFold.add1Spec2D
+        else none }
+  let rtEnv : RuntimeOpEnv :=
+    { ops := fun id =>
+        if id == opMul2_2D then some mul2Cb2D
+        else if id == StencilFold.opAdd1 then some StencilFold.add1Cb2D
+        else none }
+  match buildPipeline spec with
+  | .error _ => false
+  | .ok pipe =>
+    let astOk :=
+      !hasAllocate vTmp2 pipe.body &&
+      !hasCopyStmt pipe.body &&
+      hasAnyTranspose pipe.body
+    let (_, inBuf, h1) := Heap.empty.allocInit
+      [⟨0, 2, 4, DimVal.unfolded⟩, ⟨0, 3, 12, DimVal.unfolded⟩] 4
+      (fun c => some (c.getD 0 0 * 10 + c.getD 1 0 + 3))
+    let (_, outBuf, h2) := h1.alloc
+      [⟨0, 3, 4, DimVal.unfolded⟩, ⟨0, 2, 16, DimVal.unfolded⟩] 4
+    astOk && checkCompiledMatchesFunctional opEnv rtEnv spec [] [inBuf] [outBuf] h2 1000
+
+/-! ### 21. Stage 3b Test 5: `makeConcat` with Internal Producers (Disjoint Backward Alias) -/
+
+def runConcatBackwardAliasBuildTest : Bool :=
+  let vInA : Var := ⟨0⟩
+  let vInB : Var := ⟨1⟩
+  let vA   : Var := ⟨2⟩
+  let vB   : Var := ⟨3⟩
+  let vCat : Var := ⟨4⟩
+  let vOut : Var := ⟨5⟩
+  let vX   : Var := ⟨6⟩
+  let spec : PipelineSpec :=
+    { inputs := [vInA, vInB], outputs := [vOut]
+      buffers := [ BufferExpr.make vInA 1 (.const 4), BufferExpr.make vInB 1 (.const 4),
+                   BufferExpr.make vA 1 (.const 4), BufferExpr.make vB 1 (.const 4),
+                   BufferExpr.make vCat 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vInA, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vA, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vInB, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vB, dims := [vX] }] },
+        Func.makeConcat ⟨2⟩ [vA, vB] { buffer := vCat, dims := [vX] }
+          0 [.const 0, .const 3, .const 6],
+        { id := ⟨3⟩, kind := .call Elementwise.opAdd1 [] { name := "add1_out" }
+          inputs := [{ buffer := vCat, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  match compileToAliased spec, buildPipeline spec with
+  | .ok (al, _), .ok pipe =>
+    let astOk :=
+      (al.forest.parentOf? vA).isSome &&
+      (al.forest.parentOf? vB).isSome &&
+      !hasAllocate vA pipe.body &&
+      !hasAllocate vB pipe.body &&
+      !hasCopyStmt pipe.body &&
+      hasMakeBufferWithBase vB pipe.body
+    let (_, inA, h1) := Heap.empty.allocInit [⟨0, 2, 4, DimVal.unfolded⟩] 4
+      (fun c => some (10 + c.getD 0 0))
+    let (_, inB, h2) := h1.allocInit [⟨0, 2, 4, DimVal.unfolded⟩] 4
+      (fun c => some (100 + c.getD 0 0))
+    let (_, outBuf, h3) := h2.alloc [⟨0, 5, 4, DimVal.unfolded⟩] 4
+    astOk && checkCompiledMatchesFunctional Elementwise.testOpEnv Elementwise.testRtEnv
+      spec [] [inA, inB] [outBuf] h3
+  | _, _ => false
+
+/-! ### 22. Stage 3b Test 6: `makeStack` with Internal Producers (Backward `.sliceView`) -/
+
+def opSumStack2 : OpId := ⟨44⟩
+
+def sumStack2Spec : OpSpec :=
+  fun _ inBufs _ c =>
+    match inBufs with
+    | [s] =>
+      let x := c.getD 0 0
+      match s.data [x, 0], s.data [x, 1] with
+      | some v0, some v1 => some (v0 + v1)
+      | _, _ => none
+    | _ => none
+
+def sumStack2Cb : RuntimeCallback :=
+  fun inBufs outBufs _ h =>
+    match inBufs, outBufs with
+    | [s], [dst] =>
+      if dst.isEmpty || dst.isNull then .ok h
+      else
+        (Box.allCoords dst.domain).foldlM (fun curH c =>
+          let x := c.getD 0 0
+          match h.readBuf s [x, 0], h.readBuf s [x, 1] with
+          | some v0, some v1 =>
+            match curH.writeBuf dst c (v0 + v1) with
+            | some h' => .ok h'
+            | none => .error 1
+          | _, _ => .error 1) h
+    | _, _ => .error 1
+
+def runStackBackwardAliasBuildTest : Bool :=
+  let vInA   : Var := ⟨0⟩
+  let vInB   : Var := ⟨1⟩
+  let vA     : Var := ⟨2⟩
+  let vB     : Var := ⟨3⟩
+  let vStack : Var := ⟨4⟩
+  let vOut   : Var := ⟨5⟩
+  let vX     : Var := ⟨6⟩
+  let vY     : Var := ⟨7⟩
+  let spec : PipelineSpec :=
+    { inputs := [vInA, vInB], outputs := [vOut]
+      buffers := [ BufferExpr.make vInA 1 (.const 4), BufferExpr.make vInB 1 (.const 4),
+                   BufferExpr.make vA 1 (.const 4), BufferExpr.make vB 1 (.const 4),
+                   BufferExpr.make vStack 2 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vInA, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vA, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vInB, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vB, dims := [vX] }] },
+        Func.makeStack ⟨2⟩ [(vA, 1), (vB, 1)] { buffer := vStack, dims := [vX, vY] } 1,
+        { id := ⟨3⟩, kind := .call opSumStack2 [] { name := "sumStack2" }
+          inputs := [{ buffer := vStack
+                       bounds := [ IntervalExpr.point (.var vX),
+                                   IntervalExpr.bounds (.const 0) (.const 1) ] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  let opEnv : OpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opMul2 then some (Elementwise.unaryOpSpec (· * 2))
+        else if id == Elementwise.opAdd1 then some (Elementwise.unaryOpSpec (· + 1))
+        else if id == opSumStack2 then some sumStack2Spec
+        else none }
+  let rtEnv : RuntimeOpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opMul2 then some (Elementwise.unaryRuntimeCb (· * 2))
+        else if id == Elementwise.opAdd1 then some (Elementwise.unaryRuntimeCb (· + 1))
+        else if id == opSumStack2 then some sumStack2Cb
+        else none }
+  match compileToAliased spec, buildPipeline spec with
+  | .ok (al, _), .ok pipe =>
+    let astOk :=
+      (al.forest.parentOf? vA).isSome &&
+      (al.forest.parentOf? vB).isSome &&
+      !hasAllocate vA pipe.body &&
+      !hasAllocate vB pipe.body &&
+      !hasCopyStmt pipe.body &&
+      hasAnySliceBuffer pipe.body
+    let (_, inA, h1) := Heap.empty.allocInit [⟨0, 3, 4, DimVal.unfolded⟩] 4
+      (fun c => some (10 + c.getD 0 0))
+    let (_, inB, h2) := h1.allocInit [⟨0, 3, 4, DimVal.unfolded⟩] 4
+      (fun c => some (50 + c.getD 0 0))
+    let (_, outBuf, h3) := h2.alloc [⟨0, 3, 4, DimVal.unfolded⟩] 4
+    astOk && checkCompiledMatchesFunctional opEnv rtEnv spec [] [inA, inB] [outBuf] h3
+  | _, _ => false
+
+/-! ### 23. Stage 3b Test 7: Aliased Padded Copy with Growth (`wasGrown` + `sharedSym`) -/
+
+def opReadAt3 : OpId := ⟨43⟩
+
+def readAt3Spec : OpSpec :=
+  fun _ inBufs _ _ =>
+    match inBufs with
+    | [src] => (src.data [3]).map (· + 10)
+    | _ => none
+
+def readAt3Cb : RuntimeCallback :=
+  fun inBufs outBufs _ h =>
+    match inBufs, outBufs with
+    | [src], [dst] =>
+      if dst.isEmpty || dst.isNull then .ok h
+      else
+        (Box.allCoords dst.domain).foldlM (fun curH c =>
+          match h.readBuf src [3] with
+          | some v =>
+            match curH.writeBuf dst c (v + 10) with
+            | some h' => .ok h'
+            | none => .error 1
+          | none => .error 1) h
+    | _, _ => .error 1
+
+def runPaddedAliasGrowthBuildTest : Bool :=
+  let vIn   : Var := ⟨0⟩
+  let vTmp1 : Var := ⟨1⟩
+  let vPad  : Var := ⟨2⟩
+  let vTmp2 : Var := ⟨3⟩
+  let vOut1 : Var := ⟨4⟩
+  let vOut2 : Var := ⟨5⟩
+  let vX    : Var := ⟨6⟩
+  -- `vTmp1` needs `[3..3] ∪ ([lo1..hi1] ∩ [0..5]) ⊆ [0..5]` (matching `inputCrop = [0..5]`), while
+  -- `vTmp2` needs `[lo1..hi1]`: backward padded alias fails (`[3..3] ⊈ [lo1..hi1]` symbolically),
+  -- and forward padded alias without growth fails (`[lo1..hi1] ⊈ [0..5]`), so Stage 3b grows
+  -- `vTmp1`'s allocation via `sharedSym` + `physBounds` and reuses it for `vTmp2`.
+  let spec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut1, vOut2]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vTmp1 1 (.const 4),
+                   BufferExpr.makeScalar vPad 4 77, BufferExpr.make vTmp2 1 (.const 4),
+                   BufferExpr.make vOut1 1 (.const 4), BufferExpr.make vOut2 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vTmp1, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call opReadAt3 [] { name := "readAt3" }
+          inputs := [{ buffer := vTmp1, bounds := [IntervalExpr.point (.const 3)] }]
+          outputs := [{ buffer := vOut2, dims := [vX] }] },
+        Func.makePaddedCopy ⟨2⟩
+          { buffer := vTmp1
+            bounds := [IntervalExpr.point (.var vX)]
+            inputCrop := [IntervalExpr.bounds (.const 0) (.const 5)] }
+          { buffer := vTmp2, dims := [vX] }
+          { buffer := vPad, bounds := [] },
+        { id := ⟨3⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vTmp2, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut1, dims := [vX] }] } ] }
+  let opEnv : OpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opMul2 then some (Elementwise.unaryOpSpec (· * 2))
+        else if id == Elementwise.opAdd1 then some (Elementwise.unaryOpSpec (· + 1))
+        else if id == opReadAt3 then some readAt3Spec
+        else none }
+  let rtEnv : RuntimeOpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opMul2 then some (Elementwise.unaryRuntimeCb (· * 2))
+        else if id == Elementwise.opAdd1 then some (Elementwise.unaryRuntimeCb (· + 1))
+        else if id == opReadAt3 then some readAt3Cb
+        else none }
+  match compileToAliased spec, buildPipeline spec with
+  | .ok (al, _), .ok pipe =>
+    let astOk :=
+      al.forest.isGrown vTmp1 &&
+      (al.forest.sharedSym? vTmp1).isSome &&
+      (al.forest.physBoundsOf? vTmp1).isSome &&
+      !hasAllocate vTmp2 pipe.body
+    let (_, inBuf, h1) := Heap.empty.allocInit [⟨-2, 7, 4, DimVal.unfolded⟩] 4
+      (fun c => some (c.getD 0 0 * 3 + 1))
+    let (_, out1, h2) := h1.alloc [⟨-2, 7, 4, DimVal.unfolded⟩] 4
+    let (_, out2, h3) := h2.alloc [⟨0, 0, 4, DimVal.unfolded⟩] 4
+    astOk && checkCompiledMatchesFunctional opEnv rtEnv spec [] [inBuf] [out1, out2] h3 1000
+  | _, _ => false
+
+/-! ### 24. Stage 3b Test 8: Folded Parent + Forward Alias (Positive & Escape-Rejection Negative) -/
+
+def runFoldedAliasBuildTest : Bool :=
+  let vIn    : Var := ⟨0⟩
+  let vIntm  : Var := ⟨1⟩
+  let vIntm2 : Var := ⟨2⟩
+  let vOut   : Var := ⟨3⟩
+  let vX     : Var := ⟨4⟩
+  let vY     : Var := ⟨5⟩
+  -- 8a (Positive): `vIntm` ring-folded with `foldFactor = 3` at `lx1`; `vIntm2` forward-aliases
+  -- folded `vIntm` inside `lx1` without escaping (Branch 5 of `tryCommitAlias`).
+  let (lx1, nest1a) := (LoopNest.mk [] [] []).addLoop LoopNest.root [⟨vOut, vX⟩] (.const 3) Stmt.loopSerial
+  let nest1 := (((nest1a.place vIntm lx1).store vIntm lx1).place vIntm2 lx1).store vIntm2 lx1
+  let bIntmFolded : BufferExpr :=
+    { sym := vIntm, elemSize := .const 4
+      dims := [⟨IntervalExpr.all, none, some (.const 3)⟩] }
+  let posSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), bIntmFolded,
+                   BufferExpr.make vIntm2 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vIntm, dims := [vX] }] },
+        Func.makeCopy ⟨1⟩
+          { buffer := vIntm, bounds := [IntervalExpr.point (.var vX)] }
+          { buffer := vIntm2, dims := [vX] },
+        { id := ⟨2⟩, kind := .call Elementwise.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vIntm2, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ]
+      loops := nest1 }
+  let okPos :=
+    match compileToAliased posSpec, buildPipeline posSpec with
+    | .ok (al, _), .ok pipe =>
+      let astOk :=
+        (al.forest.parentOf? vIntm2).isSome &&
+        !hasAllocate vIntm2 pipe.body &&
+        !hasCopyStmt pipe.body &&
+        (match findAllocateDims? vIntm pipe.body with
+         | some [d0] => optExprIsConst 3 d0.foldFactor
+         | _ => false)
+      let dim12 : DimVal := ⟨0, 11, 4, DimVal.unfolded⟩
+      let (_, inBuf, h1) := Heap.empty.allocInit [dim12] 4 (fun c => some (c.getD 0 0 * 3 + 2))
+      let (_, outBuf, h2) := h1.alloc [dim12] 4
+      astOk && checkCompiledMatchesFunctional Elementwise.testOpEnv Elementwise.testRtEnv
+        posSpec [] [inBuf] [outBuf] h2 1000
+    | _, _ => false
+  -- 8b (Negative): `vIntm` folded at `ly2` (`foldFactor = 3` + sliding window), while `vIntm2`
+  -- is tiled by `ly2`, stored at `root`, and consumed at `root` by `vOut2` (escaping `ly2`),
+  -- so aliasing `vIntm2` onto folded `vIntm` MUST be rejected.
+  let vOut2 : Var := ⟨6⟩
+  let (ly2, nest2a) := (LoopNest.mk [] [] []).addLoop LoopNest.root [⟨vOut, vY⟩, ⟨vIntm2, vY⟩] (.const 1) Stmt.loopSerial
+  let nest2 := (((nest2a.place vIntm ly2).store vIntm LoopNest.root).place vIntm2 ly2).store vIntm2 LoopNest.root
+  let negSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut, vOut2]
+      buffers := [ BufferExpr.make vIn 2 (.const 2), BufferExpr.make vIntm 2 (.const 2),
+                   BufferExpr.make vIntm2 2 (.const 2), BufferExpr.make vOut 2 (.const 2),
+                   BufferExpr.make vOut2 2 (.const 2) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call StencilFold.opAdd1 [] { name := "add1" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX), IntervalExpr.point (.var vY)] }]
+          outputs := [{ buffer := vIntm, dims := [vX, vY] }] },
+        { id := ⟨1⟩, kind := .call StencilFold.opSum3x3 [] { name := "sum3x3" }
+          inputs := [{ buffer := vIntm
+                       bounds := [ IntervalExpr.bounds (.sub (.var vX) (.const 1)) (.add (.var vX) (.const 1)),
+                                   IntervalExpr.bounds (.sub (.var vY) (.const 1)) (.add (.var vY) (.const 1)) ] }]
+          outputs := [{ buffer := vOut, dims := [vX, vY] }] },
+        Func.makeCopy ⟨2⟩
+          { buffer := vIntm, bounds := [IntervalExpr.point (.var vX), IntervalExpr.point (.var vY)] }
+          { buffer := vIntm2, dims := [vX, vY] },
+        { id := ⟨3⟩, kind := .call StencilFold.opAdd1 [] { name := "add1_root" }
+          inputs := [{ buffer := vIntm2, bounds := [IntervalExpr.point (.var vX), IntervalExpr.point (.var vY)] }]
+          outputs := [{ buffer := vOut2, dims := [vX, vY] }] } ]
+      loops := nest2 }
+  let okNeg :=
+    match compileToAliased negSpec, buildPipeline negSpec with
+    | .ok (al, _), .ok pipe =>
+      let rejectedOk :=
+        (match findAllocateDims? vIntm pipe.body with
+         | some [_, d1] => optExprIsConst 3 d1.foldFactor
+         | _ => false) &&
+        (al.forest.parentOf? vIntm2).isNone &&
+        hasAllocate vIntm2 pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit
+        [⟨-1, 4, 2, DimVal.unfolded⟩, ⟨-1, 5, 12, DimVal.unfolded⟩] 2
+        (fun c => some (c.getD 0 0 * 2 + c.getD 1 0 * 7 + 1))
+      let (_, out1, h2) := h1.alloc [⟨0, 3, 2, DimVal.unfolded⟩, ⟨0, 4, 8, DimVal.unfolded⟩] 2
+      let (_, out2, h3) := h2.alloc [⟨0, 3, 2, DimVal.unfolded⟩, ⟨0, 4, 8, DimVal.unfolded⟩] 2
+      rejectedOk && checkCompiledMatchesFunctional StencilFold.stencilOpEnv StencilFold.stencilRtEnv
+        negSpec [] [inBuf] [out1, out2] h3 2000
+    | _, _ => false
+  okPos && okNeg
+
+/-! ### 25. Stage 3b Test 9: `aliasInPlace` (Single, Chain of 2, Live-After-Use Negative, `stmtIsPureSeq`) -/
+
+def runAliasInPlaceBuildTest : Bool :=
+  let vIn  : Var := ⟨0⟩
+  let vA   : Var := ⟨1⟩
+  let vB   : Var := ⟨2⟩
+  let vC   : Var := ⟨3⟩
+  let vOut : Var := ⟨4⟩
+  let vX   : Var := ⟨5⟩
+  let opEnv : OpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opAdd1 then some (Elementwise.unaryOpSpec (· + 1))
+        else if id == Elementwise.opMul2 then some (Elementwise.unaryOpSpec (· * 2))
+        else if id == opBinAdd then some binAddSpec
+        else none }
+  let rtEnv : RuntimeOpEnv :=
+    { ops := fun id =>
+        if id == Elementwise.opAdd1 then some (Elementwise.unaryRuntimeCb (· + 1))
+        else if id == Elementwise.opMul2 then some (Elementwise.unaryRuntimeCb (· * 2))
+        else if id == opBinAdd then some binAddCb
+        else none }
+  let dim8 : DimVal := ⟨0, 7, 4, DimVal.unfolded⟩
+  -- 9a. Single in-place reuse: `in → mul2 → a → add1(allowInPlace=1) → b → mul2 → out`.
+  let singleSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vA 1 (.const 4),
+                   BufferExpr.make vB 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2_0" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vA, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call Elementwise.opAdd1 [] { allowInPlace := 1, name := "add1_ip" }
+          inputs := [{ buffer := vA, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vB, dims := [vX] }] },
+        { id := ⟨2⟩, kind := .call Elementwise.opMul2 [] { name := "mul2_1" }
+          inputs := [{ buffer := vB, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  let okSingle :=
+    match compileToAliased singleSpec, buildPipeline singleSpec with
+    | .ok (_, rawPipe), .ok pipe =>
+      let astOk :=
+        stmtIsPureSeq rawPipe.body &&
+        hasAllocate vB rawPipe.body &&
+        !hasAllocate vB pipe.body &&
+        hasCloneBuffer vB pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit [dim8] 4 (fun c => some (c.getD 0 0 + 5))
+      let (_, outBuf, h2) := h1.alloc [dim8] 4
+      astOk && checkCompiledMatchesFunctional opEnv rtEnv singleSpec [] [inBuf] [outBuf] h2
+    | _, _ => false
+  -- 9b. Chain of 2 in-place calls: `in → mul2 → a → add1(ip) → b → mul2(ip) → c → add1 → out`.
+  let chainSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vA 1 (.const 4),
+                   BufferExpr.make vB 1 (.const 4), BufferExpr.make vC 1 (.const 4),
+                   BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2_0" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vA, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call Elementwise.opAdd1 [] { allowInPlace := 1, name := "add1_ip" }
+          inputs := [{ buffer := vA, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vB, dims := [vX] }] },
+        { id := ⟨2⟩, kind := .call Elementwise.opMul2 [] { allowInPlace := 1, name := "mul2_ip" }
+          inputs := [{ buffer := vB, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vC, dims := [vX] }] },
+        { id := ⟨3⟩, kind := .call Elementwise.opAdd1 [] { name := "add1_out" }
+          inputs := [{ buffer := vC, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  let okChain :=
+    match compileToAliased chainSpec, buildPipeline chainSpec with
+    | .ok (_, rawPipe), .ok pipe =>
+      let astOk :=
+        stmtIsPureSeq rawPipe.body &&
+        hasAllocate vB rawPipe.body && hasAllocate vC rawPipe.body &&
+        !hasAllocate vB pipe.body && !hasAllocate vC pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit [dim8] 4 (fun c => some (c.getD 0 0 * 2 + 1))
+      let (_, outBuf, h2) := h1.alloc [dim8] 4
+      astOk && checkCompiledMatchesFunctional opEnv rtEnv chainSpec [] [inBuf] [outBuf] h2
+    | _, _ => false
+  -- 9c. Negative: `a` is read later by `binAdd(a, b) → out`, so `aliasInPlace` MUST NOT reuse `a` for `b`.
+  let liveAfterSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 1 (.const 4), BufferExpr.make vA 1 (.const 4),
+                   BufferExpr.make vB 1 (.const 4), BufferExpr.make vOut 1 (.const 4) ]
+      funcs := [
+        { id := ⟨0⟩, kind := .call Elementwise.opMul2 [] { name := "mul2_0" }
+          inputs := [{ buffer := vIn, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vA, dims := [vX] }] },
+        { id := ⟨1⟩, kind := .call Elementwise.opAdd1 [] { allowInPlace := 1, name := "add1_ip" }
+          inputs := [{ buffer := vA, bounds := [IntervalExpr.point (.var vX)] }]
+          outputs := [{ buffer := vB, dims := [vX] }] },
+        { id := ⟨2⟩, kind := .call opBinAdd [] { name := "binAdd" }
+          inputs := [
+            { buffer := vA, bounds := [IntervalExpr.point (.var vX)] },
+            { buffer := vB, bounds := [IntervalExpr.point (.var vX)] } ]
+          outputs := [{ buffer := vOut, dims := [vX] }] } ] }
+  let okNeg :=
+    match buildPipeline liveAfterSpec with
+    | .error _ => false
+    | .ok pipe =>
+      let astOk := hasAllocate vB pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit [dim8] 4 (fun c => some (c.getD 0 0 + 3))
+      let (_, outBuf, h2) := h1.alloc [dim8] 4
+      astOk && checkCompiledMatchesFunctional opEnv rtEnv liveAfterSpec [] [inBuf] [outBuf] h2
+  okSingle && okChain && okNeg
+
+/-! ### 26. Stage 3b Test 10: `implementCopies` (Non-Primitive Copy Lowered to Loops) -/
+
+def runImplementCopiesBuildTest : Bool :=
+  let vIn  : Var := ⟨0⟩
+  let vOut : Var := ⟨1⟩
+  let vX   : Var := ⟨2⟩
+  let vY   : Var := ⟨3⟩
+  -- 10a. 1D strided copy `out[x] = in[2 * x]` (non-unit stride → lowered to loop + `sliceDim`).
+  let stridedSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [BufferExpr.make vIn 1 (.const 4), BufferExpr.make vOut 1 (.const 4)]
+      funcs := [
+        Func.makeCopy ⟨0⟩
+          { buffer := vIn, bounds := [IntervalExpr.point (.mul (.var vX) (.const 2))] }
+          { buffer := vOut, dims := [vX] } ] }
+  let ok1D :=
+    match buildPipeline stridedSpec with
+    | .error _ => false
+    | .ok pipe =>
+      let astOk := allCopiesPrimitive pipe.body && hasAnySliceDim pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit [⟨0, 10, 4, DimVal.unfolded⟩] 4
+        (fun c => some (c.getD 0 0 * 10 + 7))
+      let (_, outBuf, h2) := h1.alloc [⟨0, 4, 4, DimVal.unfolded⟩] 4
+      astOk && checkCompiledMatchesFunctional OpEnv.empty RuntimeOpEnv.empty
+        stridedSpec [] [inBuf] [outBuf] h2
+  -- 10b. 2D coupled padded copy `out[x, y] = in[x + y, y]` with pad `99`.
+  let vPad : Var := ⟨4⟩
+  let coupledPadSpec : PipelineSpec :=
+    { inputs := [vIn], outputs := [vOut]
+      buffers := [ BufferExpr.make vIn 2 (.const 4), BufferExpr.makeScalar vPad 4 99,
+                   BufferExpr.make vOut 2 (.const 4) ]
+      funcs := [
+        Func.makePaddedCopy ⟨0⟩
+          { buffer := vIn
+            bounds := [IntervalExpr.point (.add (.var vX) (.var vY)), IntervalExpr.point (.var vY)] }
+          { buffer := vOut, dims := [vX, vY] }
+          { buffer := vPad, bounds := [] } ]
+      options := { noChecks := true } }
+  let ok2D :=
+    match buildPipeline coupledPadSpec with
+    | .error _ => false
+    | .ok pipe =>
+      let astOk := allCopiesPrimitive pipe.body && hasAnySliceDim pipe.body
+      let (_, inBuf, h1) := Heap.empty.allocInit
+        [⟨0, 3, 4, DimVal.unfolded⟩, ⟨0, 2, 16, DimVal.unfolded⟩] 4
+        (fun c => some (c.getD 0 0 * 100 + c.getD 1 0 + 1))
+      let (_, outBuf, h2) := h1.alloc
+        [⟨0, 3, 4, DimVal.unfolded⟩, ⟨0, 2, 16, DimVal.unfolded⟩] 4
+      astOk && checkCompiledMatchesFunctional OpEnv.empty RuntimeOpEnv.empty
+        coupledPadSpec [] [inBuf] [outBuf] h2 1000
+  ok1D && ok2D
 
 end Slinky.Examples.BuildPipelineTests

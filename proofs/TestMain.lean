@@ -50,7 +50,27 @@ public def main : IO UInt32 := do
     ("BuildPipeline.SymbolicStepSlide (emits origMinVar letStmt + select fallback for symbolic step)",
       Slinky.Examples.BuildPipelineTests.runSymbolicStepSlideBuildTest),
     ("BuildPipeline.UserFoldFactor (accepts widened foldFactor=4, rejects too-small foldFactor=2)",
-      Slinky.Examples.BuildPipelineTests.runUserFoldFactorBuildTest)
+      Slinky.Examples.BuildPipelineTests.runUserFoldFactorBuildTest),
+    ("BuildPipeline.ForwardIdentityAlias (eliminates internal identity copy & child allocate)",
+      Slinky.Examples.BuildPipelineTests.runForwardIdentityAliasBuildTest),
+    ("BuildPipeline.BackwardExtOutAlias (internal producer writes directly into external output)",
+      Slinky.Examples.BuildPipelineTests.runBackwardExtOutAliasBuildTest),
+    ("BuildPipeline.ShiftedAlias (eliminates shifted copy via makeBuffer + bufferAt offset)",
+      Slinky.Examples.BuildPipelineTests.runShiftedAliasBuildTest),
+    ("BuildPipeline.TransposeAlias (eliminates 2D transpose copy via transposeView)",
+      Slinky.Examples.BuildPipelineTests.runTransposeAliasBuildTest),
+    ("BuildPipeline.ConcatBackwardAlias (makeConcat internal producers backward-alias into output)",
+      Slinky.Examples.BuildPipelineTests.runConcatBackwardAliasBuildTest),
+    ("BuildPipeline.StackBackwardAlias (makeStack internal producers backward-alias via sliceView)",
+      Slinky.Examples.BuildPipelineTests.runStackBackwardAliasBuildTest),
+    ("BuildPipeline.PaddedAliasGrowth (forward padded alias grows internal root via sharedSym)",
+      Slinky.Examples.BuildPipelineTests.runPaddedAliasGrowthBuildTest),
+    ("BuildPipeline.FoldedAlias (forward-aliases folded root inside loop, rejects escaping consumer)",
+      Slinky.Examples.BuildPipelineTests.runFoldedAliasBuildTest),
+    ("BuildPipeline.AliasInPlace (in-place single + 2-call chain reuse, live-after-use guard, stmtIsPureSeq)",
+      Slinky.Examples.BuildPipelineTests.runAliasInPlaceBuildTest),
+    ("BuildPipeline.ImplementCopies (lowers strided & coupled padded copies into primitive loops)",
+      Slinky.Examples.BuildPipelineTests.runImplementCopiesBuildTest)
   ]
   let mut failed : Nat := 0
   for (name, ok) in checks do

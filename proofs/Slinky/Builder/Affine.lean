@@ -1828,9 +1828,8 @@ theorem affineBounds_sound {fnEnv : PureExprEnv} {ρ : Env} {lv : Var} {step : E
 
 /-! ### Section 5: Derived Static Provers (`constExtentUpperBound`, `proveDisjoint`, `findWarmupShift`) -/
 
-/-- Find a constant positive upper bound `ff > 0` on the extent `hi - lo + 1` of `iv`,
-    returning the smallest provable constant across extracted affine pairs. -/
-def constExtentUpperBound (lv : Var) (step : Expr) (iv : IntervalExpr) : Option Int :=
+/-- Base affine-pair upper bound `ff > 0` on the extent `hi - lo + 1` of `iv`. -/
+def constExtentUpperBoundBase (lv : Var) (step : Expr) (iv : IntervalExpr) : Option Int :=
   match iv.min, iv.max with
   | some loE, some hiE =>
     let los := affineLower lv step loE
@@ -1869,8 +1868,8 @@ theorem foldl_min_opt_mem_exact :
 
 /-- Soundness of `constExtentUpperBound`: if `constExtentUpperBound lv step iv = some ff`,
     then `ff > 0` and for every valid evaluation of `iv` to `[lo, hi]`, `hi - lo + 1 ≤ ff`. -/
-theorem constExtentUpperBound_sound {lv : Var} {step : Expr} {iv : IntervalExpr} {ff : Int}
-    (hBnd : constExtentUpperBound lv step iv = some ff) :
+theorem constExtentUpperBoundBase_sound {lv : Var} {step : Expr} {iv : IntervalExpr} {ff : Int}
+    (hBnd : constExtentUpperBoundBase lv step iv = some ff) :
     ff > 0 ∧
     ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal lo hi : Int),
       isTotalArithInterval iv = true →
@@ -1880,7 +1879,7 @@ theorem constExtentUpperBound_sound {lv : Var} {step : Expr} {iv : IntervalExpr}
       (∀ e, iv.max = some e → ∀ v, exprMentionsVar v e = true → ∃ val : Int, ρ v = some (.int val)) →
       evalPureInterval fnEnv ρ iv = .ok (some lo, some hi) →
       hi - lo + 1 ≤ ff := by
-  unfold constExtentUpperBound at hBnd
+  unfold constExtentUpperBoundBase at hBnd
   cases hMin : iv.min with
   | none => simp [hMin] at hBnd
   | some loE =>
@@ -1968,6 +1967,129 @@ theorem constExtentUpperBound_sound {lv : Var} {step : Expr} {iv : IntervalExpr}
             | var _ | bufField _ _ | constBuf _ | letE _ _ | binOp _ _ _ | not _ | select _ _ _ | intrinsic _ _ | call _ _ =>
               simp [hStC] at hCand
         · simp at hCand
+
+/-- Fuel-bounded recursive extent upper bound that also peels nested empty guards
+    (`select c 1 lo .. select c 0 hi`) and interval intersections (`max la lb .. min ha hb`). -/
+def constExtentUpperBoundAux : Nat → Var → Expr → IntervalExpr → Option Int
+  | 0, lv, step, iv => constExtentUpperBoundBase lv step iv
+  | fuel + 1, lv, step, iv =>
+    match constExtentUpperBoundBase lv step iv with
+    | some ff => some ff
+    | none =>
+      match iv.min, iv.max with
+      | some (.select c1 (.const 1) lo0), some (.select c2 (.const 0) hi0) =>
+        if exprBeq c1 c2 then
+          constExtentUpperBoundAux fuel lv step ⟨some lo0, some hi0⟩
+        else none
+      | some (.binOp .max la lb), some (.binOp .min ha hb) =>
+        match constExtentUpperBoundAux fuel lv step ⟨some la, some ha⟩ with
+        | some ff => some ff
+        | none => constExtentUpperBoundAux fuel lv step ⟨some lb, some hb⟩
+      | _, _ => none
+
+/-- Find a constant positive upper bound `ff > 0` on the extent `hi - lo + 1` of `iv`,
+    returning the smallest provable constant across extracted affine pairs (descending into
+    nested empty guards and interval intersections). -/
+def constExtentUpperBound (lv : Var) (step : Expr) (iv : IntervalExpr) : Option Int :=
+  constExtentUpperBoundAux 8 lv step iv
+
+theorem constExtentUpperBoundAux_sound :
+    ∀ (fuel : Nat) {lv : Var} {step : Expr} {iv : IntervalExpr} {ff : Int},
+      constExtentUpperBoundAux fuel lv step iv = some ff →
+      ff > 0 ∧
+      ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal lo hi : Int),
+        isTotalArithInterval iv = true →
+        ρ lv = some (.int lvVal) →
+        evalPureInt fnEnv ρ step = .ok stepVal →
+        (∀ e, iv.min = some e → ∀ v, exprMentionsVar v e = true → ∃ val : Int, ρ v = some (.int val)) →
+        (∀ e, iv.max = some e → ∀ v, exprMentionsVar v e = true → ∃ val : Int, ρ v = some (.int val)) →
+        evalPureInterval fnEnv ρ iv = .ok (some lo, some hi) →
+        hi - lo + 1 ≤ ff
+  | 0, _, _, _, _, h => constExtentUpperBoundBase_sound h
+  | fuel + 1, lv, step, iv, ff, h => by
+    unfold constExtentUpperBoundAux at h
+    cases hBase : constExtentUpperBoundBase lv step iv with
+    | some ff0 =>
+      rw [hBase] at h; simp only [Option.some.injEq] at h; subst ff0
+      exact constExtentUpperBoundBase_sound hBase
+    | none =>
+      rw [hBase] at h
+      rcases iv with ⟨min?, max?⟩
+      dsimp only at h
+      split at h
+      · rename_i c1 lo0 c2 hi0
+        split at h
+        · rename_i hEqC
+          have hcEq := exprBeq_eq_true_imp hEqC; subst c2
+          obtain ⟨hPos, hIH⟩ := constExtentUpperBoundAux_sound fuel h
+          refine ⟨hPos, fun fnEnv ρ lvVal stepVal lo hi hT hLV hStep hEnvLo hEnvHi hEvIv => ?_⟩
+          simp only [isTotalArithInterval, isTotalArithExpr, Bool.and_eq_true] at hT
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff ..).mp hEvIv
+          dsimp only [OptEndpointEval] at hLo hHi
+          obtain ⟨vc, hvc⟩ := evalPureInt_total_of_intEnv (fnEnv := fnEnv) (ρ := ρ) hT.1.1.1
+            (fun v hv => hEnvLo _ rfl v (by simp [exprMentionsVar, hv]))
+          rw [evalPureInt_select rfl (isTotalArithExpr_isPure hT.1.2) hvc] at hLo
+          rw [evalPureInt_select rfl (isTotalArithExpr_isPure hT.2.2) hvc] at hHi
+          by_cases hTr : (vc != 0) = true
+          · simp only [hTr, ↓reduceIte, evalPureInt_const_ok, Except.ok.injEq] at hLo hHi
+            omega
+          · simp only [hTr, Bool.false_eq_true, ↓reduceIte] at hLo hHi
+            exact hIH fnEnv ρ lvVal stepVal lo hi
+              (by simp [isTotalArithInterval, hT.1.2, hT.2.2]) hLV hStep
+              (fun e he v hv => by cases he; exact hEnvLo _ rfl v (by simp [exprMentionsVar, hv]))
+              (fun e he v hv => by cases he; exact hEnvHi _ rfl v (by simp [exprMentionsVar, hv]))
+              ((evalPureInterval_iff ..).mpr ⟨hLo, hHi⟩)
+        · cases h
+      · rename_i la lb ha hb
+        cases hL : constExtentUpperBoundAux fuel lv step ⟨some la, some ha⟩ with
+        | some ff0 =>
+          rw [hL] at h; simp only [Option.some.injEq] at h; subst ff0
+          obtain ⟨hPos, hIH⟩ := constExtentUpperBoundAux_sound fuel hL
+          refine ⟨hPos, fun fnEnv ρ lvVal stepVal lo hi hT hLV hStep hEnvLo hEnvHi hEvIv => ?_⟩
+          simp only [isTotalArithInterval, isTotalArithExpr, Bool.and_eq_true] at hT
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff ..).mp hEvIv
+          dsimp only [OptEndpointEval] at hLo hHi
+          obtain ⟨vla, vlb, hvla, _, hLoEq⟩ := evalPureInt_binOp_inv (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))) (isTotalArithExpr_isPure hT.1.2) hLo
+          obtain ⟨vha, vhb, hvha, _, hHiEq⟩ := evalPureInt_binOp_inv (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))) (isTotalArithExpr_isPure hT.2.2) hHi
+          have hSub := hIH fnEnv ρ lvVal stepVal vla vha
+            (by simp [isTotalArithInterval, hT.1.1, hT.2.1]) hLV hStep
+            (fun e he v hv => by cases he; exact hEnvLo _ rfl v (by simp [exprMentionsVar, hv]))
+            (fun e he v hv => by cases he; exact hEnvHi _ rfl v (by simp [exprMentionsVar, hv]))
+            ((evalPureInterval_iff ..).mpr ⟨hvla, hvha⟩)
+          simp only [evalIntBinOp] at hLoEq hHiEq
+          omega
+        | none =>
+          rw [hL] at h
+          obtain ⟨hPos, hIH⟩ := constExtentUpperBoundAux_sound fuel h
+          refine ⟨hPos, fun fnEnv ρ lvVal stepVal lo hi hT hLV hStep hEnvLo hEnvHi hEvIv => ?_⟩
+          simp only [isTotalArithInterval, isTotalArithExpr, Bool.and_eq_true] at hT
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff ..).mp hEvIv
+          dsimp only [OptEndpointEval] at hLo hHi
+          obtain ⟨vla, vlb, _, hvlb, hLoEq⟩ := evalPureInt_binOp_inv (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr rfl)))))) (isTotalArithExpr_isPure hT.1.2) hLo
+          obtain ⟨vha, vhb, _, hvhb, hHiEq⟩ := evalPureInt_binOp_inv (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl rfl)))))) (isTotalArithExpr_isPure hT.2.2) hHi
+          have hSub := hIH fnEnv ρ lvVal stepVal vlb vhb
+            (by simp [isTotalArithInterval, hT.1.2, hT.2.2]) hLV hStep
+            (fun e he v hv => by cases he; exact hEnvLo _ rfl v (by simp [exprMentionsVar, hv]))
+            (fun e he v hv => by cases he; exact hEnvHi _ rfl v (by simp [exprMentionsVar, hv]))
+            ((evalPureInterval_iff ..).mpr ⟨hvlb, hvhb⟩)
+          simp only [evalIntBinOp] at hLoEq hHiEq
+          omega
+      · cases h
+
+/-- Soundness of `constExtentUpperBound`: if `constExtentUpperBound lv step iv = some ff`,
+    then `ff > 0` and for every valid evaluation of `iv` to `[lo, hi]`, `hi - lo + 1 ≤ ff`. -/
+theorem constExtentUpperBound_sound {lv : Var} {step : Expr} {iv : IntervalExpr} {ff : Int}
+    (hBnd : constExtentUpperBound lv step iv = some ff) :
+    ff > 0 ∧
+    ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal lo hi : Int),
+      isTotalArithInterval iv = true →
+      ρ lv = some (.int lvVal) →
+      evalPureInt fnEnv ρ step = .ok stepVal →
+      (∀ e, iv.min = some e → ∀ v, exprMentionsVar v e = true → ∃ val : Int, ρ v = some (.int val)) →
+      (∀ e, iv.max = some e → ∀ v, exprMentionsVar v e = true → ∃ val : Int, ρ v = some (.int val)) →
+      evalPureInterval fnEnv ρ iv = .ok (some lo, some hi) →
+      hi - lo + 1 ≤ ff :=
+  constExtentUpperBoundAux_sound 8 hBnd
 
 /-- Sound static check that `iv(lv - step)` and `iv(lv)` are strictly disjoint
     (`iv.max(lv - step) < iv.min(lv)`) for every positive `step > 0`. -/
