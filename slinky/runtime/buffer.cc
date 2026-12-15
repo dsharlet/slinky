@@ -843,7 +843,7 @@ index_t gcd_fold_factor(index_t a, index_t b) {
 }
 
 template <bool SkipContiguous, std::size_t BufsSize, typename F>
-SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE void for_each_impl(span<const raw_buffer*, BufsSize> bufs, F f) {
+SLINKY_NO_INLINE SLINKY_NO_STACK_PROTECTOR void for_each_impl_fallback(span<const raw_buffer*, BufsSize> bufs, F f) {
   const raw_buffer& buf = *bufs[0];
 
   int rank = buf.rank;
@@ -960,6 +960,180 @@ SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE void for_each_impl(span<const raw_buffer
 
     // Run the outer loop.
     outer_loop->impl({bases, bufs.size()}, outer_loop, slice_extent);
+  }
+}
+
+template <bool SkipContiguous, std::size_t BufsSize, typename F>
+SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE void for_each_impl(span<const raw_buffer*, BufsSize> bufs, F f) {
+  constexpr std::size_t max_stack_rank = 8;
+  constexpr std::size_t max_stack_bufs = 8;
+  constexpr std::size_t stack_bufs = BufsSize != dynamic_extent ? BufsSize : max_stack_bufs;
+
+  const std::size_t bufs_size = bufs.size();
+  if constexpr (BufsSize == dynamic_extent) {
+    if (SLINKY_UNLIKELY(bufs_size > max_stack_bufs)) {
+      for_each_impl_fallback<SkipContiguous, dynamic_extent>({bufs.data(), bufs.size()}, f);
+      return;
+    }
+  }
+
+  const raw_buffer& buf = *bufs[0];
+  std::size_t rank = buf.rank;
+  void* bases[stack_bufs];
+  bases[0] = buf.base;
+  for (std::size_t n = 1; n < bufs_size; ++n) {
+    bases[n] = bufs[n]->base;
+    rank = std::max(rank, bufs[n]->rank);
+  }
+
+  if (rank == 0) {
+    call_f(f, bases, 1, nullptr, 1);
+    return;
+  }
+  if (SLINKY_UNLIKELY(rank > max_stack_rank)) {
+    for_each_impl_fallback<SkipContiguous, dynamic_extent>({bufs.data(), bufs.size()}, f);
+    return;
+  }
+
+  index_t extents[max_stack_rank];
+  index_t strides[max_stack_rank][stack_bufs];
+  std::size_t num_loops = 0;
+  index_t slice_extent = 1;
+
+  for (std::ptrdiff_t d = static_cast<std::ptrdiff_t>(rank) - 1; d >= 0; --d) {
+    const std::size_t ud = static_cast<std::size_t>(d);
+    const dim& buf_dim = ud < buf.rank ? buf.dims[ud] : dim::broadcast();
+    const index_t min_d = buf_dim.min();
+    const index_t max_d = buf_dim.max();
+    if (SLINKY_UNLIKELY(max_d < min_d)) {
+      return;
+    }
+    const bool is_point = (min_d == max_d);
+    if (!is_point && SLINKY_UNLIKELY(buf_dim.is_folded())) {
+      for_each_impl_fallback<SkipContiguous, dynamic_extent>({bufs.data(), bufs.size()}, f);
+      return;
+    }
+
+    if (SLINKY_UNLIKELY(buf_dim.fold_factor() > 0)) {
+      bases[0] = offset_bytes(bases[0], buf_dim.flat_offset_bytes(min_d));
+    }
+
+    index_t cur_strides[stack_bufs];
+    cur_strides[0] = buf_dim.stride();
+
+    for (std::size_t n = 1; n < bufs_size; ++n) {
+      const raw_buffer& buf_n = *bufs[n];
+      if (!bases[n] || ud >= buf_n.rank) {
+        cur_strides[n] = 0;
+        continue;
+      }
+      const dim& buf_n_dim = buf_n.dims[ud];
+      const index_t stride_n = buf_n_dim.stride();
+      if (stride_n == 0) {
+        cur_strides[n] = 0;
+        continue;
+      }
+      if (SLINKY_LIKELY(buf_n_dim.min() <= min_d && max_d <= buf_n_dim.max())) {
+        if (!is_point && SLINKY_UNLIKELY(buf_n_dim.is_folded(min_d, max_d))) {
+          for_each_impl_fallback<SkipContiguous, dynamic_extent>({bufs.data(), bufs.size()}, f);
+          return;
+        }
+        bases[n] = offset_bytes_non_null(bases[n], buf_n_dim.flat_offset_bytes(min_d));
+        cur_strides[n] = stride_n;
+      } else if (is_point || buf_n_dim.empty() || buf_n_dim.max() < min_d || buf_n_dim.min() > max_d) {
+        bases[n] = nullptr;
+        cur_strides[n] = 0;
+      } else {
+        for_each_impl_fallback<SkipContiguous, dynamic_extent>({bufs.data(), bufs.size()}, f);
+        return;
+      }
+    }
+
+    if (is_point) {
+      continue;
+    }
+
+    const index_t dim_extent = max_d - min_d + 1;
+    if (num_loops > 0) {
+      const std::size_t prev_idx = num_loops - 1;
+      index_t fused_extent = 0;
+      bool can_fuse_dims = !mul_with_overflow(extents[prev_idx], dim_extent, fused_extent);
+      for (std::size_t n = 0; can_fuse_dims && n < bufs_size; ++n) {
+        if (n > 0 && !bases[n]) continue;
+        index_t expected_outer_stride = 0;
+        if (mul_with_overflow(dim_extent, cur_strides[n], expected_outer_stride) ||
+            strides[prev_idx][n] != expected_outer_stride) {
+          can_fuse_dims = false;
+        }
+      }
+      if (can_fuse_dims) {
+        extents[prev_idx] = fused_extent;
+        copy_small_n(cur_strides, bufs_size, strides[prev_idx]);
+        continue;
+      }
+    }
+
+    extents[num_loops] = dim_extent;
+    copy_small_n(cur_strides, bufs_size, strides[num_loops]);
+    ++num_loops;
+  }
+
+  if constexpr (SkipContiguous) {
+    for (std::size_t k = num_loops; k > 0; --k) {
+      const std::size_t idx = k - 1;
+      bool contiguous = (strides[idx][0] == static_cast<index_t>(buf.elem_size));
+      for (std::size_t n = 1; contiguous && n < bufs_size; ++n) {
+        if (!bases[n]) continue;
+        if (strides[idx][n] != static_cast<index_t>(bufs[n]->elem_size)) {
+          contiguous = false;
+        }
+      }
+      if (contiguous) {
+        slice_extent = extents[idx];
+        for (std::size_t j = idx; j + 1 < num_loops; ++j) {
+          extents[j] = extents[j + 1];
+          copy_small_n(strides[j + 1], bufs_size, strides[j]);
+        }
+        --num_loops;
+        break;
+      }
+    }
+  }
+
+  if (num_loops == 0) {
+    call_f(f, bases, 1, nullptr, slice_extent);
+  } else if (num_loops == 1) {
+    call_f(f, bases, extents[0], strides[0], slice_extent);
+  } else {
+    const std::size_t outer_count = num_loops - 1;
+    const index_t inner_extent = extents[outer_count];
+    const index_t* inner_strides = strides[outer_count];
+
+    index_t rem[max_stack_rank - 1];
+    void* saved_bases[max_stack_rank - 1][stack_bufs];
+    for (std::size_t k = 0; k < outer_count; ++k) {
+      rem[k] = extents[k];
+      copy_small_n(bases, bufs_size, saved_bases[k]);
+    }
+
+    void* cur_bases[stack_bufs];
+    for (;;) {
+      copy_small_n(saved_bases[outer_count - 1], bufs_size, cur_bases);
+      call_f(f, cur_bases, inner_extent, inner_strides, slice_extent);
+      std::size_t k = outer_count;
+      while (k > 0) {
+        --k;
+        if (--rem[k] > 0) {
+          increment_bases<BufsSize>(bufs_size, saved_bases[k], strides[k]);
+          for (std::size_t j = k + 1; j < outer_count; ++j) {
+            rem[j] = extents[j];
+            copy_small_n(saved_bases[k], bufs_size, saved_bases[j]);
+          }
+          break;
+        }
+        if (k == 0) return;
+      }
+    }
   }
 }
 

@@ -152,7 +152,7 @@ public:
 
 inline constexpr dim dim::broadcast_{0, 0, 0, 0};
 
-template <typename T, std::size_t DimsSize = 0>
+template <typename T, std::size_t DimsSize = dynamic_extent>
 class buffer;
 class raw_buffer;
 
@@ -231,6 +231,7 @@ protected:
 public:
   using element = void;
   using pointer = void*;
+  static constexpr std::size_t max_rank = dynamic_extent;
 
   alignas(16) void* base;
   std::size_t elem_size;
@@ -502,6 +503,10 @@ public:
 template <typename T>
 class scalar : public raw_buffer {
 public:
+  using element = T;
+  using pointer = T*;
+  static constexpr std::size_t max_rank = 0;
+
   T value;
 
   scalar(const T& value = T()) : value(value) {
@@ -559,15 +564,17 @@ void copy_small_n_backward(const T* src, std::size_t n, T* dst) {
 template <typename T, std::size_t DimsSize>
 class buffer : public raw_buffer {
 private:
+  static constexpr std::size_t storage_size = DimsSize == dynamic_extent ? 0 : DimsSize;
+
   void* to_free;
 
   // Avoid default constructor of slinky::dim, we might not use this.
-  alignas(slinky::dim) char dims_storage[sizeof(slinky::dim) * DimsSize];
+  alignas(slinky::dim) char dims_storage[sizeof(slinky::dim) * storage_size];
 
   void assign_dims(std::size_t rank, const slinky::dim* src = nullptr) {
-    assert(rank <= DimsSize);
+    assert(rank <= storage_size);
     this->rank = rank;
-    if (DimsSize > 0) {
+    if constexpr (storage_size > 0) {
       dims = reinterpret_cast<slinky::dim*>(dims_storage);
       if (src) {
         internal::copy_small_n(src, rank, dims);
@@ -614,6 +621,7 @@ private:
 public:
   using element = T;
   using pointer = T*;
+  static constexpr std::size_t max_rank = DimsSize;
 
   using raw_buffer::cast;
   using raw_buffer::dim;
@@ -624,7 +632,7 @@ public:
   buffer() {
     raw_buffer::base = nullptr;
     to_free = nullptr;
-    assign_dims(DimsSize);
+    assign_dims(storage_size);
     elem_size = internal::type_info<T>::size;
   }
 
@@ -712,7 +720,7 @@ public:
   // necessary to return a reference to dimension d.
   slinky::dim& mutable_dim(std::size_t d) {
     if (d >= rank) {
-      assert(dims + d + 1 <= &reinterpret_cast<slinky::dim*>(dims_storage)[DimsSize]);
+      assert(dims + d + 1 <= &reinterpret_cast<slinky::dim*>(dims_storage)[storage_size]);
       for (size_t i = rank; i <= d; ++i) {
         dims[i] = slinky::dim::broadcast();
       }
@@ -726,12 +734,12 @@ public:
   buffer<T, DimsSize>& unslice(std::size_t d, const slinky::dim& dim) {
     slinky::dim* dims_storage = reinterpret_cast<slinky::dim*>(this->dims_storage);
     if (d == 0 && &dims_storage[0] < dims) {
-      assert(dims < &dims_storage[DimsSize]);
+      assert(dims < &dims_storage[storage_size]);
       dims -= 1;
       rank += 1;
       dims[0] = dim;
     } else if (d <= rank) {
-      assert(&dims_storage[0] <= dims && dims + rank + 1 <= &dims_storage[DimsSize]);
+      assert(&dims_storage[0] <= dims && dims + rank + 1 <= &dims_storage[storage_size]);
       std::copy_backward(dims + d, dims + rank, dims + rank + 1);
       rank += 1;
       dims[d] = dim;
@@ -998,14 +1006,20 @@ SLINKY_INLINE void increment_bases(std::size_t n, void** bases, const index_t* s
   }
 }
 
-template <typename... Ts, std::size_t... Is>
-auto array_to_tuple(void** x, std::index_sequence<Is...>) {
-  return std::make_tuple(static_cast<Ts>(x[Is])...);
+template <bool SkipContiguous, typename Buf, typename... Bufs, typename F, std::size_t... Is>
+SLINKY_INLINE void call_for_each_f(
+    const F& f, index_t slice_extent, const std::array<void*, sizeof...(Bufs) + 1>& bases, std::index_sequence<Is...>) {
+  if constexpr (SkipContiguous) {
+    f(slice_extent, static_cast<typename Buf::pointer>(bases[0]),
+        static_cast<typename Bufs::pointer>(bases[Is + 1])...);
+  } else {
+    f(static_cast<typename Buf::pointer>(bases[0]), static_cast<typename Bufs::pointer>(bases[Is + 1])...);
+  }
 }
 
-// The implementation of for_each_element involves quite a bit of code. To avoid code size problems, we implement it
-// with type erased callbacks. To mitigate the overhead impact of this, the last linear loop is implemented in the
-// callbacks without type erasure below.
+// The implementation of for_each_element involves quite a bit of code. To avoid code size problems, we implement the
+// dynamic-rank and nonlinear fallback with type-erased callbacks. To mitigate the overhead impact of this, the last
+// linear loop is implemented in the callbacks without type erasure below.
 using for_each_contiguous_slice_callback = function_ref<void(index_t, void**, index_t, const index_t*)>;
 using for_each_element_callback = function_ref<void(void**, index_t, const index_t*)>;
 template <std::size_t BufsSize>
@@ -1013,9 +1027,300 @@ void for_each_contiguous_slice_impl(span<const raw_buffer*, BufsSize> bufs, for_
 template <std::size_t BufsSize>
 void for_each_element_impl(span<const raw_buffer*, BufsSize> bufs, for_each_element_callback fn);
 
-// The above templates are only instantiated for a small number of sizes, up to this number. Larger values should use
-// 0, which is handled by a runtime parameter instead of a compile-time constant.
+// The above templates are only instantiated for a small number of sizes, up to this number. Larger values use
+// dynamic_extent, which is handled by a runtime parameter instead of a compile-time constant.
 static constexpr std::size_t max_bufs_size = 4;
+
+// Buffers with a static MaxRank <= max_inline_rank use a header-inline, non-recursive linear loop planner and
+// executor with fixed-size stack storage (falling back to buffer.cc only for folded or partially out-of-bounds dims).
+#ifndef SLINKY_FOR_EACH_MAX_INLINE_RANK
+#define SLINKY_FOR_EACH_MAX_INLINE_RANK 4
+#endif
+static constexpr std::size_t max_inline_rank = SLINKY_FOR_EACH_MAX_INLINE_RANK;
+
+enum class linear_plan_result {
+  empty,
+  linear,
+  nonlinear,
+};
+
+template <std::size_t BufsSize>
+struct linear_loop {
+  index_t extent;
+  std::array<index_t, BufsSize> strides;
+};
+
+template <bool SkipContiguous, std::size_t BufsSize>
+linear_plan_result plan_linear_loops(const std::array<const raw_buffer*, BufsSize>& buf_ptrs, std::size_t actual_rank,
+    std::array<void*, BufsSize>& bases, linear_loop<BufsSize>* loops, std::size_t& num_loops, index_t& slice_extent) {
+  const raw_buffer& buf = *buf_ptrs[0];
+  num_loops = 0;
+  slice_extent = 1;
+
+  for (std::ptrdiff_t d = static_cast<std::ptrdiff_t>(actual_rank) - 1; d >= 0; --d) {
+    const std::size_t ud = static_cast<std::size_t>(d);
+    const dim& buf_dim = ud < buf.rank ? buf.dims[ud] : dim::broadcast();
+    const index_t min_d = buf_dim.min();
+    const index_t max_d = buf_dim.max();
+    if (SLINKY_UNLIKELY(max_d < min_d)) {
+      return linear_plan_result::empty;
+    }
+    const bool is_point = (min_d == max_d);
+    if (!is_point && SLINKY_UNLIKELY(buf_dim.is_folded())) {
+      return linear_plan_result::nonlinear;
+    }
+
+    if (SLINKY_UNLIKELY(buf_dim.fold_factor() > 0)) {
+      bases[0] = offset_bytes(bases[0], buf_dim.flat_offset_bytes(min_d));
+    }
+
+    std::array<index_t, BufsSize> cur_strides;
+    cur_strides[0] = buf_dim.stride();
+
+    for (std::size_t n = 1; n < BufsSize; ++n) {
+      const raw_buffer& buf_n = *buf_ptrs[n];
+      if (!bases[n] || ud >= buf_n.rank) {
+        cur_strides[n] = 0;
+        continue;
+      }
+      const dim& buf_n_dim = buf_n.dims[ud];
+      const index_t stride_n = buf_n_dim.stride();
+      if (stride_n == 0) {
+        cur_strides[n] = 0;
+        continue;
+      }
+      if (SLINKY_LIKELY(buf_n_dim.min() <= min_d && max_d <= buf_n_dim.max())) {
+        if (!is_point && SLINKY_UNLIKELY(buf_n_dim.is_folded(min_d, max_d))) {
+          return linear_plan_result::nonlinear;
+        }
+        bases[n] = offset_bytes_non_null(bases[n], buf_n_dim.flat_offset_bytes(min_d));
+        cur_strides[n] = stride_n;
+      } else if (is_point || buf_n_dim.empty() || buf_n_dim.max() < min_d || buf_n_dim.min() > max_d) {
+        bases[n] = nullptr;
+        cur_strides[n] = 0;
+      } else {
+        return linear_plan_result::nonlinear;
+      }
+    }
+
+    if (is_point) {
+      continue;
+    }
+
+    const index_t dim_extent = max_d - min_d + 1;
+    if (num_loops > 0) {
+      linear_loop<BufsSize>& prev = loops[num_loops - 1];
+      index_t fused_extent = 0;
+      bool can_fuse_dims = !mul_with_overflow(prev.extent, dim_extent, fused_extent);
+      for (std::size_t n = 0; can_fuse_dims && n < BufsSize; ++n) {
+        if (n > 0 && !bases[n]) continue;
+        index_t expected_outer_stride = 0;
+        if (mul_with_overflow(dim_extent, cur_strides[n], expected_outer_stride) ||
+            prev.strides[n] != expected_outer_stride) {
+          can_fuse_dims = false;
+        }
+      }
+      if (can_fuse_dims) {
+        prev.extent = fused_extent;
+        prev.strides = cur_strides;
+        continue;
+      }
+    }
+
+    loops[num_loops].extent = dim_extent;
+    loops[num_loops].strides = cur_strides;
+    ++num_loops;
+  }
+
+  if constexpr (SkipContiguous) {
+    for (std::size_t k = num_loops; k > 0; --k) {
+      const linear_loop<BufsSize>& candidate = loops[k - 1];
+      bool contiguous = (candidate.strides[0] == static_cast<index_t>(buf.elem_size));
+      for (std::size_t n = 1; contiguous && n < BufsSize; ++n) {
+        if (!bases[n]) continue;
+        if (candidate.strides[n] != static_cast<index_t>(buf_ptrs[n]->elem_size)) {
+          contiguous = false;
+        }
+      }
+      if (contiguous) {
+        slice_extent = candidate.extent;
+        for (std::size_t j = k - 1; j + 1 < num_loops; ++j) {
+          loops[j] = loops[j + 1];
+        }
+        --num_loops;
+        break;
+      }
+    }
+  }
+
+  return linear_plan_result::linear;
+}
+
+template <bool SkipContiguous, typename F, typename Buf, typename... Bufs>
+SLINKY_NO_STACK_PROTECTOR void for_each_dynamic(const F& f, const Buf& buf, const Bufs&... bufs) {
+  static constexpr std::size_t BufsSize = sizeof...(Bufs) + 1;
+  std::array<const raw_buffer*, BufsSize> buf_ptrs = {&buf, &bufs...};
+
+  static constexpr std::size_t ConstBufsSize = BufsSize <= max_bufs_size ? BufsSize : dynamic_extent;
+
+  if constexpr (SkipContiguous) {
+    for_each_contiguous_slice_impl<ConstBufsSize>(
+        buf_ptrs, [&f](index_t slice_extent, void** bases, index_t extent, const index_t* strides) {
+          std::array<void*, BufsSize> b;
+          for (std::size_t i = 0; i < BufsSize; ++i)
+            b[i] = bases[i];
+          std::array<index_t, BufsSize> s;
+          if (extent > 1) {
+            for (std::size_t i = 0; i < BufsSize; ++i)
+              s[i] = strides[i];
+          }
+          for (;;) {
+            call_for_each_f<true, Buf, Bufs...>(f, slice_extent, b, std::make_index_sequence<sizeof...(Bufs)>());
+            if (SLINKY_UNLIKELY(--extent <= 0)) break;
+            for (std::size_t i = 0; i < BufsSize; ++i) {
+              b[i] = offset_bytes(b[i], s[i]);
+            }
+          }
+        });
+  } else {
+    for_each_element_impl<ConstBufsSize>(buf_ptrs, [&f](void** bases, index_t extent, const index_t* strides) {
+      std::array<void*, BufsSize> b;
+      for (std::size_t i = 0; i < BufsSize; ++i)
+        b[i] = bases[i];
+      std::array<index_t, BufsSize> s;
+      if (extent > 1) {
+        for (std::size_t i = 0; i < BufsSize; ++i)
+          s[i] = strides[i];
+      }
+      for (;;) {
+        call_for_each_f<false, Buf, Bufs...>(f, 1, b, std::make_index_sequence<sizeof...(Bufs)>());
+        if (SLINKY_UNLIKELY(--extent <= 0)) break;
+        for (std::size_t i = 0; i < BufsSize; ++i) {
+          b[i] = offset_bytes(b[i], s[i]);
+        }
+      }
+    });
+  }
+}
+
+template <bool SkipContiguous, typename F, typename Buf, typename... Bufs>
+SLINKY_NO_INLINE void for_each_fallback(const F& f, const Buf& buf, const Bufs&... bufs) {
+  for_each_dynamic<SkipContiguous>(f, buf, bufs...);
+}
+
+template <bool SkipContiguous, std::size_t MaxRank, typename F, typename Buf, typename... Bufs>
+SLINKY_NO_STACK_PROTECTOR void for_each_bounded(const F& f, const Buf& buf, const Bufs&... bufs) {
+  static constexpr std::size_t BufsSize = sizeof...(Bufs) + 1;
+  static constexpr std::size_t EffectiveMaxRank = std::min(MaxRank, std::max({Buf::max_rank, Bufs::max_rank...}));
+
+  if constexpr (EffectiveMaxRank == 0) {
+    assert((buf.rank | ... | bufs.rank) == 0);
+    if constexpr (SkipContiguous) {
+      f(static_cast<index_t>(1), static_cast<typename Buf::pointer>(buf.raw_buffer::base),
+          static_cast<typename Bufs::pointer>(bufs.raw_buffer::base)...);
+    } else {
+      f(static_cast<typename Buf::pointer>(buf.raw_buffer::base),
+          static_cast<typename Bufs::pointer>(bufs.raw_buffer::base)...);
+    }
+  } else if constexpr (EffectiveMaxRank <= max_inline_rank) {
+    assert(((buf.rank <= EffectiveMaxRank) && ... && (bufs.rank <= EffectiveMaxRank)));
+
+    std::array<void*, BufsSize> bases = {buf.raw_buffer::base, bufs.raw_buffer::base...};
+    std::array<linear_loop<BufsSize>, EffectiveMaxRank> loops;
+    std::size_t num_loops = 0;
+    index_t slice_extent = 1;
+
+    const std::size_t actual_rank = std::max({buf.rank, bufs.rank...});
+    if (actual_rank > EffectiveMaxRank) {
+      SLINKY_UNREACHABLE;
+    }
+
+    if (actual_rank > 0) {
+      std::array<const raw_buffer*, BufsSize> buf_ptrs = {&buf, &bufs...};
+      const linear_plan_result result = plan_linear_loops<SkipContiguous, BufsSize>(
+          buf_ptrs, actual_rank, bases, loops.data(), num_loops, slice_extent);
+      if (result == linear_plan_result::empty) {
+        return;
+      }
+      if (SLINKY_UNLIKELY(result == linear_plan_result::nonlinear)) {
+        for_each_fallback<SkipContiguous>(f, buf, bufs...);
+        return;
+      }
+    }
+
+    if constexpr (EffectiveMaxRank == 1) {
+      index_t extent = num_loops > 0 ? loops[0].extent : 1;
+      std::array<index_t, BufsSize> strides;
+      if (num_loops > 0) {
+        strides = loops[0].strides;
+      }
+      for (;;) {
+        call_for_each_f<SkipContiguous, Buf, Bufs...>(
+            f, slice_extent, bases, std::make_index_sequence<sizeof...(Bufs)>());
+        if (SLINKY_UNLIKELY(--extent <= 0)) break;
+        for (std::size_t n = 0; n < BufsSize; ++n) {
+          bases[n] = offset_bytes(bases[n], strides[n]);
+        }
+      }
+    } else {
+      const std::size_t outer_count = num_loops > 1 ? num_loops - 1 : 0;
+      const index_t inner_extent = num_loops > 0 ? loops[num_loops - 1].extent : 1;
+      std::array<index_t, BufsSize> inner_strides;
+      if (num_loops > 0) {
+        inner_strides = loops[num_loops - 1].strides;
+      }
+
+      std::array<index_t, EffectiveMaxRank - 1> rem;
+      std::array<std::array<void*, BufsSize>, EffectiveMaxRank - 1> saved_bases;
+      for (std::size_t k = 0; k < outer_count; ++k) {
+        rem[k] = loops[k].extent;
+        saved_bases[k] = bases;
+      }
+
+      for (;;) {
+        std::array<void*, BufsSize> cur = bases;
+        index_t e = inner_extent;
+        for (;;) {
+          call_for_each_f<SkipContiguous, Buf, Bufs...>(
+              f, slice_extent, cur, std::make_index_sequence<sizeof...(Bufs)>());
+          if (SLINKY_UNLIKELY(--e <= 0)) break;
+          for (std::size_t n = 0; n < BufsSize; ++n) {
+            cur[n] = offset_bytes(cur[n], inner_strides[n]);
+          }
+        }
+        if (outer_count == 0) break;
+        std::size_t k = outer_count;
+        while (k > 0) {
+          --k;
+          if (--rem[k] > 0) {
+            for (std::size_t n = 0; n < BufsSize; ++n) {
+              saved_bases[k][n] = offset_bytes(saved_bases[k][n], loops[k].strides[n]);
+            }
+            bases = saved_bases[k];
+            for (std::size_t j = k + 1; j < outer_count; ++j) {
+              rem[j] = loops[j].extent;
+              saved_bases[j] = bases;
+            }
+            break;
+          }
+          if (k == 0) return;
+        }
+      }
+    }
+  } else {
+    if ((buf.rank | ... | bufs.rank) == 0) {
+      if constexpr (SkipContiguous) {
+        f(static_cast<index_t>(1), static_cast<typename Buf::pointer>(buf.raw_buffer::base),
+            static_cast<typename Bufs::pointer>(bufs.raw_buffer::base)...);
+      } else {
+        f(static_cast<typename Buf::pointer>(buf.raw_buffer::base),
+            static_cast<typename Bufs::pointer>(bufs.raw_buffer::base)...);
+      }
+      return;
+    }
+    for_each_dynamic<SkipContiguous>(f, buf, bufs...);
+  }
+}
 
 }  // namespace internal
 
@@ -1025,42 +1330,26 @@ static constexpr std::size_t max_bufs_size = 4;
 // When additional buffers are passed, they will be sliced in tandem with the 'main' buffer. Additional buffers can be
 // lower rank than the main buffer, these "missing" dimensions are not sliced (i.e. broadcasting in this dimension).
 // If the other buffers are out of bounds for a slice, the corresponding argument to the callback will be `nullptr`.
+template <std::size_t MaxRank, typename Buf, typename F, typename... Bufs>
+SLINKY_NO_STACK_PROTECTOR void for_each_contiguous_slice(const Buf& buf, const F& f, const Bufs&... bufs) {
+  internal::for_each_bounded<true, MaxRank>(f, buf, bufs...);
+}
 template <typename Buf, typename F, typename... Bufs>
 SLINKY_NO_STACK_PROTECTOR void for_each_contiguous_slice(const Buf& buf, const F& f, const Bufs&... bufs) {
-  static constexpr std::size_t BufsSize = sizeof...(Bufs) + 1;
-  std::array<const raw_buffer*, BufsSize> buf_ptrs = {&buf, &bufs...};
-
-  static constexpr std::size_t ConstBufsSize = BufsSize <= internal::max_bufs_size ? BufsSize : dynamic_extent;
-
-  internal::for_each_contiguous_slice_impl<ConstBufsSize>(
-      buf_ptrs, [&f](index_t slice_extent, void** bases, index_t extent, const index_t* strides) {
-        for (;;) {
-          std::apply(f, std::tuple_cat(std::make_tuple(slice_extent),
-                            internal::array_to_tuple<typename Buf::pointer, typename Bufs::pointer...>(
-                                bases, std::make_index_sequence<BufsSize>())));
-          if (SLINKY_UNLIKELY(--extent <= 0)) break;
-          internal::increment_bases<BufsSize>(0, bases, strides);
-        }
-      });
+  static constexpr std::size_t MaxRank = std::max({Buf::max_rank, Bufs::max_rank...});
+  internal::for_each_bounded<true, MaxRank>(f, buf, bufs...);
 }
 
 // Call `f` with a pointer to each element of `buf`, and pointers to the same corresponding elements of `bufs`, or
 // `nullptr` if `buf` is out of bounds of `bufs`.
+template <std::size_t MaxRank, typename F, typename Buf, typename... Bufs>
+SLINKY_NO_STACK_PROTECTOR void for_each_element(const F& f, const Buf& buf, const Bufs&... bufs) {
+  internal::for_each_bounded<false, MaxRank>(f, buf, bufs...);
+}
 template <typename F, typename Buf, typename... Bufs>
 SLINKY_NO_STACK_PROTECTOR void for_each_element(const F& f, const Buf& buf, const Bufs&... bufs) {
-  static constexpr std::size_t BufsSize = sizeof...(Bufs) + 1;
-  std::array<const raw_buffer*, BufsSize> buf_ptrs = {&buf, &bufs...};
-
-  static constexpr std::size_t ConstBufsSize = BufsSize <= internal::max_bufs_size ? BufsSize : dynamic_extent;
-
-  internal::for_each_element_impl<ConstBufsSize>(buf_ptrs, [&f](void** bases, index_t extent, const index_t* strides) {
-    for (;;) {
-      std::apply(f, internal::array_to_tuple<typename Buf::pointer, typename Bufs::pointer...>(
-                        bases, std::make_index_sequence<BufsSize>()));
-      if (SLINKY_UNLIKELY(--extent <= 0)) break;
-      internal::increment_bases<BufsSize>(0, bases, strides);
-    }
-  });
+  static constexpr std::size_t MaxRank = std::max({Buf::max_rank, Bufs::max_rank...});
+  internal::for_each_bounded<false, MaxRank>(f, buf, bufs...);
 }
 
 }  // namespace slinky
