@@ -6,6 +6,7 @@ the end-to-end verification of `buildPipeline` in `Slinky.Builder.Soundness`.
 module
 
 public import Slinky.Core.Var
+public import Slinky.Core.Arithmetic
 public import Slinky.Core.Interval
 public import Slinky.Core.Buffer
 public import Slinky.Core.Expr
@@ -165,6 +166,103 @@ theorem injectiveStorage_identity_unfolded (dims : List DimVal) (backing : BufBa
   dsimp only [BufferVal.toAllocCoord] at hEq
   rw [h1, h2, Option.some.injEq] at hEq
   exact hEq
+
+theorem foldCoord_congr (dims : List DimVal) {c₁ c₂ : Coord}
+    (h : ∀ d < dims.length, c₁.getD d 0 = c₂.getD d 0) :
+    foldCoord dims c₁ = foldCoord dims c₂ := by
+  apply List.ext_getElem?
+  intro d
+  simp only [foldCoord, List.getElem?_map, List.getElem?_zipIdx]
+  cases hget : dims[d]? with
+  | none => rfl
+  | some dv =>
+    have hd : d < dims.length := (List.getElem?_eq_some_iff.mp hget).1
+    simp only [Nat.zero_add, Option.map_some, Option.some.injEq]
+    rw [h d hd]
+
+theorem toAllocCoord_identity_getD {b : BufferVal} (hCM : b.coordMap = CoordMap.identity b.rank)
+    (c : Coord) {d : Nat} (hd : d < b.rank) :
+    (b.toAllocCoord c).getD d 0 = c.getD d 0 := by
+  unfold BufferVal.toAllocCoord
+  rw [hCM]
+  simp only [CoordMap.eval, CoordMap.identity, List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_range hd, Option.map_some, Option.getD_some, AxisExpr.eval_var]
+
+/-- Folded ring-buffer injectivity over an active coordinate window:
+    if `c₁, c₂` lie in a per-dimension window `[lo_d, hi_d]` of width `≤ allocDims[d].foldFactor`
+    on every folded dimension (`foldFactor > 0`), and every dimension is non-broadcast (`stride ≠ 0`),
+    then colliding folded storage keys imply identical coordinates on all `d < allocDims.length`. -/
+theorem foldCoord_eq_imp_coord_eq_of_window {allocDims : List DimVal} {c₁ c₂ : Coord}
+    (hNb : ∀ d ∈ allocDims, d.stride ≠ 0)
+    (hWin : ∀ (d : Nat) (dv : DimVal), allocDims[d]? = some dv → dv.foldFactor > 0 →
+      ∃ lo hi : Int, lo ≤ c₁.getD d 0 ∧ c₁.getD d 0 ≤ hi ∧
+        lo ≤ c₂.getD d 0 ∧ c₂.getD d 0 ≤ hi ∧ hi - lo + 1 ≤ dv.foldFactor)
+    (hFold : foldCoord allocDims c₁ = foldCoord allocDims c₂) :
+    ∀ d < allocDims.length, c₁.getD d 0 = c₂.getD d 0 := by
+  intro d hd
+  have hEq := congrArg (·[d]?) hFold
+  have hD : allocDims[d] ∈ allocDims := List.getElem_mem hd
+  have hStr : (allocDims[d].stride == 0) = false := beq_false_of_ne (hNb _ hD)
+  simp only [foldCoord, List.getElem?_map, List.getElem?_zipIdx, List.getElem?_eq_getElem hd,
+    Nat.zero_add, Option.map_some, Option.some.injEq, DimVal.slotCoord, hStr,
+    Bool.false_eq_true, ↓reduceIte] at hEq
+  by_cases hF : allocDims[d].foldFactor > 0
+  · simp only [hF, ↓reduceIte] at hEq
+    obtain ⟨lo, hi, h1a, h1b, h2a, h2b, hW⟩ := hWin d allocDims[d] (List.getElem?_eq_getElem hd) hF
+    exact eq_of_slinkyMod_eq_of_dist_lt hF (by omega) (by omega) hEq
+  · simp only [hF, ↓reduceIte] at hEq
+    exact hEq
+
+/-- A buffer view with `CoordMap.identity` whose `dims` have `extent ≤ allocDims[d].foldFactor`
+    on every folded dimension satisfies `InjectiveStorage b allocDims`. -/
+theorem injectiveStorage_folded_of_extent_le {b : BufferVal} {allocDims : List DimVal}
+    (hCM : b.coordMap = CoordMap.identity b.rank)
+    (hLen : b.rank = allocDims.length)
+    (hNbA : ∀ d ∈ allocDims, d.stride ≠ 0)
+    (hNbB : NonBroadcast b)
+    (hExt : ∀ (d : Nat) (dvB dvA : DimVal),
+      b.dims[d]? = some dvB → allocDims[d]? = some dvA → dvA.foldFactor > 0 →
+      dvB.extent ≤ dvA.foldFactor) :
+    InjectiveStorage b allocDims := by
+  intro c₁ c₂ hc₁ hc₂ hFold d hd
+  have hFold' : foldCoord allocDims c₁ = foldCoord allocDims c₂ := by
+    have h1 : foldCoord allocDims (b.toAllocCoord c₁) = foldCoord allocDims c₁ :=
+      foldCoord_congr allocDims fun i hi => toAllocCoord_identity_getD hCM c₁ (by omega)
+    have h2 : foldCoord allocDims (b.toAllocCoord c₂) = foldCoord allocDims c₂ :=
+      foldCoord_congr allocDims fun i hi => toAllocCoord_identity_getD hCM c₂ (by omega)
+    rw [← h1, ← h2]; exact hFold
+  refine foldCoord_eq_imp_coord_eq_of_window hNbA ?_ hFold' d (by omega)
+  intro i dvA hiA hF
+  have hiB : i < b.dims.length := by have := (List.getElem?_eq_some_iff.mp hiA).1; unfold BufferVal.rank at hLen; omega
+  set dvB := b.dims[i]
+  have hStrB : dvB.stride ≠ 0 := hNbB dvB (List.getElem_mem hiB)
+  have hIn1 := hc₁ i dvB (List.getElem?_eq_getElem hiB)
+  have hIn2 := hc₂ i dvB (List.getElem?_eq_getElem hiB)
+  rcases hIn1 with hZ | ⟨h1a, h1b⟩
+  · exact absurd hZ hStrB
+  · rcases hIn2 with hZ | ⟨h2a, h2b⟩
+    · exact absurd hZ hStrB
+    · have hE := hExt i dvB dvA (List.getElem?_eq_getElem hiB) hiA hF
+      unfold DimVal.extent at hE
+      have hLe : dvB.min ≤ dvB.max := by omega
+      simp only [hLe, ↓reduceIte] at hE
+      exact ⟨dvB.min, dvB.max, h1a, h1b, h2a, h2b, hE⟩
+
+/-- A buffer whose every folded dimension has `extent ≤ foldFactor` is `NonSelfAliased`. -/
+theorem nonSelfAliased_of_fold_ge_extent {b : BufferVal}
+    (hBound : ∀ (d : Nat) (dv : DimVal), b.dims[d]? = some dv →
+      dv.stride = 0 ∨ dv.foldFactor ≤ 0 ∨ dv.extent ≤ dv.foldFactor) :
+    NonSelfAliased b := by
+  intro dv hdv
+  obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hdv
+  exact hBound d b.dims[d] (List.getElem?_eq_getElem hd)
+
+/-- Every dimension `d` of `b.dims` lies inside the optional bounds `eBox[d]?`
+    (useful for proving `dv.extent ≤ foldFactor` even when another dimension of `b` is empty). -/
+def DimBoundedByBox (b : BufferVal) (eBox : List (Option Int × Option Int)) : Prop :=
+  ∀ (d : Nat) (dv : DimVal) (lo? hi? : Option Int),
+    b.dims[d]? = some dv → eBox[d]? = some (lo?, hi?) →
+    (∀ lo, lo? = some lo → lo ≤ dv.min) ∧ (∀ hi, hi? = some hi → dv.max ≤ hi)
 
 /-! ### `ContainsCoord` & Domain Equivalence -/
 
@@ -634,6 +732,131 @@ theorem injectiveStorage_cropBuffer {b : BufferVal} {allocDims : List DimVal}
   unfold BufferVal.toAllocCoord at hfold
   rw [cropBuffer_coordMap] at hfold
   exact hInj c₁ c₂ ((hCont c₁).mp h1).1 ((hCont c₂).mp h2).1 hfold k hk
+
+theorem cropDim_dim_props (b : BufferVal) (d : Nat) (lo hi : Int) (i : Nat) :
+    ((b.cropDim d lo hi).dims[i]?).map (·.stride) = (b.dims[i]?).map (·.stride) ∧
+    ((b.cropDim d lo hi).dims[i]?).map (·.foldFactor) = (b.dims[i]?).map (·.foldFactor) ∧
+    (∀ dv dv', b.dims[i]? = some dv → (b.cropDim d lo hi).dims[i]? = some dv' →
+      dv.min ≤ dv'.min ∧ dv'.max ≤ dv.max ∧ dv'.extent ≤ dv.extent) ∧
+    (i = d → ∀ dv', (b.cropDim d lo hi).dims[i]? = some dv' → lo ≤ dv'.min ∧ dv'.max ≤ hi) := by
+  unfold BufferVal.cropDim
+  split
+  · rename_i hd
+    dsimp only
+    have hNew : ∀ (hEq : i = d), (b.dims.set d ⟨max lo b.dims[d].min, min hi b.dims[d].max, b.dims[d].stride, b.dims[d].foldFactor⟩)[i]? =
+        some ⟨max lo b.dims[d].min, min hi b.dims[d].max, b.dims[d].stride, b.dims[d].foldFactor⟩ := by
+      intro hEq; subst hEq; simp [List.getElem?_set_self hd]
+    by_cases hid : i = d
+    · subst hid
+      have hSet := hNew rfl
+      have hOrig : b.dims[i]? = some b.dims[i] := List.getElem?_eq_getElem hd
+      refine ⟨by rw [hSet, hOrig]; rfl, by rw [hSet, hOrig]; rfl, ?_, ?_⟩
+      · intro dv dv' h1 h2
+        rw [hOrig, Option.some.injEq] at h1; subst dv
+        rw [hSet, Option.some.injEq] at h2; subst dv'
+        refine ⟨le_max_right _ _, min_le_right _ _, ?_⟩
+        simp only [DimVal.extent]; split <;> split <;> omega
+      · intro _ dv' h2
+        rw [hSet, Option.some.injEq] at h2; subst dv'
+        exact ⟨le_max_left _ _, min_le_left _ _⟩
+    · have hSet : (b.dims.set d ⟨max lo b.dims[d].min, min hi b.dims[d].max, b.dims[d].stride, b.dims[d].foldFactor⟩)[i]? = b.dims[i]? :=
+        List.getElem?_set_ne (Ne.symm hid)
+      refine ⟨by rw [hSet], by rw [hSet], ?_, fun hEq => absurd hEq hid⟩
+      intro dv dv' h1 h2
+      rw [hSet, h1, Option.some.injEq] at h2; subst dv'
+      exact ⟨le_refl _, le_refl _, le_refl _⟩
+  · rename_i hnd
+    refine ⟨rfl, rfl, fun dv dv' h1 h2 => by rw [h1, Option.some.injEq] at h2; subst dv'; exact ⟨le_refl _, le_refl _, le_refl _⟩,
+      fun hEq dv' h2 => by subst hEq; have := (List.getElem?_eq_some_iff.mp h2).1; omega⟩
+
+theorem cropBuffer_dim_props (b : BufferVal) (bounds : List (Option Int × Option Int)) (i : Nat) :
+    ((b.cropBuffer bounds).dims[i]?).map (·.stride) = (b.dims[i]?).map (·.stride) ∧
+    ((b.cropBuffer bounds).dims[i]?).map (·.foldFactor) = (b.dims[i]?).map (·.foldFactor) ∧
+    (∀ dv dv', b.dims[i]? = some dv → (b.cropBuffer bounds).dims[i]? = some dv' →
+      dv.min ≤ dv'.min ∧ dv'.max ≤ dv.max ∧ dv'.extent ≤ dv.extent) ∧
+    (∀ lo? hi? dv', bounds[i]? = some (lo?, hi?) → (b.cropBuffer bounds).dims[i]? = some dv' →
+      (∀ lo, lo? = some lo → lo ≤ dv'.min) ∧ (∀ hi, hi? = some hi → dv'.max ≤ hi)) := by
+  unfold BufferVal.cropBuffer
+  suffices ∀ (offset : Nat) (bs : List (Option Int × Option Int)) (cur : BufferVal),
+      let res := (bs.zipIdx offset).foldl (fun c ((lo?, hi?), d) =>
+        if lo?.isSome || hi?.isSome then c.cropDim d (lo?.getD (c.dim d).min) (hi?.getD (c.dim d).max)
+        else c) cur
+      (res.dims[i]?).map (·.stride) = (cur.dims[i]?).map (·.stride) ∧
+      (res.dims[i]?).map (·.foldFactor) = (cur.dims[i]?).map (·.foldFactor) ∧
+      (∀ dv dv', cur.dims[i]? = some dv → res.dims[i]? = some dv' →
+        dv.min ≤ dv'.min ∧ dv'.max ≤ dv.max ∧ dv'.extent ≤ dv.extent) ∧
+      (∀ k lo? hi? dv', i = offset + k → bs[k]? = some (lo?, hi?) → res.dims[i]? = some dv' →
+        (∀ lo, lo? = some lo → lo ≤ dv'.min) ∧ (∀ hi, hi? = some hi → dv'.max ≤ hi)) by
+    have h := this 0 bounds b
+    exact ⟨h.1, h.2.1, h.2.2.1, fun lo? hi? dv' hget hres => h.2.2.2 i lo? hi? dv' (by omega) hget hres⟩
+  intro offset bs
+  induction bs generalizing offset with
+  | nil =>
+    intro cur
+    refine ⟨rfl, rfl, fun dv dv' h1 h2 => by simp only [List.zipIdx_nil, List.foldl_nil] at h2; rw [h1, Option.some.injEq] at h2; subst dv'; exact ⟨le_refl _, le_refl _, le_refl _⟩,
+      fun _ _ _ _ _ hget => by simp at hget⟩
+  | cons p rest ih =>
+    intro cur
+    rcases p with ⟨lo?, hi?⟩
+    dsimp only
+    rw [List.zipIdx_cons, List.foldl_cons]
+    set cur1 := if lo?.isSome || hi?.isSome then
+      cur.cropDim offset (lo?.getD (cur.dim offset).min) (hi?.getD (cur.dim offset).max) else cur
+    have hStep : (cur1.dims[i]?).map (·.stride) = (cur.dims[i]?).map (·.stride) ∧
+        (cur1.dims[i]?).map (·.foldFactor) = (cur.dims[i]?).map (·.foldFactor) ∧
+        (∀ dv dv', cur.dims[i]? = some dv → cur1.dims[i]? = some dv' →
+          dv.min ≤ dv'.min ∧ dv'.max ≤ dv.max ∧ dv'.extent ≤ dv.extent) ∧
+        (i = offset → ∀ dv', cur1.dims[i]? = some dv' →
+          (∀ lo, lo? = some lo → lo ≤ dv'.min) ∧ (∀ hi, hi? = some hi → dv'.max ≤ hi)) := by
+      dsimp only [cur1]
+      split
+      · obtain ⟨hS, hF, hM, hB⟩ := cropDim_dim_props cur offset (lo?.getD (cur.dim offset).min) (hi?.getD (cur.dim offset).max) i
+        refine ⟨hS, hF, hM, fun hEq dv' hdv' => ?_⟩
+        obtain ⟨hL, hH⟩ := hB hEq dv' hdv'
+        exact ⟨fun lo hlo => by simpa [hlo] using hL, fun hi hhi => by simpa [hhi] using hH⟩
+      · rename_i hNot
+        refine ⟨rfl, rfl, fun dv dv' h1 h2 => by rw [h1, Option.some.injEq] at h2; subst dv'; exact ⟨le_refl _, le_refl _, le_refl _⟩,
+          fun _ _ _ => ⟨fun lo hlo => by simp [hlo] at hNot, fun hi hhi => by simp [hhi] at hNot⟩⟩
+    obtain ⟨hIS, hIF, hIM, hIB⟩ := ih (offset + 1) cur1
+    refine ⟨hIS.trans hStep.1, hIF.trans hStep.2.1, ?_, ?_⟩
+    · intro dv dv' h1 h2
+      have hLenEq : cur1.dims.length = cur.dims.length := by
+        dsimp only [cur1]; split_ifs
+        · exact BufferVal.cropDim_rank _ _ _ _
+        · rfl
+      have hiCur : i < cur.dims.length := (List.getElem?_eq_some_iff.mp h1).1
+      have hiCur1 : i < cur1.dims.length := by omega
+      obtain ⟨hA1, hA2, hA3⟩ := hStep.2.2.1 dv cur1.dims[i] h1 (List.getElem?_eq_getElem hiCur1)
+      obtain ⟨hB1, hB2, hB3⟩ := hIM cur1.dims[i] dv' (List.getElem?_eq_getElem hiCur1) h2
+      exact ⟨le_trans hA1 hB1, le_trans hB2 hA2, le_trans hB3 hA3⟩
+    · intro k l? h? dv' hEq hget hres
+      cases k with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq, Prod.mk.injEq] at hget
+        rcases hget with ⟨rfl, rfl⟩
+        have hLenEq2 : ((rest.zipIdx (offset + 1)).foldl (fun c ((lo?, hi?), d) =>
+            if lo?.isSome || hi?.isSome then c.cropDim d (lo?.getD (c.dim d).min) (hi?.getD (c.dim d).max) else c) cur1).dims.length =
+            cur1.dims.length := by
+          have : ∀ (ps : List ((Option Int × Option Int) × Nat)) (c : BufferVal),
+              (ps.foldl (fun c ((lo?, hi?), d) =>
+                if lo?.isSome || hi?.isSome then c.cropDim d (lo?.getD (c.dim d).min) (hi?.getD (c.dim d).max) else c) c).dims.length =
+              c.dims.length := by
+            intro ps; induction ps with
+            | nil => intro _; rfl
+            | cons q qr ihq =>
+              intro c; rw [List.foldl_cons, ihq]; rcases q with ⟨⟨_, _⟩, _⟩; dsimp only; split_ifs
+              · exact BufferVal.cropDim_rank _ _ _ _
+              · rfl
+          exact this _ cur1
+        have hiRes : i < cur1.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hres).1
+          rw [hLenEq2] at h1; exact h1
+        obtain ⟨hL1, hH1⟩ := hStep.2.2.2 (by omega) cur1.dims[i] (List.getElem?_eq_getElem hiRes)
+        obtain ⟨hM1, hM2, _⟩ := hIM cur1.dims[i] dv' (List.getElem?_eq_getElem hiRes) hres
+        exact ⟨fun lo hlo => le_trans (hL1 lo hlo) hM1, fun hi hhi => le_trans hM2 (hH1 hi hhi)⟩
+      | succ k' =>
+        simp only [List.getElem?_cons_succ] at hget
+        exact hIB k' l? h? dv' (by omega) hget hres
 
 /-! ### `sliceDim` and `sliceBuffer` Lemmas -/
 

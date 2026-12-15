@@ -234,12 +234,21 @@ def unionBoxAssoc (m : List (Var × BoxExpr)) (v : Var) (box : BoxExpr) : List (
     if k == v then (k, boxUnion prev box) :: rest
     else (k, prev) :: unionBoxAssoc rest v box
 
-/-- Check whether an internal buffer's `DimExpr` uses only default bounds, stride, and foldFactor
-    (Layer 2 rejects explicit custom internal bounds, strides, and `foldFactor > 0`). -/
+/-- Whether a `DimExpr.foldFactor` on an internal buffer is allowed in Stage 2:
+    either default (`none` or `bufFoldFactor sym d`), or a constant positive integer
+    validated against the live extent in Stage 3a (`SlideFold`). -/
+def isAllowedInternalFold (sym : Var) (d : Nat) (ff : Option Expr) : Bool :=
+  isDefaultDimFold sym d ff ||
+  match ff with
+  | some (.const k) => k > 0
+  | _ => false
+
+/-- Check whether an internal buffer's `DimExpr` uses only default bounds and stride,
+    and either a default or constant positive `foldFactor`. -/
 def isDefaultDimExpr (sym : Var) (d : Nat) (de : DimExpr) : Bool :=
   isDefaultDimBounds sym d de.bounds &&
   isDefaultDimStride sym d de.stride &&
-  isDefaultDimFold sym d de.foldFactor
+  isAllowedInternalFold sym d de.foldFactor
 
 /-- Check that a sanitizer replacement RHS is unconditionally total whenever external buffer symbols
     are bound to `.buf _` values (i.e., `bufField`, `bufferSizeBytes`, or `validateBuffer`, no `bufferAt`). -/

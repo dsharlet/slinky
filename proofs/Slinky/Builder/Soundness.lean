@@ -489,20 +489,24 @@ theorem evalOptIntExprList_getElem_iff {fnEnv : PureExprEnv} {env : Env} :
 
 theorem evalDimExprs_alloc_iff {fnEnv : PureExprEnv} {td : TaskId → Bool}
     {env : Env} {st st' : RuntimeState} {box : BoxExpr} {rawDims : List DimVal}
+    {foldFactors : Nat → Option Int}
     (hSafe : BoxSafe (fun _ => True) box)
     (hBnd : isBoundedBox box = true) :
     evalDimExprs fnEnv td env st
-      (box.map fun iv => { bounds := iv, stride := none, foldFactor := none })
+      ((box.zipIdx).map fun (iv, d) =>
+        { bounds := iv, stride := none, foldFactor := (foldFactors d).map Expr.const })
       1 DimVal.unfolded = .ok (rawDims, st') ↔
     st' = st ∧
     ∃ eBox, evalPureBox fnEnv env box = .ok eBox ∧
       rawDims.length = eBox.length ∧
       (∀ (d : Nat) (dv : DimVal) (oi : Option Int × Option Int),
         rawDims[d]? = some dv → eBox[d]? = some oi →
-        oi = (some dv.min, some dv.max) ∧ dv.stride = 1 ∧ dv.foldFactor = DimVal.unfolded) := by
-  suffices ∀ (xs : BoxExpr) (acc : List DimVal) (s s' : RuntimeState) (res : List DimVal),
+        oi = (some dv.min, some dv.max) ∧ dv.stride = 1 ∧
+        dv.foldFactor = (foldFactors d).getD DimVal.unfolded) := by
+  suffices ∀ (xs : BoxExpr) (off : Nat) (acc : List DimVal) (s s' : RuntimeState) (res : List DimVal),
       BoxSafe (fun _ => True) xs → isBoundedBox xs = true →
-      ((xs.map fun iv => { bounds := iv, stride := none, foldFactor := none }).foldlM
+      (((xs.zipIdx off).map fun (iv, d) =>
+          { bounds := iv, stride := none, foldFactor := (foldFactors d).map Expr.const }).foldlM
         (fun (a, st0) d => do
           let (dv, st1) ← evalDimExpr fnEnv td env st0 d 1 DimVal.unfolded
           .ok (a ++ [dv], st1)) (acc, s) = .ok (res, s') ↔
@@ -512,38 +516,50 @@ theorem evalDimExprs_alloc_iff {fnEnv : PureExprEnv} {td : TaskId → Bool}
           tail.length = eBox.length ∧
           ∀ (d : Nat) (dv : DimVal) (oi : Option Int × Option Int),
             tail[d]? = some dv → eBox[d]? = some oi →
-            oi = (some dv.min, some dv.max) ∧ dv.stride = 1 ∧ dv.foldFactor = DimVal.unfolded) by
-    have h := this box [] st st' rawDims hSafe hBnd
+            oi = (some dv.min, some dv.max) ∧ dv.stride = 1 ∧
+            dv.foldFactor = (foldFactors (off + d)).getD DimVal.unfolded) by
+    have h := this box 0 [] st st' rawDims hSafe hBnd
     unfold evalDimExprs
     rw [h]
     constructor
-    · rintro ⟨rfl, tail, eBox, hP, rfl, hlen, hall⟩; exact ⟨rfl, eBox, hP, hlen, hall⟩
-    · rintro ⟨rfl, eBox, hP, hlen, hall⟩; exact ⟨rfl, rawDims, eBox, hP, rfl, hlen, hall⟩
+    · rintro ⟨rfl, tail, eBox, hP, rfl, hlen, hall⟩
+      exact ⟨rfl, eBox, hP, hlen, fun d dv oi h1 h2 => by simpa using hall d dv oi h1 h2⟩
+    · rintro ⟨rfl, eBox, hP, hlen, hall⟩
+      exact ⟨rfl, rawDims, eBox, hP, rfl, hlen, fun d dv oi h1 h2 => by simpa using hall d dv oi h1 h2⟩
   intro xs
   induction xs with
   | nil =>
-    intro acc s s' res _ _
-    simp only [List.map_nil, List.foldlM_nil, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq,
-      evalPureBox, List.mapM_nil]
+    intro off acc s s' res _ _
+    simp only [List.zipIdx_nil, List.map_nil, List.foldlM_nil, pure, Except.pure, Except.ok.injEq,
+      Prod.mk.injEq, evalPureBox, List.mapM_nil]
     constructor
     · rintro ⟨rfl, rfl⟩; exact ⟨rfl, [], [], rfl, by simp, rfl, fun _ _ _ h => by simp at h⟩
     · rintro ⟨rfl, tail, _, rfl, rfl, hlen, _⟩
       cases tail with | nil => exact ⟨by simp, rfl⟩ | cons _ _ => simp at hlen
   | cons iv rest ih =>
-    intro acc s s' res hS hB
+    intro off acc s s' res hS hB
     have hIvS := hS iv List.mem_cons_self
     have hRestS : BoxSafe (fun _ => True) rest := fun x hx => hS x (List.mem_cons_of_mem _ hx)
     simp only [isBoundedBox, List.all_cons, Bool.and_eq_true] at hB
-    have hIvB := hB.1
     have hRestB : isBoundedBox rest = true := hB.2
-    simp only [List.map_cons, List.foldlM_cons, bind, Except.bind, evalPureBox, List.mapM_cons, pure, Except.pure]
+    simp only [List.zipIdx_cons, List.map_cons, List.foldlM_cons, bind, Except.bind,
+      evalPureBox, List.mapM_cons, pure, Except.pure]
+    have hFoldEval : ∀ (s0 : RuntimeState),
+        evalOptIntExpr fnEnv td env s0 ((foldFactors off).map Expr.const) DimVal.unfolded =
+          .ok ((foldFactors off).getD DimVal.unfolded, s0) := by
+      intro s0
+      cases hff : foldFactors off with
+      | none => rfl
+      | some k => simp [evalOptIntExpr, evalIntExpr, evalExpr, bind, Except.bind]
     have hStep : ∀ (dv : DimVal) (s1 : RuntimeState),
-        evalDimExpr fnEnv td env s { bounds := iv, stride := none, foldFactor := none } 1 DimVal.unfolded = .ok (dv, s1) ↔
+        evalDimExpr fnEnv td env s
+          { bounds := iv, stride := none, foldFactor := (foldFactors off).map Expr.const }
+          1 DimVal.unfolded = .ok (dv, s1) ↔
         s1 = s ∧ evalPureInterval fnEnv env iv = .ok (some dv.min, some dv.max) ∧
-          dv.stride = 1 ∧ dv.foldFactor = DimVal.unfolded := by
+          dv.stride = 1 ∧ dv.foldFactor = (foldFactors off).getD DimVal.unfolded := by
       intro dv s1
       unfold evalDimExpr
-      simp only [evalOptIntExpr, bind, Except.bind]
+      simp only [bind, Except.bind]
       constructor
       · intro h
         cases h1 : evalIntervalExpr fnEnv td env s iv with
@@ -552,25 +568,32 @@ theorem evalDimExprs_alloc_iff {fnEnv : PureExprEnv} {td : TaskId → Bool}
           rcases p1 with ⟨cIv, s0⟩
           obtain ⟨hPIv, hs0⟩ := (evalIntervalExpr_of_pure_ok_iff hIvS).mp h1
           subst s0
-          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at h
+          rw [h1] at h; dsimp only at h
+          rw [show evalOptIntExpr fnEnv td env s none 1 = .ok (1, s) from rfl] at h; dsimp only at h
+          rw [hFoldEval s] at h; dsimp only at h
+          simp only [Except.ok.injEq, Prod.mk.injEq] at h
           rcases h with ⟨rfl, hs1⟩
           subst s1
           exact ⟨rfl, hPIv, rfl, rfl⟩
       · rintro ⟨hs1, hPIv, hStr, hFld⟩
         subst s1
         have h1 := (evalIntervalExpr_of_pure_ok_iff (td := td) (st := s) (cIv := ⟨dv.min, dv.max⟩) hIvS).mpr ⟨hPIv, rfl⟩
-        simp only [h1, Except.ok.injEq, Prod.mk.injEq]
+        rw [h1]; dsimp only
+        rw [show evalOptIntExpr fnEnv td env s none 1 = .ok (1, s) from rfl]; dsimp only
+        rw [hFoldEval s]; dsimp only
         cases dv; simp_all
     constructor
     · intro h
-      cases h1 : evalDimExpr fnEnv td env s { bounds := iv, stride := none, foldFactor := none } 1 DimVal.unfolded with
+      cases h1 : evalDimExpr fnEnv td env s
+          { bounds := iv, stride := none, foldFactor := (foldFactors off).map Expr.const }
+          1 DimVal.unfolded with
       | error _ => simp [h1] at h
       | ok p1 =>
         rcases p1 with ⟨dv, s1⟩
         obtain ⟨hs1, hPIv, hStr, hFld⟩ := (hStep dv s1).mp h1
         subst s1
         simp only [h1] at h
-        obtain ⟨hs', tail, eRest, hPRest, rfl, hlenR, hallR⟩ := (ih (acc ++ [dv]) s s' res hRestS hRestB).mp h
+        obtain ⟨hs', tail, eRest, hPRest, rfl, hlenR, hallR⟩ := (ih (off + 1) (acc ++ [dv]) s s' res hRestS hRestB).mp h
         subst s'
         simp only [evalPureBox] at hPRest
         refine ⟨rfl, dv :: tail, (some dv.min, some dv.max) :: eRest, by simp [hPIv, hPRest],
@@ -578,10 +601,11 @@ theorem evalDimExprs_alloc_iff {fnEnv : PureExprEnv} {td : TaskId → Bool}
         cases d with
         | zero =>
           simp only [List.getElem?_cons_zero, Option.some.injEq] at h1' h2'
-          subst h1'; subst h2'; exact ⟨rfl, hStr, hFld⟩
+          subst h1'; subst h2'; exact ⟨rfl, hStr, by simpa using hFld⟩
         | succ d' =>
           simp only [List.getElem?_cons_succ] at h1' h2'
-          exact hallR d' dv' oi' h1' h2'
+          have := hallR d' dv' oi' h1' h2'
+          rwa [show off + 1 + d' = off + (d' + 1) by omega] at this
     · rintro ⟨hs', tail, eBox, hP, rfl, hlen, hall⟩
       subst s'
       cases h1 : evalPureInterval fnEnv env iv with
@@ -597,46 +621,62 @@ theorem evalDimExprs_alloc_iff {fnEnv : PureExprEnv} {td : TaskId → Bool}
           | cons dv tRest =>
             obtain ⟨hOiEq, hStr, hFld⟩ := hall 0 dv oi rfl rfl
             subst hOiEq
-            have hd1 := (hStep dv s).mpr ⟨rfl, h1, hStr, hFld⟩
+            have hd1 := (hStep dv s).mpr ⟨rfl, h1, hStr, by simpa using hFld⟩
             simp only [hd1]
-            exact (ih (acc ++ [dv]) s s (acc ++ dv :: tRest) hRestS hRestB).mpr
+            exact (ih (off + 1) (acc ++ [dv]) s s (acc ++ dv :: tRest) hRestS hRestB).mpr
               ⟨rfl, tRest, eRest, h2, by simp, by simpa using hlen,
-               fun d dv' oi' h1' h2' => hall (d + 1) dv' oi' (by simpa using h1') (by simpa using h2')⟩
+               fun d dv' oi' h1' h2' => by
+                 have := hall (d + 1) dv' oi' (by simpa using h1') (by simpa using h2')
+                 rwa [show off + (d + 1) = off + 1 + d by omega] at this⟩
 
 theorem evalDimExprs_alloc_props {fnEnv : PureExprEnv} {td : TaskId → Bool}
     {env : Env} {st st' : RuntimeState} {box : BoxExpr} {rawDims : List DimVal}
+    {foldFactors : Nat → Option Int}
     (hSafe : BoxSafe (fun _ => True) box)
     (hBnd : isBoundedBox box = true)
+    (hFoldPos : ∀ d k, foldFactors d = some k → 0 < k)
     (hEv : evalDimExprs fnEnv td env st
-      (box.map fun iv => { bounds := iv, stride := none, foldFactor := none })
+      ((box.zipIdx).map fun (iv, d) =>
+        { bounds := iv, stride := none, foldFactor := (foldFactors d).map Expr.const })
       1 DimVal.unfolded = .ok (rawDims, st')) :
     st' = st ∧
     dropTrailingBroadcasts rawDims = rawDims ∧
     rawDims.all (fun d => d.allocExtent ≥ 0) = true ∧
-    (∀ d ∈ rawDims, d.stride = 1 ∧ d.foldFactor = DimVal.unfolded) ∧
+    (∀ (d : Nat) (dv : DimVal), rawDims[d]? = some dv →
+      dv.stride = 1 ∧ dv.foldFactor = (foldFactors d).getD DimVal.unfolded) ∧
     ∃ eBox, evalPureBox fnEnv env box = .ok eBox ∧
       rawDims.length = box.length ∧
+      (∀ (d : Nat) (dv : DimVal) (oi : Option Int × Option Int),
+        rawDims[d]? = some dv → eBox[d]? = some oi → oi = (some dv.min, some dv.max)) ∧
       ∀ c : Coord,
         (∀ (i : Nat) (d : DimVal), rawDims[i]? = some d → d.Contains (c.getD i 0)) ↔
         MathBuf.CoordInOptBox eBox c := by
   obtain ⟨hst', eBox, hP, hlen, hall⟩ := (evalDimExprs_alloc_iff hSafe hBnd).mp hEv
   subst hst'
   have hLenBox : eBox.length = box.length := (evalPureBox_getElem?_ok hP).1
-  have hAllD : ∀ d ∈ rawDims, d.stride = 1 ∧ d.foldFactor = DimVal.unfolded := by
-    intro d hd
-    obtain ⟨i, hi, hgi⟩ := List.getElem_of_mem hd
-    have hiE : i < eBox.length := by omega
-    have hP' := hall i d eBox[i] (by rw [List.getElem?_eq_getElem hi, hgi]) (List.getElem?_eq_getElem hiE)
-    exact hP'.2
-  refine ⟨rfl, dropTrailingBroadcasts_of_nonBroadcast (fun d hd => by rw [(hAllD d hd).1]; omega),
-    ?_, hAllD, eBox, hP, by omega, fun c => ?_⟩
+  have hAllD : ∀ (d : Nat) (dv : DimVal), rawDims[d]? = some dv →
+      dv.stride = 1 ∧ dv.foldFactor = (foldFactors d).getD DimVal.unfolded := by
+    intro d dv hdv
+    have hdLt : d < rawDims.length := (List.getElem?_eq_some_iff.mp hdv).1
+    have hdE : d < eBox.length := by omega
+    exact (hall d dv eBox[d] hdv (List.getElem?_eq_getElem hdE)).2
+  refine ⟨rfl, dropTrailingBroadcasts_of_nonBroadcast (fun dv hdv => by
+      obtain ⟨d, hd, hgd⟩ := List.getElem_of_mem hdv
+      have hStr := (hAllD d dv (by rw [List.getElem?_eq_getElem hd, hgd])).1; omega),
+    ?_, hAllD, eBox, hP, by omega, fun d dv oi h1 h2 => (hall d dv oi h1 h2).1, fun c => ?_⟩
   · rw [List.all_eq_true]
-    intro d hd
-    have hFld := (hAllD d hd).2
-    simp only [DimVal.allocExtent, hFld, DimVal.unfolded, decide_eq_true_eq]
-    split
-    · omega
-    · unfold DimVal.extent; split <;> omega
+    intro dv hdv
+    obtain ⟨d, hd, hgd⟩ := List.getElem_of_mem hdv
+    have hFld := (hAllD d dv (by rw [List.getElem?_eq_getElem hd, hgd])).2
+    simp only [DimVal.allocExtent, hFld, decide_eq_true_eq]
+    cases hff : foldFactors d with
+    | none =>
+      simp [Option.getD_none, DimVal.unfolded]
+      unfold DimVal.extent; split <;> omega
+    | some k =>
+      have hk : k > 0 := hFoldPos d k hff
+      simp [Option.getD_some, hk]
+      omega
   · constructor
     · intro hCont i lo? hi? hiE
       have hiR : i < rawDims.length := by have := (List.getElem?_eq_some_iff.mp hiE).1; omega
@@ -1881,41 +1921,481 @@ theorem evalPureBox_agreeOn_scope {spec : PipelineSpec} {sched : ResolvedSchedul
     | error _ => rfl
     | ok oi => simp only [evalPureBox] at hEqRest; rw [hEqRest]
 
-/-- Helper: for any `b ∈ spec.buffers` (`b.sym ∉ spec.inputs`) and `r < spec.loops.size`,
-    if `evalPureBox fnEnv curEnv (scopeBoundsAt r b.sym) = .ok eCur`, then for EVERY ancestor
-    `anc` of `r` (including `0`), `scopeBoundsAt anc b.sym` ALSO evaluates cleanly (whenever `b` is
-    an external output, a constant, or consumed by some `Func`) and covers `eCur`! -/
-theorem scopeBounds_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {curEnv : Env}
+/-- Lift `BoxSafe (OkVarAtFoldScope fp r)` to `BoxSafe (fun _ => True)`. -/
+theorem boxSafe_true_of_foldScope {fp : FoldedPipeline} {r : LoopRef} {box : BoxExpr}
+    (h : BoxSafe (OkVarAtFoldScope fp r) box) :
+    BoxSafe (fun _ => True) box :=
+  fun iv hiv =>
+    ⟨fun e he => exprSafe_mono (fun _ _ => trivial) ((h iv hiv).1 e he),
+     fun e he => exprSafe_mono (fun _ _ => trivial) ((h iv hiv).2 e he)⟩
+
+/-- Lift `IntervalSafe (OkVarAtFoldScope fp r)` to `IntervalSafe (fun _ => True)`. -/
+theorem intervalSafe_true_of_foldScope {fp : FoldedPipeline} {r : LoopRef} {iv : IntervalExpr}
+    (h : IntervalSafe (OkVarAtFoldScope fp r) iv) :
+    IntervalSafe (fun _ => True) iv :=
+  ⟨fun e he => exprSafe_mono (fun _ _ => trivial) (h.1 e he),
+   fun e he => exprSafe_mono (fun _ _ => trivial) (h.2 e he)⟩
+
+/-- `evalPureInt` agrees on environments agreeing on `OkVarAtFoldScope fp r`. -/
+theorem evalPureInt_agreeOn_foldScope {fp : FoldedPipeline} {fnEnv : PureExprEnv}
+    {r : LoopRef} {e₁ e₂ : Env} {expr : Expr}
+    (hSafe : ExprSafe (OkVarAtFoldScope fp r) expr)
+    (hAg : ∀ v, OkVarAtFoldScope fp r v → e₁ v = e₂ v) :
+    evalPureInt fnEnv e₁ expr = evalPureInt fnEnv e₂ expr := by
+  unfold evalPureInt
+  rw [evalPureExpr_agreeOn fnEnv expr (fun v hm => hAg v (hSafe.2.2 v hm))]
+
+/-- `evalPureInterval` agrees on environments agreeing on `OkVarAtFoldScope fp r`. -/
+theorem evalPureInterval_agreeOn_foldScope {fp : FoldedPipeline} {fnEnv : PureExprEnv}
+    {r : LoopRef} {e₁ e₂ : Env} {iv : IntervalExpr}
+    (hSafe : IntervalSafe (OkVarAtFoldScope fp r) iv)
+    (hAg : ∀ v, OkVarAtFoldScope fp r v → e₁ v = e₂ v) :
+    evalPureInterval fnEnv e₁ iv = evalPureInterval fnEnv e₂ iv :=
+  evalPureInterval_agreeOn (fnEnv := fnEnv)
+    ⟨fun e he => exprSafe_mono (fun v hv => hAg v hv) (hSafe.1 e he),
+     fun e he => exprSafe_mono (fun v hv => hAg v hv) (hSafe.2 e he)⟩
+
+/-- `evalPureInterval` agrees on pointwise-equal environments. -/
+theorem evalPureInterval_agreeOn_all {fnEnv : PureExprEnv} {ρ₁ ρ₂ : Env} {iv : IntervalExpr}
+    (hSafe : IntervalSafe (fun _ => True) iv) (hAg : ∀ v, ρ₁ v = ρ₂ v) :
+    evalPureInterval fnEnv ρ₁ iv = evalPureInterval fnEnv ρ₂ iv :=
+  evalPureInterval_agreeOn (fnEnv := fnEnv)
+    ⟨fun e he => exprSafe_mono (fun v _ => hAg v) (hSafe.1 e he),
+     fun e he => exprSafe_mono (fun v _ => hAg v) (hSafe.2 e he)⟩
+
+/-- `evalPureBox` agrees on environments agreeing on `OkVarAtFoldScope fp r`. -/
+theorem evalPureBox_agreeOn_foldScope {fp : FoldedPipeline} {fnEnv : PureExprEnv}
+    {r : LoopRef} {e₁ e₂ : Env} {box : BoxExpr}
+    (hSafe : BoxSafe (OkVarAtFoldScope fp r) box)
+    (hAg : ∀ v, OkVarAtFoldScope fp r v → e₁ v = e₂ v) :
+    evalPureBox fnEnv e₁ box = evalPureBox fnEnv e₂ box := by
+  induction box with
+  | nil => rfl
+  | cons iv rest ih =>
+    have hEqIv := evalPureInterval_agreeOn_foldScope (fnEnv := fnEnv) (hSafe iv List.mem_cons_self) hAg
+    have hEqRest := ih (fun x hx => hSafe x (List.mem_cons_of_mem _ hx))
+    simp only [evalPureBox, List.mapM_cons, bind, Except.bind, pure, Except.pure, hEqIv]
+    cases evalPureInterval fnEnv e₂ iv with
+    | error _ => rfl
+    | ok oi => simp only [evalPureBox] at hEqRest; rw [hEqRest]
+
+/-- At root (`r = 0`), `OkVarAtFoldScope` coincides with Stage 2 `OkVarAtScope`. -/
+theorem okVarAtFoldScope_zero_iff {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {v : Var} :
+    OkVarAtFoldScope fp 0 v ↔ OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0 v := by
+  have hSpec := hf.base_valid.spec_eq
+  have hv := hf.base_valid.resolved_valid
+  constructor
+  · rintro (hBase | ⟨a, _, _, ha1, hAnc0, _⟩)
+    · exact hSpec ▸ hBase
+    · have h0Lt : 0 < spec.loops.size := by unfold LoopNest.size; omega
+      have hLe := LoopNest.Ancestor_le hv.tree_wf h0Lt (hSpec ▸ hAnc0)
+      exact absurd (Nat.le_zero.mp hLe) (Nat.ne_of_gt ha1)
+  · intro hBase; exact Or.inl (hSpec.symm ▸ hBase)
+
+/-- Downward monotonicity of `FoldIntEnv` to any ancestor scope `a` of `r`. -/
+theorem foldIntEnv_of_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hSpec : fp.base.spec = spec) {a r : LoopRef} (hAnc : spec.loops.Ancestor a r)
+    {env : Env} (h : FoldIntEnv fp r env) : FoldIntEnv fp a env :=
+  ⟨h.1, h.2.1,
+   fun x hx1 hxa => h.2.2.1 x hx1 (LoopNest.Ancestor.trans hxa (hSpec ▸ hAnc)),
+   fun x sfi mv hx1 hxa hF hM => h.2.2.2 x sfi mv hx1 (LoopNest.Ancestor.trans hxa (hSpec ▸ hAnc)) hF hM⟩
+
+/-- Active ancestor loop environment invariant at scope `r`: loop variables, positive steps,
+    evaluated Stage 3a loop bounds, and `origMinVar` bindings. -/
+def AncLoopEnvOk (spec : PipelineSpec) (fp : FoldedPipeline) (fnEnv : PureExprEnv)
+    (r : LoopRef) (env : Env) : Prop :=
+  ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
+    (∃ v : Int, env (fp.base.resolved.loopVar a) = some (.int v)) ∧
+    (∀ sa, fp.base.findScope? a = some sa →
+      ∃ stp : Int, evalPureInt fnEnv env sa.step = .ok stp ∧ 0 < stp) ∧
+    (∀ sfi, fp.findScopeFold? a = some sfi →
+      ∃ lbLo lbHi : Int,
+        evalPureInterval fnEnv env sfi.loopBounds = .ok (some lbLo, some lbHi) ∧
+        ∀ mv, sfi.origMinVar? = some mv → env mv = some (.int lbLo))
+
+theorem ancLoopEnvOk_of_anc {spec : PipelineSpec} {fp : FoldedPipeline} {fnEnv : PureExprEnv}
+    {a r : LoopRef} (hAnc : spec.loops.Ancestor a r) {env : Env}
+    (h : AncLoopEnvOk spec fp fnEnv r env) : AncLoopEnvOk spec fp fnEnv a env :=
+  fun x hx1 hxa => h x hx1 (LoopNest.Ancestor.trans hxa hAnc)
+
+/-- Helper: distinct indices in a `Nodup` `filterMap` list map to distinct values. -/
+theorem filterMap_nodup_ne_of_idx_ne {α β : Type} {f : α → Option β} :
+    ∀ (l : List α), (l.filterMap f).Nodup →
+      ∀ {i j : Nat} {a b : α} {x y : β}, i ≠ j →
+        l[i]? = some a → l[j]? = some b → f a = some x → f b = some y → x ≠ y
+  | [], _, _, _, _, _, _, _, _, h1, _, _, _ => by simp at h1
+  | hd :: tl, hnd, i, j, a, b, x, y, hne, h1, h2, hfx, hfy => by
+    cases i with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at h1; subst a
+      cases j with
+      | zero => exact absurd rfl hne
+      | succ j' =>
+        simp only [List.getElem?_cons_succ] at h2
+        simp only [List.filterMap_cons, hfx, List.nodup_cons] at hnd
+        intro hEq; subst y
+        exact hnd.1 (List.mem_filterMap.mpr ⟨b, List.mem_of_getElem? h2, hfy⟩)
+    | succ i' =>
+      simp only [List.getElem?_cons_succ] at h1
+      cases j with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at h2; subst b
+        simp only [List.filterMap_cons, hfy, List.nodup_cons] at hnd
+        intro hEq; subst y
+        exact hnd.1 (List.mem_filterMap.mpr ⟨a, List.mem_of_getElem? h1, hfx⟩)
+      | succ j' =>
+        simp only [List.getElem?_cons_succ] at h2
+        have hndTl : (tl.filterMap f).Nodup := by
+          cases hhd : f hd with
+          | none => simpa [List.filterMap_cons, hhd] using hnd
+          | some _ => exact (List.nodup_cons.mp (by simpa [List.filterMap_cons, hhd] using hnd)).2
+        exact filterMap_nodup_ne_of_idx_ne tl hndTl (fun h => hne (congrArg Nat.succ h)) h1 h2 hfx hfy
+
+/-- Helper: `findScopeFold? r = some sfi` locates `sfi` at index `r - 1` of `fp.scopeFolds`. -/
+theorem findScopeFold?_getElem? {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (_hr1 : 1 ≤ r) (_hr : r < spec.loops.size)
+    {sfi : ScopeFoldInfo} (hFind : fp.findScopeFold? r = some sfi) :
+    fp.scopeFolds[r - 1]? = some sfi ∧ sfi ∈ fp.scopeFolds := by
+  have hMem : sfi ∈ fp.scopeFolds := List.mem_of_find?_eq_some hFind
+  have hRefSfi : sfi.ref = r := beq_iff_eq.mp (List.find?_some (p := fun s : ScopeFoldInfo => s.ref == r) hFind)
+  obtain ⟨j, hj, hgj⟩ := List.getElem_of_mem hMem
+  obtain ⟨sfiJ, hGetJ, hRefJ⟩ := hf.scopeFolds_refs j hj
+  have hEqJ : sfiJ = sfi := Option.some.inj (hGetJ.symm.trans (by rw [List.getElem?_eq_getElem hj, hgj]))
+  subst hEqJ
+  have hjEq : j = r - 1 := by
+    have h1 : j + 1 = r := hRefJ.symm.trans hRefSfi
+    exact (Nat.add_sub_cancel j 1).symm.trans (congrArg (· - 1) h1)
+  subst hjEq
+  exact ⟨by rw [List.getElem?_eq_getElem hj, hgj], hMem⟩
+
+/-- Distinct loops have distinct `origMinVar`s. -/
+theorem origMinVar_ne_of_loop_ne {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r₁ r₂ : LoopRef} {sfi₁ sfi₂ : ScopeFoldInfo} {mv₁ mv₂ : Var}
+    (hr1 : 1 ≤ r₁) (hr1Lt : r₁ < spec.loops.size) (hr2 : 1 ≤ r₂) (hr2Lt : r₂ < spec.loops.size)
+    (hne : r₁ ≠ r₂) (hF1 : fp.findScopeFold? r₁ = some sfi₁) (hF2 : fp.findScopeFold? r₂ = some sfi₂)
+    (hm1 : sfi₁.origMinVar? = some mv₁) (hm2 : sfi₂.origMinVar? = some mv₂) : mv₁ ≠ mv₂ := by
+  have h1 := (findScopeFold?_getElem? hf hr1 hr1Lt hF1).1
+  have h2 := (findScopeFold?_getElem? hf hr2 hr2Lt hF2).1
+  have hIdxNe : r₁ - 1 ≠ r₂ - 1 := fun hEq => hne (by
+    calc r₁ = r₁ - 1 + 1 := (Nat.sub_add_cancel hr1).symm
+    _ = r₂ - 1 + 1 := congrArg (· + 1) hEq
+    _ = r₂ := Nat.sub_add_cancel hr2)
+  exact filterMap_nodup_ne_of_idx_ne fp.scopeFolds hf.origMinVars_nodup hIdxNe h1 h2 hm1 hm2
+
+/-- An `origMinVar` of loop `r` is never in `OkVarAtFoldScope fp a` when `¬ Ancestor r a`. -/
+theorem origMinVar_ne_of_okVarAtFoldScope_not_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r a : LoopRef} {sfi : ScopeFoldInfo} {mv v : Var}
+    (hr1 : 1 ≤ r) (hr : r < spec.loops.size) (ha : a < spec.loops.size)
+    (hNotAnc : ¬ spec.loops.Ancestor r a)
+    (hFind : fp.findScopeFold? r = some sfi) (hOmv : sfi.origMinVar? = some mv)
+    (hvOk : OkVarAtFoldScope fp a v) : v ≠ mv := by
+  have hSpec := hf.base_valid.spec_eq
+  have hMem := (findScopeFold?_getElem? hf hr1 hr hFind).2
+  have hMvGe := (hf.origMinVars_range sfi hMem mv hOmv).1
+  rcases hvOk with hBase | ⟨r', sfi', mv', hr'1, hr'Anc, hF', hM', rfl⟩
+  · have hSanLe := hf.base_valid.san_next_le
+    have hLt := hBase.1
+    intro hEq; rw [hEq] at hLt; omega
+  · have hr'Lt := LoopNest.Ancestor_lt_size hf.base_valid.resolved_valid.tree_wf ha (hSpec ▸ hr'Anc)
+    have hne : r' ≠ r := fun hEq => hNotAnc (hEq ▸ hSpec ▸ hr'Anc)
+    exact origMinVar_ne_of_loop_ne hf hr'1 hr'Lt hr1 hr hne hF' hFind hM' hOmv
+
+/-- Freshness: no `v ∈ OkVarAtFoldScope fp (parentOf r)` equals `loopVar r`. -/
+theorem loopVar_ne_of_okVarAtFoldScope_par {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr1 : 1 ≤ r) (hr : r < spec.loops.size)
+    {v : Var} (hvOk : OkVarAtFoldScope fp (spec.loops.parentOf r) v) :
+    v ≠ fp.base.resolved.loopVar r := by
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
+  have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hr
+  have hParLt : spec.loops.parentOf r < spec.loops.size := Nat.lt_trans hParLtR hr
+  have hLvFr := resolved_loopVars_fresh hv hr1 hr
+  rcases hvOk with hBase | ⟨a, sfi, mv, ha1, hAnc, hF, hM, rfl⟩
+  · intro hEq
+    rcases hBase.2.2 with h1 | ⟨anc, _, _, hAncP, hEqA⟩ | h3
+    · rw [hEq] at h1; omega
+    · have hAncLt : anc < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hParLt (hSpec ▸ hAncP)
+      have hEqIdx : anc = r := by
+        have hEqL : fp.base.resolved.loopVar anc = fp.base.resolved.loopVar r := hEqA.symm.trans hEq
+        rw [hv.loopVar_eq anc hAncLt, hv.loopVar_eq r hr, Var.mk.injEq] at hEqL
+        exact Nat.add_left_cancel hEqL
+      subst hEqIdx
+      have hLe := LoopNest.Ancestor_le hv.tree_wf hParLt (hSpec ▸ hAncP)
+      exact Nat.not_le.mpr hParLtR hLe
+    · rw [hEq] at h3; omega
+  · have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt (hSpec ▸ hAnc)
+    have hMem := (findScopeFold?_getElem? hf ha1 haLt hF).2
+    have hGe := (hf.origMinVars_range sfi hMem v hM).1
+    have hSanInit := hf.base_valid.san_init
+    have hSanLe := hf.base_valid.san_wf.init_le
+    have hSanNext := hf.base_valid.san_next_le
+    intro hEq; rw [hEq] at hGe; omega
+
+/-- Freshness: no `v ∈ OkVarAtFoldScope fp r` equals any buffer symbol `b.sym`. -/
+theorem buf_ne_of_okVarAtFoldScope {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size)
+    {b : BufferExpr} (hb : b ∈ spec.buffers)
+    {v : Var} (hvOk : OkVarAtFoldScope fp r v) : v ≠ b.sym := by
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
+  rcases hvOk with hBase | ⟨a, sfi, mv, ha1, hAnc, hF, hM, rfl⟩
+  · intro hEq; exact hBase.2.1 (hSpec.symm ▸ hEq ▸ List.mem_map.mpr ⟨b, hb, rfl⟩)
+  · have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hr (hSpec ▸ hAnc)
+    have hMem := (findScopeFold?_getElem? hf ha1 haLt hF).2
+    have hGe := (hf.origMinVars_range sfi hMem v hM).1
+    have hLt := (mem_buffers_sym_lt_nextVarId hv hb).2
+    have hSanInit := hf.base_valid.san_init
+    have hSanLe := hf.base_valid.san_wf.init_le
+    have hSanNext := hf.base_valid.san_next_le
+    intro hEq; rw [hEq] at hGe; omega
+
+/-- Freshness: no `v ∈ OkVarAtFoldScope fp r` equals any `n.uncroppedSym`. -/
+theorem uncropped_ne_of_okVarAtFoldScope {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size)
+    {n : BufferNode} (hn : n ∈ fp.base.nodes) {u : Var} (hu : n.uncroppedSym = some u)
+    {v : Var} (hvOk : OkVarAtFoldScope fp r v) : v ≠ u := by
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
+  obtain ⟨hUGe, hULt, _⟩ := hf.base_valid.uncropped_disjoint_hoisted n hn u hu
+  rcases hvOk with hBase | ⟨a, sfi, mv, ha1, hAnc, hF, hM, rfl⟩
+  · have hLt := hBase.1; intro hEq; rw [hEq] at hLt; omega
+  · have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hr (hSpec ▸ hAnc)
+    have hMem := (findScopeFold?_getElem? hf ha1 haLt hF).2
+    have hGe := (hf.origMinVars_range sfi hMem v hM).1
+    intro hEq; rw [hEq] at hGe; omega
+
+/-- Whenever `b` is not slid at any ancestor of `r`, `fp.curBoundsAt r b.sym = fp.rawBoundsAt r b.sym`. -/
+theorem fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size)
+    {b : BufferExpr} (hb : b ∈ spec.buffers)
+    (hNoSl : ∀ si, fp.slideInfoOf b.sym = some si → ¬ spec.loops.Ancestor si.loopRef r) :
+    fp.curBoundsAt r b.sym = fp.rawBoundsAt r b.sym := by
+  by_cases hr0 : r = 0
+  · subst r; rfl
+  · have hr1 : 1 ≤ r := Nat.pos_of_ne_zero hr0
+    have hv := hf.base_valid.resolved_valid
+    have hParLt : spec.loops.parentOf r < spec.loops.size :=
+      Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf hr0 hr) hr
+    obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete r hr1 hr
+    obtain ⟨parRaw, parCur, hPR, hPC, _⟩ := hf.bounds_complete (spec.loops.parentOf r) hParLt b hb
+    obtain ⟨rawB, curB, hR, hC, _⟩ := hf.bounds_complete r hr b hb
+    have hEq := (hf.bounds_rel_parent r hr1 hr sa sfi hSa hSfi b hb parRaw parCur rawB curB hPR hPC hR hC).2.2.2.2.1 hNoSl
+    rw [hC, hR, hEq]
+
+/-- Key structural corollary of `producerComputesFullCurAt`: if `a` is an ancestor of BOTH
+    `computeAt prod.id` and some consumer `g` of `b`, then `b` is NEVER slid at a strict
+    ancestor of `a`. -/
+theorem not_slid_strict_anc_of_consumer {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {b : BufferExpr} (hb : b ∈ spec.buffers)
+    {prod g : Func} (hProd : spec.findProducer? b.sym = some prod)
+    (hg : g ∈ spec.funcs) (hCons : ∃ inp ∈ g.inputs, inp.buffer = b.sym)
+    {a : LoopRef} (haLt : a < spec.loops.size)
+    (hAncP : spec.loops.Ancestor a (fp.base.resolved.computeAt prod.id))
+    (hAncG : spec.loops.Ancestor a (fp.base.resolved.computeAt g.id)) :
+    ∀ si, fp.slideInfoOf b.sym = some si → ¬ (si.loopRef ≠ a ∧ spec.loops.Ancestor si.loopRef a) := by
+  have hv := hf.base_valid.resolved_valid
+  intro si hSl ⟨hne, hSiAncA⟩
+  obtain ⟨bf, hFindBf, _, _, _, _, _, hSlValid⟩ := hf.bufFolds_valid b hb
+  have hBfSl : bf.slideInfo? = some si := by
+    unfold FoldedPipeline.slideInfoOf at hSl
+    rw [hFindBf] at hSl; exact hSl
+  obtain ⟨_, _, _, hProdSl, _⟩ := hSlValid si hBfSl
+  obtain ⟨hProdMem, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
+  have hCompPLt := (hv.func_scopes_valid prod hProdMem).2.1
+  rcases (hProdSl prod hProd).2 with hEqComp | ⟨c, hcDC, g', hg', hCons', hNotAncG'⟩
+  · have hLe1 := LoopNest.Ancestor_le hv.tree_wf hCompPLt hAncP
+    have hLe2 := LoopNest.Ancestor_le hv.tree_wf haLt hSiAncA
+    rw [hEqComp] at hLe1
+    exact hne (Nat.le_antisymm hLe2 hLe1)
+  · obtain ⟨hc0, hcLt, hcPar, hcAncP⟩ := LoopNest.directChildOf_spec hv.tree_wf hCompPLt hcDC
+    have hc1 : 1 ≤ c := Nat.pos_of_ne_zero hc0
+    obtain ⟨_, dim, hDimCrop⟩ := hv.escaping_tiled c hc1 hcLt prod hProdMem hcAncP o ho
+      (Or.inr ⟨g', hg', by simpa [hoEq] using hCons', hNotAncG'⟩)
+    obtain ⟨_, _, _, _, _, _, _, hNoCons⟩ := (hv.loopCrops_valid c hc1 hcLt).2.2 o.buffer dim hDimCrop
+    obtain ⟨c', _, hc'0, _, hc'Par, hc'AncA⟩ := LoopNest.directChildOf_exists hv.tree_wf haLt hne hSiAncA
+    have hc'AncP : spec.loops.Ancestor c' (fp.base.resolved.computeAt prod.id) :=
+      LoopNest.Ancestor.trans hc'AncA hAncP
+    have hEqC : c' = c := LoopNest.directChildOf_unique hv.tree_wf hCompPLt hc'0 hc'Par hc'AncP hc0 hcPar hcAncP
+    subst c'
+    exact hNoCons g hg (by simpa [hoEq] using hCons) (LoopNest.Ancestor.trans hc'AncA hAncG)
+
+/-- Helper: lift `evalPureBox` on Stage 3a `fp.rawBoundsAt r` up to any ancestor `anc` of `r`
+    (whenever `b` is an external output, a constant, or consumed by some `Func`). -/
+theorem rawBounds_to_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
     {b : BufferExpr} (hb : b ∈ spec.buffers) (hni : b.sym ∉ spec.inputs) :
     ∀ {r anc : LoopRef}, r < spec.loops.size →
       spec.loops.Ancestor anc r →
       (b.sym ∈ spec.outputs ∨ b.constant.isSome = true ∨
         ∃ g ∈ spec.funcs, ∃ inp ∈ g.inputs, inp.buffer = b.sym) →
-      ∀ curBox eCur, ap.scopeBoundsAt r b.sym = some curBox →
-        evalPureBox fnEnv curEnv curBox = .ok eCur →
-        ∃ ancBox eAnc, ap.scopeBoundsAt anc b.sym = some ancBox ∧
+      ∀ rawBox eRaw, fp.rawBoundsAt r b.sym = some rawBox →
+        evalPureBox fnEnv curEnv rawBox = .ok eRaw →
+        ∃ ancBox eAnc, fp.rawBoundsAt anc b.sym = some ancBox ∧
           evalPureBox fnEnv curEnv ancBox = .ok eAnc ∧
-          ∀ c : Coord, MathBuf.CoordInOptBox eCur c → MathBuf.CoordInOptBox eAnc c := by
+          ∀ c : Coord, MathBuf.CoordInOptBox eRaw c → MathBuf.CoordInOptBox eAnc c := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   intro r
   induction r using Nat.strong_induction_on with
   | ind r ih =>
-    intro anc hr hAnc hLive curBox eCur hCur hEvCur
+    intro anc hr hAnc hLive rawBox eRaw hRaw hEvRaw
+    by_cases hEq : anc = r
+    · subst hEq; exact ⟨rawBox, eRaw, hRaw, hEvRaw, fun _ hc => hc⟩
+    · obtain ⟨hr0, hAncPar⟩ := LoopNest.Ancestor_parentOf_of_ne hEq hAnc
+      have hr1 : 1 ≤ r := Nat.pos_of_ne_zero hr0
+      have hParLtR : spec.loops.parentOf r < r := LoopNest.parentOf_lt hv.tree_wf hr0 hr
+      have hParLt : spec.loops.parentOf r < spec.loops.size := Nat.lt_trans hParLtR hr
+      obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete r hr1 hr
+      obtain ⟨parRaw, parCur, hParRaw, hParCur, _, _, hParRawSafe, _, hParBnd⟩ :=
+        hf.bounds_complete (spec.loops.parentOf r) hParLt b hb
+      obtain ⟨rawB', curB, hRaw', hCur, _⟩ := hf.bounds_complete r hr b hb
+      rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+      obtain ⟨hCov, hTiled, hUnch, hUntiled, _, _⟩ :=
+        hf.bounds_rel_parent r hr1 hr sa sfi hSa hSfi b hb parRaw parCur rawBox curB hParRaw hParCur hRaw hCur
+      have hParEv : ∃ ePar, evalPureBox fnEnv curEnv parRaw = .ok ePar := by
+        by_cases hIsTiled : ∃ dim, (b.sym, dim) ∈ fp.base.resolved.loopCrops r
+        · obtain ⟨dim, hDimMem⟩ := hIsTiled
+          obtain ⟨piv, _, hpiv, _, hRawEq, _⟩ := hTiled dim hDimMem
+          have hdimLt : dim < parRaw.length := (List.getElem?_eq_some_iff.mp hpiv).1
+          apply evalPureBox_of_getElem?_ok
+          intro d iv hd
+          obtain ⟨_, hMapCur⟩ := evalPureBox_getElem?_ok hEvRaw
+          by_cases hdd : d = dim
+          · subst d
+            rw [hpiv, Option.some.injEq] at hd; subst piv
+            have hGetCur : rawBox[dim]? = some (IntervalExpr.intersect iv
+                ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩) := by
+              rw [hRawEq, List.getElem?_set_self hdimLt]
+            obtain ⟨oiC, _, hEvC⟩ := hMapCur dim _ hGetCur
+            have hIvBnd : isBoundedInterval iv = true :=
+              List.all_eq_true.mp (hParBnd hni).1 iv (List.mem_of_getElem? hpiv)
+            have hIvSafeT : IntervalSafe (fun _ => True) iv :=
+              intervalSafe_true_of_foldScope (hParRawSafe iv (List.mem_of_getElem? hpiv))
+            have hTileSafeT : IntervalSafe (fun _ => True)
+                ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ := by
+              obtain ⟨_, _, hFS', _, _, _, hStSafe, _⟩ := ha.scopes_complete r hr1 hr
+              rw [hSa, Option.some.injEq] at hFS'; subst hFS'
+              refine ⟨fun e he => by simp at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
+                fun e he => by
+                  simp at he; subst he
+                  have hStP := exprSafe_mono (fun _ _ => trivial) hStSafe
+                  exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStP.1],
+                         by simp [Expr.sub, Expr.add, exprHasNoBufField, hStP.2.1],
+                         fun _ _ => trivial⟩⟩
+            obtain ⟨loA, hiA, _, _, hEvIv, _, _⟩ :=
+              evalPureInterval_intersect_inv hIvBnd (by simp [isBoundedInterval]) hIvSafeT hTileSafeT hEvC
+            exact ⟨(some loA, some hiA), hEvIv⟩
+          · have hGetCur : rawBox[d]? = some iv := by rw [hRawEq, List.getElem?_set_ne (Ne.symm hdd), hd]
+            obtain ⟨oiC, _, hEvC⟩ := hMapCur d iv hGetCur
+            exact ⟨oiC, hEvC⟩
+        · push Not at hIsTiled
+          by_cases hOutOrNotProd : b.sym ∈ spec.outputs ∨
+              ∀ f, spec.findProducer? b.sym = some f → ¬ spec.loops.Ancestor r (fp.base.resolved.computeAt f.id)
+          · rw [((hUnch hIsTiled).1 hOutOrNotProd).1] at hEvRaw
+            exact ⟨eRaw, hEvRaw⟩
+          · push Not at hOutOrNotProd
+            obtain ⟨hno, f, hProd, hFAnc⟩ := hOutOrNotProd
+            by_cases hnc : b.constant.isNone = true
+            · have hHasCons : ∃ g ∈ spec.funcs, ∃ inp ∈ g.inputs, inp.buffer = b.sym := by
+                rcases hLive with h1 | h2 | h3
+                · exact absurd h1 hno
+                · cases hc : b.constant <;> simp_all
+                · exact h3
+              obtain ⟨g, hg, inp, hinp, hbuf⟩ := hHasCons
+              have hGAnc : spec.loops.Ancestor r (fp.base.resolved.computeAt g.id) := by
+                by_contra hNotG
+                obtain ⟨hfMem, o, ho, hobEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
+                obtain ⟨_, d, hdMem⟩ := hv.escaping_tiled r hr1 hr f hfMem hFAnc o ho
+                  (Or.inr ⟨g, hg, ⟨inp, hinp, hbuf.trans hobEq.symm⟩, hNotG⟩)
+                exact hIsTiled d (hobEq ▸ hdMem)
+              obtain ⟨sg, hsgFind, hsgOrig⟩ := ha.sanFuncs_complete g hg
+              have hsgMem := List.mem_of_find?_eq_some hsgFind
+              have hsgLF : sg.orig.id ∈ fp.base.resolved.loopFuncs r := by
+                rw [hv.loopFuncs_eq r hr, List.mem_filter]
+                refine ⟨hv.order_mem sg.orig (hsgOrig ▸ hg), ?_⟩
+                rw [hsgOrig]
+                exact (LoopNest.isAncestor_iff_Ancestor hv.tree_wf (hv.func_scopes_valid g hg).2.1).mpr hGAnc
+              have hOBEx : ∃ outBoxes, sg.orig.outputs.mapM (fun o => fp.curBoundsAt r o.buffer) = some outBoxes := by
+                have hAux : ∀ (os : List FuncOutput), (∀ o ∈ os, ∃ ob, fp.curBoundsAt r o.buffer = some ob) →
+                    ∃ obs, os.mapM (fun o => fp.curBoundsAt r o.buffer) = some obs := by
+                  intro os; induction os with
+                  | nil => intro _; exact ⟨[], rfl⟩
+                  | cons o ro iho =>
+                    intro hall
+                    obtain ⟨ob, hob⟩ := hall o List.mem_cons_self
+                    obtain ⟨obs, hobs⟩ := iho (fun x hx => hall x (List.mem_cons_of_mem _ hx))
+                    exact ⟨ob :: obs, by simp [List.mapM_cons, hob, hobs, bind, Option.bind, pure]⟩
+                apply hAux
+                intro o ho
+                obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid g hg o (hsgOrig ▸ ho)
+                have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+                obtain ⟨_, ob, _, hob, _⟩ := hf.bounds_complete r hr bo hboMem.1
+                exact ⟨ob, hboMem.2 ▸ hob⟩
+              obtain ⟨outBoxes, hOB⟩ := hOBEx
+              obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem (hsgOrig ▸ hinp)
+              have hLenI := (ha.sanFuncs_props sg hsgMem).2.1
+              have hkS : k < sg.inputs.length := by omega
+              have hOrigK := ((ha.sanFuncs_props sg hsgMem).2.2.1 k sg.inputs[k] inp
+                (List.getElem?_eq_getElem hkS) (by rw [List.getElem?_eq_getElem hk, hgk])).1
+              obtain ⟨_, _, hStep⟩ :=
+                (hUntiled hni hno hnc hIsTiled f hProd hFAnc sg hsgMem hsgLF outBoxes hOB).1
+                  sg.inputs[k] (List.getElem_mem hkS) ((congrArg FuncInput.buffer hOrigK).trans hbuf)
+              obtain ⟨ePar, hEvPar, _⟩ := hStep fnEnv curEnv eRaw hEvRaw
+              exact ⟨ePar, hEvPar⟩
+            · obtain ⟨hfMem, o, ho, hobEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
+              have hcs : b.constant.isSome = true := by cases hc : b.constant <;> simp_all
+              exact absurd hobEq ((hv.buffers_disjoint_args_lets b hb).2.2 hcs f hfMem o ho)
+      obtain ⟨ePar, hEvPar⟩ := hParEv
+      have hSubPar : ∀ c, MathBuf.CoordInOptBox eRaw c → MathBuf.CoordInOptBox ePar c :=
+        (hCov hni fnEnv curEnv).1 eRaw ePar hEvRaw hEvPar
+      obtain ⟨ancBox, eAnc, hAncB, hEvAnc, hSubAnc⟩ :=
+        ih (spec.loops.parentOf r) hParLtR hParLt hAncPar hLive parRaw ePar hParRaw hEvPar
+      exact ⟨ancBox, eAnc, hAncB, hEvAnc, fun c hc => hSubAnc c (hSubPar c hc)⟩
+
+/-- Helper: lift `evalPureBox` on Stage 3a `fp.curBoundsAt r` up to any ancestor `anc` of `r`
+    (whenever `b` is an external output, a constant, or consumed by some `Func`). -/
+theorem curBounds_to_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
+    {b : BufferExpr} (hb : b ∈ spec.buffers) (hni : b.sym ∉ spec.inputs) :
+    ∀ {r anc : LoopRef}, r < spec.loops.size →
+      spec.loops.Ancestor anc r →
+      FoldIntEnv fp r curEnv →
+      AncLoopEnvOk spec fp fnEnv r curEnv →
+      (b.sym ∈ spec.outputs ∨ b.constant.isSome = true ∨
+        ∃ g ∈ spec.funcs, ∃ inp ∈ g.inputs, inp.buffer = b.sym) →
+      ∀ curBox eCur, fp.curBoundsAt r b.sym = some curBox →
+        evalPureBox fnEnv curEnv curBox = .ok eCur →
+        ∃ ancBox eAnc, fp.curBoundsAt anc b.sym = some ancBox ∧
+          evalPureBox fnEnv curEnv ancBox = .ok eAnc ∧
+          ∀ c : Coord, MathBuf.CoordInOptBox eCur c → MathBuf.CoordInOptBox eAnc c := by
+  have ha := hf.base_valid
+  have hv := ha.resolved_valid
+  have hSpec := ha.spec_eq
+  intro r
+  induction r using Nat.strong_induction_on with
+  | ind r ih =>
+    intro anc hr hAnc hFInt hAncLV hLive curBox eCur hCur hEvCur
     by_cases hEq : anc = r
     · subst hEq; exact ⟨curBox, eCur, hCur, hEvCur, fun _ hc => hc⟩
     · obtain ⟨hr0, hAncPar⟩ := LoopNest.Ancestor_parentOf_of_ne hEq hAnc
       have hr1 : 1 ≤ r := Nat.pos_of_ne_zero hr0
       have hParLtR : spec.loops.parentOf r < r := LoopNest.parentOf_lt hv.tree_wf hr0 hr
       have hParLt : spec.loops.parentOf r < spec.loops.size := Nat.lt_trans hParLtR hr
-      obtain ⟨sa, _, hFindSa, _, _, _, _, _, _, _, _⟩ := ha.scopes_complete r hr1 hr
-      obtain ⟨parBox, hPar, hParLen, hParSafe, hParBnd⟩ := ha.scopeBounds_complete (spec.loops.parentOf r) hParLt b hb
-      obtain ⟨hCov, hTiled, hUnch, hUntiled, _⟩ := ha.scopeBounds_rel_parent r hr1 hr sa hFindSa b hb parBox curBox hPar hCur
-      have hParEv : ∃ ePar, evalPureBox fnEnv curEnv parBox = .ok ePar := by
-        by_cases hIsTiled : ∃ dim, (b.sym, dim) ∈ ap.resolved.loopCrops r
+      have hParStep : spec.loops.Ancestor (spec.loops.parentOf r) r :=
+        LoopNest.Ancestor.step hr0 (LoopNest.Ancestor.refl _)
+      obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete r hr1 hr
+      obtain ⟨parRaw, parCur, hParRaw, hParCur, _, _, _, hParCurSafe, hParBnd⟩ :=
+        hf.bounds_complete (spec.loops.parentOf r) hParLt b hb
+      obtain ⟨rawB, curB', hRaw, hCur', hRawLen, hCurLen, hRawSafe, _, _⟩ := hf.bounds_complete r hr b hb
+      rw [hCur, Option.some.injEq] at hCur'; subst curB'
+      obtain ⟨hCov, hTiled, hUnch, hUntiled, hNoSl, _⟩ :=
+        hf.bounds_rel_parent r hr1 hr sa sfi hSa hSfi b hb parRaw parCur rawB curBox hParRaw hParCur hRaw hCur
+      have hParEv : ∃ ePar, evalPureBox fnEnv curEnv parCur = .ok ePar := by
+        by_cases hIsTiled : ∃ dim, (b.sym, dim) ∈ fp.base.resolved.loopCrops r
         · obtain ⟨dim, hDimMem⟩ := hIsTiled
-          obtain ⟨piv, hpiv, hCurEq⟩ := hTiled dim hDimMem
-          have hdimLt : dim < parBox.length := (List.getElem?_eq_some_iff.mp hpiv).1
+          obtain ⟨_, piv, _, hpiv, _, hCurEq⟩ := hTiled dim hDimMem
+          have hdimLt : dim < parCur.length := (List.getElem?_eq_some_iff.mp hpiv).1
           apply evalPureBox_of_getElem?_ok
           intro d iv hd
           obtain ⟨_, hMapCur⟩ := evalPureBox_getElem?_ok hEvCur
@@ -1926,13 +2406,14 @@ theorem scopeBounds_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
                 ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩) := by
               rw [hCurEq, List.getElem?_set_self hdimLt]
             obtain ⟨oiC, _, hEvC⟩ := hMapCur dim _ hGetCur
-            have hIvBnd : isBoundedInterval iv = true := List.all_eq_true.mp (hParBnd hni) iv (List.mem_of_getElem? hpiv)
+            have hIvBnd : isBoundedInterval iv = true :=
+              List.all_eq_true.mp (hParBnd hni).2 iv (List.mem_of_getElem? hpiv)
             have hIvSafeT : IntervalSafe (fun _ => True) iv :=
-              intervalSafe_true_of_scope (hParSafe iv (List.mem_of_getElem? hpiv))
+              intervalSafe_true_of_foldScope (hParCurSafe iv (List.mem_of_getElem? hpiv))
             have hTileSafeT : IntervalSafe (fun _ => True)
                 ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ := by
               obtain ⟨_, _, hFS', _, _, _, hStSafe, _⟩ := ha.scopes_complete r hr1 hr
-              rw [hFindSa, Option.some.injEq] at hFS'; subst hFS'
+              rw [hSa, Option.some.injEq] at hFS'; subst hFS'
               refine ⟨fun e he => by simp at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
                 fun e he => by
                   simp at he; subst he
@@ -1948,8 +2429,8 @@ theorem scopeBounds_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
             exact ⟨oiC, hEvC⟩
         · push Not at hIsTiled
           by_cases hOutOrNotProd : b.sym ∈ spec.outputs ∨
-              ∀ f, spec.findProducer? b.sym = some f → ¬ spec.loops.Ancestor r (ap.resolved.computeAt f.id)
-          · rw [hUnch hIsTiled hOutOrNotProd] at hEvCur
+              ∀ f, spec.findProducer? b.sym = some f → ¬ spec.loops.Ancestor r (fp.base.resolved.computeAt f.id)
+          · rw [((hUnch hIsTiled).1 hOutOrNotProd).2] at hEvCur
             exact ⟨eCur, hEvCur⟩
           · push Not at hOutOrNotProd
             obtain ⟨hno, f, hProd, hFAnc⟩ := hOutOrNotProd
@@ -1960,54 +2441,100 @@ theorem scopeBounds_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
                 · cases hc : b.constant <;> simp_all
                 · exact h3
               obtain ⟨g, hg, inp, hinp, hbuf⟩ := hHasCons
-              have hGAnc : spec.loops.Ancestor r (ap.resolved.computeAt g.id) := by
+              have hGAnc : spec.loops.Ancestor r (fp.base.resolved.computeAt g.id) := by
                 by_contra hNotG
                 obtain ⟨hfMem, o, ho, hobEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
                 obtain ⟨_, d, hdMem⟩ := hv.escaping_tiled r hr1 hr f hfMem hFAnc o ho
                   (Or.inr ⟨g, hg, ⟨inp, hinp, hbuf.trans hobEq.symm⟩, hNotG⟩)
                 exact hIsTiled d (hobEq ▸ hdMem)
-              obtain ⟨sg, hsgFind, hsgOrig⟩ := ha.sanFuncs_complete g hg
-              have hsgMem := List.mem_of_find?_eq_some hsgFind
-              have hsgLF : sg.orig.id ∈ ap.resolved.loopFuncs r := by
-                rw [hv.loopFuncs_eq r hr, List.mem_filter]
-                refine ⟨hv.order_mem sg.orig (hsgOrig ▸ hg), ?_⟩
-                rw [hsgOrig]
-                exact (LoopNest.isAncestor_iff_Ancestor hv.tree_wf (hv.func_scopes_valid g hg).2.1).mpr hGAnc
-              have hOBEx : ∃ outBoxes, sg.orig.outputs.mapM (fun o => ap.scopeBoundsAt r o.buffer) = some outBoxes := by
-                have hAux : ∀ (os : List FuncOutput), (∀ o ∈ os, ∃ ob, ap.scopeBoundsAt r o.buffer = some ob) →
-                    ∃ obs, os.mapM (fun o => ap.scopeBoundsAt r o.buffer) = some obs := by
-                  intro os; induction os with
-                  | nil => intro _; exact ⟨[], rfl⟩
-                  | cons o ro iho =>
-                    intro hall
-                    obtain ⟨ob, hob⟩ := hall o List.mem_cons_self
-                    obtain ⟨obs, hobs⟩ := iho (fun x hx => hall x (List.mem_cons_of_mem _ hx))
-                    exact ⟨ob :: obs, by simp [List.mapM_cons, hob, hobs, bind, Option.bind, pure]⟩
-                apply hAux
-                intro o ho
-                obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid g hg o (hsgOrig ▸ ho)
-                have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-                obtain ⟨ob, hob, _⟩ := ha.scopeBounds_complete r hr bo hboMem.1
-                exact ⟨ob, hboMem.2 ▸ hob⟩
-              obtain ⟨outBoxes, hOB⟩ := hOBEx
-              obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem (hsgOrig ▸ hinp)
-              have hLenI := (ha.sanFuncs_props sg hsgMem).2.1
-              have hkS : k < sg.inputs.length := by omega
-              have hOrigK := ((ha.sanFuncs_props sg hsgMem).2.2.1 k sg.inputs[k] inp
-                (List.getElem?_eq_getElem hkS) (by rw [List.getElem?_eq_getElem hk, hgk])).1
-              obtain ⟨_, _, hStep⟩ :=
-                (hUntiled hni hno hnc hIsTiled f hProd hFAnc sg hsgMem hsgLF outBoxes hOB).1
-                  sg.inputs[k] (List.getElem_mem hkS) ((congrArg FuncInput.buffer hOrigK).trans hbuf)
-              obtain ⟨_, ePar, _, hEvPar, _⟩ := hStep fnEnv curEnv eCur hEvCur
-              exact ⟨ePar, hEvPar⟩
+              -- Step 1: `b` cannot be slid at any strict ancestor of `r` (`not_slid_strict_anc_of_consumer`).
+              have hNotSlPar : ∀ si, fp.slideInfoOf b.sym = some si → ¬ spec.loops.Ancestor si.loopRef (spec.loops.parentOf r) := by
+                intro si hSl hAncP
+                have hSiNeR : si.loopRef ≠ r := by
+                  have hLe := LoopNest.Ancestor_le hv.tree_wf hParLt hAncP
+                  have hParLtR := LoopNest.parentOf_lt hv.tree_wf hr0 hr
+                  intro hEq; subst hEq; exact Nat.not_le.mpr hParLtR hLe
+                exact not_slid_strict_anc_of_consumer hf hb hProd hg ⟨inp, hinp, hbuf⟩ hr hFAnc hGAnc si hSl
+                  ⟨hSiNeR, LoopNest.Ancestor.trans hAncP hParStep⟩
+              -- Hence at `parentOf r`, `parCur = parRaw`!
+              have hParCurEqParRaw : parCur = parRaw := by
+                have hEqP := fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc hf hParLt hb hNotSlPar
+                rw [hParCur, hParRaw, Option.some.injEq] at hEqP; exact hEqP
+              -- Step 2: obtain `evalPureBox fnEnv curEnv rawB = .ok eRaw` (either `curBox = rawB`, or `si.loopRef = r`).
+              have hRawEv : ∃ eRaw, evalPureBox fnEnv curEnv rawB = .ok eRaw := by
+                cases hSl : fp.slideInfoOf b.sym with
+                | none =>
+                  have hEqRC : curBox = rawB := hNoSl (fun _ h => by rw [hSl] at h; simp at h)
+                  exact ⟨eCur, hEqRC ▸ hEvCur⟩
+                | some si =>
+                  by_cases hSiR : si.loopRef = r
+                  · -- Slid right at `r`: recover `rawB` evaluation from `curBox` + `SlideValidAt`!
+                    obtain ⟨bf, hFindBf, _, _, _, _, _, hSlValid⟩ := hf.bufFolds_valid b hb
+                    have hBfSl : bf.slideInfo? = some si := by
+                      unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+                    obtain ⟨_, _, _, _, hDimLt, _, hSlSpec⟩ := hSlValid si hBfSl
+                    obtain ⟨hOth, rawD, curD, hRawD, hCurD, hSlEnv⟩ :=
+                      hSlSpec sa sfi rawB curBox (hSiR.symm ▸ hSa) (hSiR.symm ▸ hSfi) (hSiR.symm ▸ hRaw) (hSiR.symm ▸ hCur)
+                    obtain ⟨⟨lvVal, hLv⟩, hStp, hSfiEv⟩ := hAncLV r hr1 (LoopNest.Ancestor.refl r)
+                    obtain ⟨_, _, hFS', _, _, hLvEq, _⟩ := ha.scopes_complete r hr1 hr
+                    rw [hSa, Option.some.injEq] at hFS'; subst hFS'
+                    obtain ⟨stepVal, hEvStp, hStpPos⟩ := hStp sa hSa
+                    obtain ⟨lbLo, lbHi, hEvLB, hOmvBind⟩ := hSfiEv sfi hSfi
+                    have hParInt : FoldIntEnv fp (spec.loops.parentOf si.loopRef) curEnv :=
+                      hSiR.symm ▸ foldIntEnv_of_anc hSpec hParStep hFInt
+                    have hEvSpec := hSlEnv fnEnv curEnv stepVal lbLo lbHi hParInt hEvStp hStpPos hEvLB
+                    obtain ⟨rLo, rHi, _, hEvRawDAt, _, _⟩ := hEvSpec.1 lvVal
+                    have hEnvAtEq : ∀ w, (match sfi.origMinVar? with
+                        | some mv => (curEnv.set mv (.int lbLo)).set sa.loopVar (.int lvVal)
+                        | none => curEnv.set sa.loopVar (.int lvVal)) w = curEnv w := by
+                      intro w
+                      cases hOmv : sfi.origMinVar? with
+                      | none =>
+                        by_cases hw : w = sa.loopVar
+                        · subst hw; simp [Env.set, hLvEq, hLv]
+                        · simp [Env.set, beq_false_of_ne hw]
+                      | some mv =>
+                        by_cases hw : w = sa.loopVar
+                        · subst hw; simp [Env.set, hLvEq, hLv]
+                        · by_cases hw2 : w = mv
+                          · subst hw2; simp [Env.set, beq_false_of_ne hw, hOmvBind w hOmv]
+                          · simp [Env.set, beq_false_of_ne hw, beq_false_of_ne hw2]
+                    have hEvRawD : evalPureInterval fnEnv curEnv rawD = .ok (some rLo, some rHi) := by
+                      have hRawDSafe := intervalSafe_true_of_foldScope (hRawSafe rawD (List.mem_of_getElem? hRawD))
+                      have hCon := evalPureInterval_agreeOn (fnEnv := fnEnv) (ρ₁ := _) (ρ₂ := curEnv) (iv := rawD)
+                        ⟨fun e he => exprSafe_mono (fun w _ => hEnvAtEq w) (hRawDSafe.1 e he),
+                         fun e he => exprSafe_mono (fun w _ => hEnvAtEq w) (hRawDSafe.2 e he)⟩
+                      rw [← hCon]; exact hEvRawDAt
+                    obtain ⟨_, hMapCur⟩ := evalPureBox_getElem?_ok hEvCur
+                    apply evalPureBox_of_getElem?_ok
+                    intro d iv hd
+                    by_cases hdd : d = si.dim
+                    · subst d; rw [hRawD, Option.some.injEq] at hd; subst iv
+                      exact ⟨(some rLo, some rHi), hEvRawD⟩
+                    · obtain ⟨_, hCurGet⟩ := hOth d hdd iv hd
+                      obtain ⟨oiC, _, hEvC⟩ := hMapCur d iv hCurGet
+                      exact ⟨oiC, hEvC⟩
+                  · have hNotAncR : ¬ spec.loops.Ancestor si.loopRef r := fun hAncR =>
+                      not_slid_strict_anc_of_consumer hf hb hProd hg ⟨inp, hinp, hbuf⟩ hr hFAnc hGAnc si hSl ⟨hSiR, hAncR⟩
+                    have hEqRC : curBox = rawB := hNoSl (fun si' hSl' => by
+                      rw [hSl, Option.some.injEq] at hSl'; subst si'; exact hNotAncR)
+                    exact ⟨eCur, hEqRC ▸ hEvCur⟩
+              obtain ⟨eRaw, hEvRaw⟩ := hRawEv
+              -- Step 3: apply `rawBounds_to_anc` (1 step via `BoxCoversSubAndPar`) to get `parRaw = parCur`!
+              obtain ⟨parRaw', ePar, hParRaw', hEvPar, _⟩ :=
+                rawBounds_to_anc hf hb hni hr hParStep hLive rawB eRaw hRaw hEvRaw
+              rw [hParRaw, Option.some.injEq] at hParRaw'; subst parRaw'
+              exact ⟨ePar, hParCurEqParRaw.symm ▸ hEvPar⟩
             · obtain ⟨hfMem, o, ho, hobEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
               have hcs : b.constant.isSome = true := by cases hc : b.constant <;> simp_all
               exact absurd hobEq ((hv.buffers_disjoint_args_lets b hb).2.2 hcs f hfMem o ho)
       obtain ⟨ePar, hEvPar⟩ := hParEv
       have hSubPar : ∀ c, MathBuf.CoordInOptBox eCur c → MathBuf.CoordInOptBox ePar c :=
-        hCov hni fnEnv curEnv eCur ePar hEvCur hEvPar
+        (hCov hni fnEnv curEnv).2.2 eCur ePar hEvCur hEvPar
       obtain ⟨ancBox, eAnc, hAncB, hEvAnc, hSubAnc⟩ :=
-        ih (spec.loops.parentOf r) hParLtR hParLt hAncPar hLive parBox ePar hPar hEvPar
+        ih (spec.loops.parentOf r) hParLtR hParLt hAncPar
+          (foldIntEnv_of_anc hSpec hParStep hFInt) (ancLoopEnvOk_of_anc hParStep hAncLV)
+          hLive parCur ePar hParCur hEvPar
       exact ⟨ancBox, eAnc, hAncB, hEvAnc, fun c hc => hSubAnc c (hSubPar c hc)⟩
 
 /-- `b.isEmpty = false` iff every dimension `d < b.rank` satisfies `(b.dim d).min ≤ (b.dim d).max`. -/
@@ -4288,117 +4815,163 @@ theorem evalPureBox_replicate_empty (fnEnv : PureExprEnv) (env : Env) :
     simp only [evalPureBox] at ih
     rw [hE, ih]
 
-/-- Helper: for an unconsumed internal buffer `b`, `scopeBoundsAt s b.sym` evaluates cleanly
-    at every ancestor `s` of `r` (when `curEnv` binds loop vars & evaluates steps for ancestors of `r`). -/
-theorem scopeBounds_unconsumed_eval {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {curEnv : Env}
+/-- Helper: `evalPureBox` on `boxIntersect a b` always succeeds when `a` and `b` both evaluate
+    cleanly and `b` is `BoxSafe (fun _ => True)`. -/
+theorem evalPureBox_boxIntersect_ok {fnEnv : PureExprEnv} {env : Env} {a b : BoxExpr}
+    {eA eB : List (Option Int × Option Int)}
+    (hSafeB : BoxSafe (fun _ => True) b)
+    (hEvA : evalPureBox fnEnv env a = .ok eA) (hEvB : evalPureBox fnEnv env b = .ok eB) :
+    ∃ eI, evalPureBox fnEnv env (boxIntersect a b) = .ok eI := by
+  obtain ⟨_, hMapA⟩ := evalPureBox_getElem?_ok hEvA
+  obtain ⟨_, hMapB⟩ := evalPureBox_getElem?_ok hEvB
+  apply evalPureBox_of_getElem?_ok
+  intro d iv hd
+  have hdLt : d < max a.length b.length := by
+    have := (List.getElem?_eq_some_iff.mp hd).1
+    simpa [boxIntersect] using this
+  have hElem : iv = match a[d]?, b[d]? with
+      | some ia, some ib => IntervalExpr.intersect ia ib
+      | some ia, none => ia
+      | none, some ib => ib
+      | none, none => IntervalExpr.all := by
+    have hG : (boxIntersect a b)[d]? = some (match a[d]?, b[d]? with
+        | some ia, some ib => IntervalExpr.intersect ia ib
+        | some ia, none => ia
+        | none, some ib => ib
+        | none, none => IntervalExpr.all) := by
+      simp [boxIntersect, List.getElem?_range hdLt]; rfl
+    exact Option.some.inj (hd.symm.trans hG)
+  rw [hElem]
+  cases haD : a[d]? with
+  | none =>
+    cases hbD : b[d]? with
+    | none => exact ⟨(none, none), rfl⟩
+    | some ib => obtain ⟨oiB, _, hEv⟩ := hMapB d ib hbD; exact ⟨oiB, hEv⟩
+  | some ia =>
+    cases hbD : b[d]? with
+    | none => obtain ⟨oiA, _, hEv⟩ := hMapA d ia haD; exact ⟨oiA, hEv⟩
+    | some ib =>
+      obtain ⟨oiA, _, hEvIa⟩ := hMapA d ia haD
+      obtain ⟨oiB, _, hEvIb⟩ := hMapB d ib hbD
+      exact ⟨optIntervalIntersect oiA oiB,
+        evalPureInterval_intersect (hSafeB ib (List.mem_of_getElem? hbD)) hEvIa hEvIb⟩
+
+/-- Helper: for an unconsumed internal buffer `b`, BOTH `fp.rawBoundsAt s b.sym` and
+    `fp.curBoundsAt s b.sym` evaluate cleanly at every ancestor `s` of `r`. -/
+theorem scopeBounds_unconsumed_eval {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
     {b : BufferExpr} (hb : b ∈ spec.buffers)
     (hni : b.sym ∉ spec.inputs) (hno : b.sym ∉ spec.outputs) (hnc : b.constant.isNone = true)
     (hUncon : ∀ g ∈ spec.funcs, ∀ inp ∈ g.inputs, inp.buffer ≠ b.sym)
     {r : LoopRef} (hr : r < spec.loops.size)
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp) :
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv) :
     ∀ s, spec.loops.Ancestor s r →
-      ∀ box, ap.scopeBoundsAt s b.sym = some box → ∃ eBox, evalPureBox fnEnv curEnv box = .ok eBox := by
+      ∀ rawB curB, fp.rawBoundsAt s b.sym = some rawB → fp.curBoundsAt s b.sym = some curB →
+        (∃ eRaw, evalPureBox fnEnv curEnv rawB = .ok eRaw) ∧
+        (∃ eCur, evalPureBox fnEnv curEnv curB = .ok eCur) := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   intro s
   induction s using Nat.strong_induction_on with
   | ind s ih =>
-    intro hSAnc box hBox
+    intro hSAnc rawB curB hRawB hCurB
     by_cases hs0 : s = 0
     · subst s
       have h0 := ha.rootBounds_unconsumed b hb hni hno hnc hUncon
-      rw [h0, Option.some.injEq] at hBox; subst box
-      exact ⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩
+      change fp.base.scopeBoundsAt 0 b.sym = some rawB at hRawB
+      change fp.base.scopeBoundsAt 0 b.sym = some curB at hCurB
+      rw [h0, Option.some.injEq] at hRawB hCurB; subst rawB; subst curB
+      exact ⟨⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩,
+             ⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩⟩
     · have hs1 : 1 ≤ s := Nat.pos_of_ne_zero hs0
       have hsLt : s < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hr hSAnc
       have hParLtS : spec.loops.parentOf s < s := LoopNest.parentOf_lt hv.tree_wf hs0 hsLt
       have hParLt : spec.loops.parentOf s < spec.loops.size := Nat.lt_trans hParLtS hsLt
       have hParAncR : spec.loops.Ancestor (spec.loops.parentOf s) r :=
         LoopNest.Ancestor.trans (LoopNest.Ancestor.step hs0 (LoopNest.Ancestor.refl _)) hSAnc
-      obtain ⟨sa, _, hFindSa, _, _, hLvEq, _, _, _, _, _⟩ := ha.scopes_complete s hs1 hsLt
-      obtain ⟨parBox, hPar, _, hParSafe, hParBnd⟩ := ha.scopeBounds_complete (spec.loops.parentOf s) hParLt b hb
-      obtain ⟨_, hTiled, _, _, hUnconLoop⟩ := ha.scopeBounds_rel_parent s hs1 hsLt sa hFindSa b hb parBox box hPar hBox
-      obtain ⟨ePar, hEvPar⟩ := ih (spec.loops.parentOf s) hParLtS hParAncR parBox hPar
-      by_cases hIsTiled : ∃ dim, (b.sym, dim) ∈ ap.resolved.loopCrops s
+      obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete s hs1 hsLt
+      obtain ⟨sa', _, hFS', _, _, hLvEq, hStSafe, _⟩ := ha.scopes_complete s hs1 hsLt
+      rw [hSa, Option.some.injEq] at hFS'; subst sa'
+      obtain ⟨parRaw, parCur, hParRaw, hParCur, _, _, _, hParCurSafe, hParBnd⟩ :=
+        hf.bounds_complete (spec.loops.parentOf s) hParLt b hb
+      obtain ⟨_, hTiled, hUnch, _, _, _⟩ :=
+        hf.bounds_rel_parent s hs1 hsLt sa sfi hSa hSfi b hb parRaw parCur rawB curB hParRaw hParCur hRawB hCurB
+      obtain ⟨⟨eParRaw, hEvParRaw⟩, ⟨eParCur, hEvParCur⟩⟩ :=
+        ih (spec.loops.parentOf s) hParLtS hParAncR parRaw parCur hParRaw hParCur
+      by_cases hIsTiled : ∃ dim, (b.sym, dim) ∈ fp.base.resolved.loopCrops s
       · obtain ⟨dim, hDim⟩ := hIsTiled
-        obtain ⟨piv, hpiv, hBoxEq⟩ := hTiled dim hDim
-        rw [hBoxEq]
-        obtain ⟨⟨lvVal, hLv⟩, hStp⟩ := hAncLV s hs1 hSAnc
-        obtain ⟨stpVal, hStpEv⟩ := hStp sa hFindSa
-        have hTileEv : evalPureInterval fnEnv curEnv
-            ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ =
+        obtain ⟨pRawIv, pCurIv, hpRawIv, hpCurIv, hRawEq, hCurEq⟩ := hTiled dim hDim
+        obtain ⟨⟨lvVal, hLv⟩, hStp, _⟩ := hAncLV s hs1 hSAnc
+        obtain ⟨stpVal, hStpEv, _⟩ := hStp sa hSa
+        set tile : IntervalExpr :=
+          ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
+        have hTileEv : evalPureInterval fnEnv curEnv tile =
             .ok (some lvVal, some (lvVal + stpVal - 1)) := by
           rw [evalPureInterval_iff]
           have hLvEv : evalPureInt fnEnv curEnv (.var sa.loopVar) = .ok lvVal := by
             simp [evalPureInt, evalPureExpr, evalExpr, hLvEq, hLv, Except.map, bind, Except.bind]
           have hHiEv : evalPureInt fnEnv curEnv (.sub (.add (.var sa.loopVar) sa.step) (.const 1)) =
               .ok (lvVal + stpVal - 1) := by
-            obtain ⟨_, _, hFS', _, _, _, hStSafe, _⟩ := ha.scopes_complete s hs1 hsLt
-            rw [hFindSa, Option.some.injEq] at hFS'; subst hFS'
             have h1 := evalExpr_of_evalPureInt (td := fun _ => false) (st := {}) rfl hLvEv
             have h2 := evalExpr_of_evalPureInt (td := fun _ => false) (st := {}) hStSafe.1 hStpEv
             have h3 := evalExpr_binOp_int (op := .add) h1 h2
             have h4 := evalExpr_binOp_int (op := .sub) h3 (b := .const 1) (y := 1) (by simp [evalExpr])
             simp [evalPureInt, evalPureExpr, Expr.sub, Expr.add, h4, evalIntBinOp, Except.map, bind, Except.bind]
           exact ⟨hLvEv, hHiEv⟩
-        obtain ⟨_, hMapPar⟩ := evalPureBox_getElem?_ok hEvPar
-        obtain ⟨oiP, _, hEvPiv⟩ := hMapPar dim piv hpiv
-        have hPivBnd := List.all_eq_true.mp (hParBnd hni) piv (List.mem_of_getElem? hpiv)
-        simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hPivBnd
-        rcases hPivBnd with ⟨⟨eLo, hm⟩, ⟨eHi, hM⟩⟩
-        rcases oiP with ⟨lo?, hi?⟩
-        obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff fnEnv curEnv piv lo? hi?).mp hEvPiv
-        rw [hm] at hLo; rw [hM] at hHi
-        cases lo? with | none => simp [OptEndpointEval] at hLo | some pLo =>
-        cases hi? with | none => simp [OptEndpointEval] at hHi | some pHi =>
-        have hIntEv : evalPureInterval fnEnv curEnv
-            (IntervalExpr.intersect piv ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩) =
-            .ok (some (max pLo lvVal), some (min pHi (lvVal + stpVal - 1))) := by
-          have hTileST : IntervalSafe (fun _ => True)
-              ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ := by
-            obtain ⟨_, _, hFS', _, _, _, hStSafe, _⟩ := ha.scopes_complete s hs1 hsLt
-            rw [hFindSa, Option.some.injEq] at hFS'; subst hFS'
-            refine ⟨fun e he => by simp at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
-              fun e he => by
-                simp at he; subst he
-                exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStSafe.1],
-                       by simp [Expr.sub, Expr.add, exprHasNoBufField, hStSafe.2.1],
-                       fun _ _ => trivial⟩⟩
-          simpa [optIntervalIntersect] using evalPureInterval_intersect hTileST hEvPiv hTileEv
-        apply evalPureBox_of_getElem?_ok
-        intro d iv hd
-        by_cases hdd : d = dim
-        · subst d
-          have hdimLt : dim < parBox.length := (List.getElem?_eq_some_iff.mp hpiv).1
-          rw [List.getElem?_set_self hdimLt, Option.some.injEq] at hd; subst iv
-          exact ⟨_, hIntEv⟩
-        · rw [List.getElem?_set_ne (Ne.symm hdd)] at hd
-          obtain ⟨oi', _, hEv'⟩ := hMapPar d iv hd
-          exact ⟨oi', hEv'⟩
+        have hTileST : IntervalSafe (fun _ => True) tile :=
+          ⟨fun e he => by simp [tile] at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
+           fun e he => by
+             simp [tile] at he; subst he
+             exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStSafe.1],
+                    by simp [Expr.sub, Expr.add, exprHasNoBufField, hStSafe.2.1],
+                    fun _ _ => trivial⟩⟩
+        have hSetTile : ∀ (pBox : BoxExpr) (eP : List (Option Int × Option Int)) (piv : IntervalExpr),
+            evalPureBox fnEnv curEnv pBox = .ok eP → pBox[dim]? = some piv →
+            ∃ eOut, evalPureBox fnEnv curEnv (pBox.set dim (IntervalExpr.intersect piv tile)) = .ok eOut := by
+          intro pBox eP piv hEvP hpiv
+          obtain ⟨_, hMapP⟩ := evalPureBox_getElem?_ok hEvP
+          obtain ⟨oiP, _, hEvPiv⟩ := hMapP dim piv hpiv
+          have hIntEv := evalPureInterval_intersect hTileST hEvPiv hTileEv
+          apply evalPureBox_of_getElem?_ok
+          intro d iv hd
+          by_cases hdd : d = dim
+          · subst d
+            have hdimLt : dim < pBox.length := (List.getElem?_eq_some_iff.mp hpiv).1
+            rw [List.getElem?_set_self hdimLt, Option.some.injEq] at hd; subst iv
+            exact ⟨_, hIntEv⟩
+          · rw [List.getElem?_set_ne (Ne.symm hdd)] at hd
+            obtain ⟨oi', _, hEv'⟩ := hMapP d iv hd
+            exact ⟨oi', hEv'⟩
+        exact ⟨hRawEq ▸ hSetTile parRaw eParRaw pRawIv hEvParRaw hpRawIv,
+               hCurEq ▸ hSetTile parCur eParCur pCurIv hEvParCur hpCurIv⟩
       · push Not at hIsTiled
-        rcases hUnconLoop hno hIsTiled hUncon with rfl | rfl
-        · exact ⟨ePar, hEvPar⟩
-        · exact ⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩
+        obtain ⟨hRawCases, hCurCases⟩ := (hUnch hIsTiled).2 hno hnc hUncon
+        constructor
+        · rcases hRawCases with rfl | rfl
+          · exact ⟨eParRaw, hEvParRaw⟩
+          · exact ⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩
+        · rcases hCurCases with rfl | rfl | rfl
+          · exact ⟨eParCur, hEvParCur⟩
+          · exact ⟨_, evalPureBox_replicate_empty fnEnv curEnv b.dims.length⟩
+          · exact evalPureBox_boxIntersect_ok (boxSafe_true_of_foldScope hParCurSafe)
+              (evalPureBox_replicate_empty fnEnv curEnv b.dims.length) hEvParCur
 
-/-- Helper: lift `evalPureBox` of all outputs of `sf` at scope `r` up to any ancestor `anc` of `r`
-    (handling both used buffers via `scopeBounds_to_anc` and unused dead outputs via
-    `scopeBounds_unconsumed_eval` + `scopeBounds_rel_parent`). -/
-theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {curEnv : Env}
-    {sf : SanitizedFunc} (hsf : sf ∈ ap.sanFuncs)
+/-- Helper: lift `evalPureBox` of all outputs of `sf` (`fp.curBoundsAt r`) up to any ancestor `anc` of `r`
+    (handling both used buffers via `curBounds_to_anc` and unused dead outputs via
+    `scopeBounds_unconsumed_eval` + `bounds_rel_parent`). -/
+theorem evalOutBoxes_to_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
+    {sf : SanitizedFunc} (hsf : sf ∈ fp.base.sanFuncs)
     {r anc : LoopRef} (hr : r < spec.loops.size) (hAnc : spec.loops.Ancestor anc r)
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp)
+    (hFInt : FoldIntEnv fp r curEnv)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
     {outBoxesR : List BoxExpr} {eOutBoxesR : List (List (Option Int × Option Int))}
-    (hOBR : sf.orig.outputs.mapM (fun o => ap.scopeBoundsAt r o.buffer) = some outBoxesR)
+    (hOBR : sf.orig.outputs.mapM (fun o => fp.curBoundsAt r o.buffer) = some outBoxesR)
     (hLenER : eOutBoxesR.length = outBoxesR.length)
     (hEvR : ∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
       outBoxesR[k]? = some ob → eOutBoxesR[k]? = some eob → evalPureBox fnEnv curEnv ob = .ok eob) :
     ∃ (outBoxesA : List BoxExpr) (eOutBoxesA : List (List (Option Int × Option Int))),
-      sf.orig.outputs.mapM (fun o => ap.scopeBoundsAt anc o.buffer) = some outBoxesA ∧
+      sf.orig.outputs.mapM (fun o => fp.curBoundsAt anc o.buffer) = some outBoxesA ∧
       outBoxesA.length = sf.orig.outputs.length ∧
       eOutBoxesA.length = outBoxesA.length ∧
       (∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
@@ -4407,6 +4980,7 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
       (∀ (k : Nat) (eobR eobA : List (Option Int × Option Int)),
         eOutBoxesR[k]? = some eobR → eOutBoxesA[k]? = some eobA →
         ∀ c : Coord, MathBuf.CoordInOptBox eobR c → MathBuf.CoordInOptBox eobA c) := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   have hfMem := (ha.sanFuncs_props sf hsf).1
   have hAncLt : anc < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hr hAnc
@@ -4429,7 +5003,7 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
   obtain ⟨hLenOBR, hAllOBR⟩ := hMapM_props hOBR
   have hPerOut : ∀ (k : Nat) (hk : k < sf.orig.outputs.length),
       ∃ obA eobA,
-        ap.scopeBoundsAt anc (sf.orig.outputs[k]'hk).buffer = some obA ∧
+        fp.curBoundsAt anc (sf.orig.outputs[k]'hk).buffer = some obA ∧
         evalPureBox fnEnv curEnv obA = .ok eobA ∧
         (∀ oi ∈ eobA, ∃ lo hi, oi = (some lo, some hi)) ∧
         ∀ eobR, eOutBoxesR[k]? = some eobR →
@@ -4451,7 +5025,7 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
     have hkR : k < outBoxesR.length := by omega
     have hGetR := hAllOBR k o outBoxesR[k] (List.getElem?_eq_getElem hk) (List.getElem?_eq_getElem hkR)
     have hEvK := hEvR k outBoxesR[k] (eOutBoxesR[k]'(by omega)) (List.getElem?_eq_getElem hkR) (List.getElem?_eq_getElem (by omega))
-    obtain ⟨obA, hObA, _, _, hBndA⟩ := ha.scopeBounds_complete anc hAncLt bo hboMem.1
+    obtain ⟨_, obA, _, hObA, _, _, _, _, hBndA⟩ := hf.bounds_complete anc hAncLt bo hboMem.1
     have hBoundedEv : ∀ eobA, evalPureBox fnEnv curEnv obA = .ok eobA →
         ∀ oi ∈ eobA, ∃ lo hi, oi = (some lo, some hi) := by
       intro eobA hEvA oi hoi
@@ -4460,7 +5034,7 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
       have hdO : d < obA.length := by omega
       obtain ⟨oi', hGetE', hEvIv'⟩ := hMapA d obA[d] (List.getElem?_eq_getElem hdO)
       rw [List.getElem?_eq_getElem hd, hgd, Option.some.injEq] at hGetE'; subst oi'
-      have hBndIv := List.all_eq_true.mp (hBndA hni) obA[d] (List.getElem_mem hdO)
+      have hBndIv := List.all_eq_true.mp (hBndA hni).2 obA[d] (List.getElem_mem hdO)
       simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hBndIv
       rcases hBndIv with ⟨⟨eLo, hm⟩, ⟨eHi, hM⟩⟩
       rcases oi with ⟨lo?, hi?⟩
@@ -4472,7 +5046,7 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
     by_cases hLive : bo.sym ∈ spec.outputs ∨ bo.constant.isSome = true ∨
         ∃ g ∈ spec.funcs, ∃ inp ∈ g.inputs, inp.buffer = bo.sym
     · obtain ⟨ancBox, eAnc, hAncB, hEvAnc, hSubAnc⟩ :=
-        scopeBounds_to_anc ha hboMem.1 hni hr hAnc hLive outBoxesR[k] (eOutBoxesR[k]'(by omega))
+        curBounds_to_anc hf hboMem.1 hni hr hAnc hFInt hAncLV hLive outBoxesR[k] (eOutBoxesR[k]'(by omega))
           (hboMem.2.symm ▸ hGetR) hEvK
       rw [hObA, Option.some.injEq] at hAncB; subst ancBox
       refine ⟨obA, eAnc, hboMem.2 ▸ hObA, hEvAnc, hBoundedEv eAnc hEvAnc, fun eobR heobR c hc => ?_⟩
@@ -4480,9 +5054,9 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
       subst eobR; exact hSubAnc c hc
     · push Not at hLive
       obtain ⟨hno, _, hUncon⟩ := hLive
-      have hEvAll := scopeBounds_unconsumed_eval ha hboMem.1 hni hno hnc hUncon hr hAncLV
+      have hEvAll := scopeBounds_unconsumed_eval hf hboMem.1 hni hno hnc hUncon hr hAncLV
       have hChain : ∀ s, spec.loops.Ancestor anc s → spec.loops.Ancestor s r →
-          ∀ boxS eS, ap.scopeBoundsAt s bo.sym = some boxS → evalPureBox fnEnv curEnv boxS = .ok eS →
+          ∀ boxS eS, fp.curBoundsAt s bo.sym = some boxS → evalPureBox fnEnv curEnv boxS = .ok eS →
           ∃ eA, evalPureBox fnEnv curEnv obA = .ok eA ∧
             ∀ c : Coord, MathBuf.CoordInOptBox eS c → MathBuf.CoordInOptBox eA c := by
         intro s
@@ -4499,12 +5073,14 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
             have hParLt : spec.loops.parentOf s < spec.loops.size := Nat.lt_trans hParLtS hsLt
             have hParAncR : spec.loops.Ancestor (spec.loops.parentOf s) r :=
               LoopNest.Ancestor.trans (LoopNest.Ancestor.step hs0 (LoopNest.Ancestor.refl _)) hSR
-            obtain ⟨sa, _, hFindSa, _⟩ := ha.scopes_complete s hs1 hsLt
-            obtain ⟨parBox, hPar, _⟩ := ha.scopeBounds_complete (spec.loops.parentOf s) hParLt bo hboMem.1
-            obtain ⟨ePar, hEvPar⟩ := hEvAll (spec.loops.parentOf s) hParAncR parBox hPar
-            have hCov := (ha.scopeBounds_rel_parent s hs1 hsLt sa hFindSa bo hboMem.1 parBox boxS hPar hBoxS).1
-              hni fnEnv curEnv eS ePar hEvS hEvPar
-            obtain ⟨eA, hEvA, hSubA⟩ := ih (spec.loops.parentOf s) hParLtS hAncPar hParAncR parBox ePar hPar hEvPar
+            obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete s hs1 hsLt
+            obtain ⟨parRaw, parCur, hParRaw, hParCur, _⟩ := hf.bounds_complete (spec.loops.parentOf s) hParLt bo hboMem.1
+            obtain ⟨rawS, curS', hRawS, hCurS', _⟩ := hf.bounds_complete s hsLt bo hboMem.1
+            rw [hBoxS, Option.some.injEq] at hCurS'; subst curS'
+            obtain ⟨_, ⟨ePar, hEvPar⟩⟩ := hEvAll (spec.loops.parentOf s) hParAncR parRaw parCur hParRaw hParCur
+            have hCov := ((hf.bounds_rel_parent s hs1 hsLt sa sfi hSa hSfi bo hboMem.1 parRaw parCur rawS boxS
+              hParRaw hParCur hRawS hBoxS).1 hni fnEnv curEnv).2.2 eS ePar hEvS hEvPar
+            obtain ⟨eA, hEvA, hSubA⟩ := ih (spec.loops.parentOf s) hParLtS hAncPar hParAncR parCur ePar hParCur hEvPar
             exact ⟨eA, hEvA, fun c hc => hSubA c (hCov c hc)⟩
       obtain ⟨eA, hEvA, hSubA⟩ := hChain r hAnc (LoopNest.Ancestor.refl r) outBoxesR[k] (eOutBoxesR[k]'(by omega))
         (hboMem.2.symm ▸ hGetR) hEvK
@@ -4517,12 +5093,12 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
   let eOutBoxesA : List (List (Option Int × Option Int)) :=
     (List.range sf.orig.outputs.length).attach.map fun ⟨k, hk⟩ =>
       Classical.choose (Classical.choose_spec (hPerOut k (List.mem_range.mp hk)))
-  have hMapMA : sf.orig.outputs.mapM (fun o => ap.scopeBoundsAt anc o.buffer) = some outBoxesA := by
+  have hMapMA : sf.orig.outputs.mapM (fun o => fp.curBoundsAt anc o.buffer) = some outBoxesA := by
     have hAux : ∀ (xs : List FuncOutput) (ys : List BoxExpr),
         xs.length = ys.length →
         (∀ (k : Nat) (o : FuncOutput) (b : BoxExpr), xs[k]? = some o → ys[k]? = some b →
-          ap.scopeBoundsAt anc o.buffer = some b) →
-        xs.mapM (fun o => ap.scopeBoundsAt anc o.buffer) = some ys := by
+          fp.curBoundsAt anc o.buffer = some b) →
+        xs.mapM (fun o => fp.curBoundsAt anc o.buffer) = some ys := by
       intro xs; induction xs with
       | nil => intro ys hl _; cases ys with | nil => rfl | cons _ _ => simp at hl
       | cons x xr ih =>
@@ -4566,20 +5142,584 @@ theorem evalOutBoxes_to_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
     subst eobA
     exact (Classical.choose_spec (Classical.choose_spec (hPerOut k hk))).2.2.2 eobR heobR c hc
 
+mutual
+theorem exprBeq_refl : ∀ e : Expr, exprBeq e e = true
+  | .var _ | .bufField _ _ | .const _ | .constBuf _ => by simp [exprBeq]
+  | .letE lets body => by simp [exprBeq, exprLetsBeq_refl lets, exprBeq_refl body]
+  | .binOp _ a b => by simp [exprBeq, exprBeq_refl a, exprBeq_refl b]
+  | .not a => by simp [exprBeq, exprBeq_refl a]
+  | .select c t f => by simp [exprBeq, exprBeq_refl c, exprBeq_refl t, exprBeq_refl f]
+  | .intrinsic _ args => by simp [exprBeq, exprOptListBeq_refl args]
+  | .call _ args => by simp [exprBeq, exprListBeq_refl args]
+
+theorem exprLetsBeq_refl : ∀ lets : List (Var × Expr), exprLetsBeq lets lets = true
+  | [] => by simp [exprLetsBeq]
+  | (_, e) :: rest => by simp [exprLetsBeq, exprBeq_refl e, exprLetsBeq_refl rest]
+
+theorem exprOptListBeq_refl : ∀ args : List (Option Expr), exprOptListBeq args args = true
+  | [] => by simp [exprOptListBeq]
+  | none :: rest => by simp [exprOptListBeq, exprOptListBeq_refl rest]
+  | some e :: rest => by simp [exprOptListBeq, exprBeq_refl e, exprOptListBeq_refl rest]
+
+theorem exprListBeq_refl : ∀ args : List Expr, exprListBeq args args = true
+  | [] => by simp [exprListBeq]
+  | e :: rest => by simp [exprListBeq, exprBeq_refl e, exprListBeq_refl rest]
+end
+
+/-- Soundness of `stripEmptyGuardReqAux` on any dimension of `computeInputBounds`:
+    if `stripEmptyGuardReqAux k rawIn[d]` evaluates cleanly to `oiSub`, then `rawIn[d]`
+    itself evaluates cleanly, and hence `oiSub` contains `cSrc.getD d 0`. -/
+theorem stripEmptyGuardReqAux_computeInputBounds_contains {fnEnv : PureExprEnv} {curEnv : Env}
+    {f : Func} {inp : FuncInput} {outBoxesA : List BoxExpr}
+    {eOutBoxesA : List (List (Option Int × Option Int))}
+    (hLenA : outBoxesA.length = f.outputs.length)
+    (hLenEA : eOutBoxesA.length = outBoxesA.length)
+    (hBoxesSafe : ∀ ob ∈ outBoxesA, BoxSafe (fun _ => True) ob)
+    (hEvA : ∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
+      outBoxesA[k]? = some ob → eOutBoxesA[k]? = some eob →
+      evalPureBox fnEnv curEnv ob = .ok eob ∧ ∀ oi ∈ eob, ∃ lo hi, oi = (some lo, some hi))
+    (hBSafe : ∀ iv ∈ inp.bounds,
+      (∀ e, iv.min = some e → isPureExpr e = true ∧ exprHasNoBufField e = true) ∧
+      (∀ e, iv.max = some e → isPureExpr e = true ∧ exprHasNoBufField e = true))
+    (hICSafe : BoxSafe (fun _ => True) inp.inputCrop)
+    {j : Nat} {o : FuncOutput} {eobA : List (Option Int × Option Int)}
+    (ho : f.outputs[j]? = some o) (hEobA : eOutBoxesA[j]? = some eobA)
+    (hDimsNd : o.dims.Nodup)
+    (hDimsHomog : ∀ o' ∈ f.outputs, ∀ v ∈ o'.dims, v ∈ o.dims)
+    (hUnslLt : ∀ d' < o.dims.length, unslicedDim inp.outputSlice d' < eobA.length)
+    {c cSrc : Coord} (hcA : MathBuf.CoordInOptBox eobA c)
+    {reqBox cropBox : List (Option Int × Option Int)}
+    (hReq : evalPureBox fnEnv (bindOutputCoords curEnv o.dims (dropSlicedCoords inp.outputSlice c)) inp.bounds = .ok reqBox)
+    (hCrop : evalPureBox fnEnv curEnv inp.inputCrop = .ok cropBox)
+    (hcReq : MathBuf.CoordInOptBox reqBox cSrc) (hcCrop : MathBuf.CoordInOptBox cropBox cSrc)
+    {d : Nat} {iv : IntervalExpr} (hComp : (computeInputBounds f inp outBoxesA)[d]? = some iv)
+    {k : Nat} {oiSub : Option Int × Option Int}
+    (hEvSub : evalPureInterval fnEnv curEnv (stripEmptyGuardReqAux k iv) = .ok oiSub) :
+    OptIntervalContains oiSub (cSrc.getD d 0) := by
+  set dimEnv := collectSymOutputDimEnv f inp.outputSlice outBoxesA
+  -- Step 1: every binding in `dimEnv` evaluates cleanly to a bounded integer interval.
+  let concOutBoxes : List Box := eOutBoxesA.map (List.map fun p => ⟨p.1.getD 0, p.2.getD 0⟩)
+  have hRelConc : ∀ (idx : Nat) (sb : BoxExpr) (cb : Box),
+      outBoxesA[idx]? = some sb → concOutBoxes[idx]? = some cb →
+      sb.length = cb.length ∧
+      ∀ (dm : Nat) (siv : IntervalExpr) (civ : Interval),
+        sb[dm]? = some siv → cb[dm]? = some civ →
+        ∃ lo hi, evalPureInterval fnEnv curEnv siv = .ok (some lo, some hi) ∧
+          OptIntervalSubset (some lo, some hi) (some civ.min, some civ.max) := by
+    intro idx sb cb hsb hcb
+    have hIdxLt : idx < eOutBoxesA.length := by
+      have := (List.getElem?_eq_some_iff.mp hcb).1; simpa [concOutBoxes] using this
+    have hCbEq : cb = eOutBoxesA[idx].map (fun p => ⟨p.1.getD 0, p.2.getD 0⟩) := by
+      rw [List.getElem?_eq_getElem (by simp [concOutBoxes, hIdxLt])] at hcb
+      simp only [concOutBoxes, List.getElem_map, Option.some.injEq] at hcb; exact hcb.symm
+    obtain ⟨hEvIdx, hBndIdx⟩ := hEvA idx sb eOutBoxesA[idx] hsb (List.getElem?_eq_getElem hIdxLt)
+    obtain ⟨hLenIdx, hMapIdx⟩ := evalPureBox_getElem?_ok hEvIdx
+    refine ⟨by rw [hCbEq]; simp [hLenIdx], fun dm siv civ hsiv hciv => ?_⟩
+    obtain ⟨oi, hGetOi, hEvSiv⟩ := hMapIdx dm siv hsiv
+    obtain ⟨lo, hi, hOiEq⟩ := hBndIdx oi (List.mem_of_getElem? hGetOi)
+    subst hOiEq
+    have hCivEq : civ = ⟨lo, hi⟩ := by
+      rw [hCbEq, List.getElem?_map, hGetOi, Option.map_some, Option.some.injEq] at hciv
+      exact hciv.symm
+    subst civ
+    exact ⟨lo, hi, hEvSiv, optIntervalSubset_refl _⟩
+  obtain ⟨_, hDimEnvEv⟩ := collectSymOutputDimEnv_rel_conc (f := f) (slices := inp.outputSlice)
+    (by simp [concOutBoxes, hLenEA]) hBoxesSafe hRelConc
+  -- Step 2: every `v ∈ o.dims` is bound in `dimEnv`.
+  have hUpdateSome : ∀ (de : List (Var × IntervalExpr)) (dv : Var) (iv0 : IntervalExpr) (w : Var),
+      (dimEnvLookup (updateDimEnv de dv iv0) w).isSome = (w == dv || (dimEnvLookup de w).isSome) := by
+    intro de dv iv0 w
+    induction de with
+    | nil =>
+      by_cases h : dv = w
+      · subst h; simp [updateDimEnv, dimEnvLookup]
+      · simp [updateDimEnv, dimEnvLookup, beq_false_of_ne h, beq_false_of_ne (Ne.symm h)]
+    | cons p rest ih =>
+      rcases p with ⟨k0, prev⟩
+      unfold updateDimEnv
+      by_cases hk : k0 = dv
+      · subst hk
+        by_cases hw : k0 = w
+        · subst hw; simp [dimEnvLookup]
+        · simp [dimEnvLookup, beq_false_of_ne hw, beq_false_of_ne (Ne.symm hw)]
+      · simp only [beq_false_of_ne hk, Bool.false_eq_true, ↓reduceIte]
+        by_cases hw : k0 = w
+        · subst hw; simp [dimEnvLookup]
+        · simp only [dimEnvLookup, List.find?_cons, beq_false_of_ne hw]
+          simpa [dimEnvLookup] using ih
+  have hODimInEnv : ∀ v ∈ o.dims, (dimEnvLookup dimEnv v).isSome = true := by
+    intro v hv
+    have hFoldDims : ∀ (ds : List (Var × Nat)) (ob : BoxExpr) (de0 : List (Var × IntervalExpr)),
+        ((dimEnvLookup de0 v).isSome = true ∨ ∃ p ∈ ds, p.1 = v ∧ (ob[unslicedDim inp.outputSlice p.2]?).isSome = true) →
+        (dimEnvLookup (ds.foldl (fun env' (dv, dm) =>
+          match ob[unslicedDim inp.outputSlice dm]? with
+          | some iv0 => updateDimEnv env' dv iv0
+          | none => env') de0) v).isSome = true := by
+      intro ds ob; induction ds with
+      | nil =>
+        intro de0 h
+        rcases h with h1 | ⟨_, hm, _⟩
+        · exact h1
+        · simp at hm
+      | cons p rest ih =>
+        intro de0 h
+        simp only [List.foldl_cons]
+        apply ih
+        rcases h with h1 | ⟨q, hq, hq1, hq2⟩
+        · left
+          cases ob[unslicedDim inp.outputSlice p.2]? with
+          | none => exact h1
+          | some iv0 => rw [hUpdateSome, h1, Bool.or_true]
+        · rcases List.mem_cons.mp hq with rfl | hqR
+          · left
+            cases hG : ob[unslicedDim inp.outputSlice q.2]? with
+            | none => simp [hG] at hq2
+            | some iv0 => rw [hUpdateSome, hq1, beq_self_eq_true, Bool.true_or]
+          · right; exact ⟨q, hqR, hq1, hq2⟩
+    have hFoldPairs : ∀ (ps : List (FuncOutput × BoxExpr)) (de0 : List (Var × IntervalExpr)),
+        ((dimEnvLookup de0 v).isSome = true ∨
+          ∃ p ∈ ps, v ∈ p.1.dims ∧ ∀ dm < p.1.dims.length, (p.2[unslicedDim inp.outputSlice dm]?).isSome = true) →
+        (dimEnvLookup (ps.foldl (fun env (o', ob') =>
+          (o'.dims.zipIdx).foldl (fun env' (dv, dm) =>
+            match ob'[unslicedDim inp.outputSlice dm]? with
+            | some iv0 => updateDimEnv env' dv iv0
+            | none => env') env) de0) v).isSome = true := by
+      intro ps; induction ps with
+      | nil =>
+        intro de0 h
+        rcases h with h1 | ⟨_, hm, _⟩
+        · exact h1
+        · simp at hm
+      | cons p rest ih =>
+        intro de0 h
+        simp only [List.foldl_cons]
+        apply ih
+        rcases h with h1 | ⟨q, hq, hqv, hql⟩
+        · left; exact hFoldDims (p.1.dims.zipIdx) p.2 de0 (Or.inl h1)
+        · rcases List.mem_cons.mp hq with rfl | hqR
+          · left
+            obtain ⟨dm, hdm, hgdm⟩ := List.getElem_of_mem hqv
+            refine hFoldDims (q.1.dims.zipIdx) q.2 de0 (Or.inr ⟨(v, dm), ?_, rfl, hql dm hdm⟩)
+            have hlt : dm < q.1.dims.zipIdx.length := by simp [hdm]
+            have hMem := List.getElem_mem hlt
+            rwa [List.getElem_zipIdx, Nat.zero_add, hgdm] at hMem
+          · right; exact ⟨q, hqR, hqv, hql⟩
+    apply hFoldPairs (f.outputs.zip outBoxesA) []
+    right
+    have hjLt : j < outBoxesA.length := by have := (List.getElem?_eq_some_iff.mp ho).1; omega
+    refine ⟨(o, outBoxesA[j]), ?_, hv, fun dm hdm => ?_⟩
+    · have hjZ : j < (f.outputs.zip outBoxesA).length := by simp [hLenA]; omega
+      have hMem := List.getElem_mem hjZ
+      have hOE : f.outputs[j]'(by omega) = o := Option.some.inj (by rw [← List.getElem?_eq_getElem (by omega), ho])
+      rwa [List.getElem_zip, hOE] at hMem
+    · dsimp only
+      have hEvJ := (hEvA j outBoxesA[j] eobA (List.getElem?_eq_getElem hjLt) hEobA).1
+      have hLenJ := (evalPureBox_getElem?_ok hEvJ).1
+      have hLt := hUnslLt dm hdm
+      rw [List.getElem?_eq_getElem (by omega)]; rfl
+  -- Step 3: `intervalEmptyGuard dimEnv ib` always evaluates cleanly when `some cond`.
+  have hGuardEv : ∀ (ib : IntervalExpr) (cond : Expr),
+      intervalEmptyGuard dimEnv ib = some cond →
+      ∃ vc : Int, evalPureInt fnEnv curEnv cond = .ok vc ∧ isPureExpr cond = true := by
+    intro ib cond hG
+    unfold intervalEmptyGuard at hG
+    dsimp only at hG
+    set usedEmpty := dimEnv.filterMap fun (v, div) =>
+      if ((ib.min.map (exprUsesVarPred (· == v))).getD false ||
+          (ib.max.map (exprUsesVarPred (· == v))).getD false) then intervalIsEmptyExpr div else none
+    have hAllUsed : ∀ e ∈ usedEmpty, ∃ v : Int, evalPureInt fnEnv curEnv e = .ok v ∧ isPureExpr e = true := by
+      intro e he
+      obtain ⟨⟨w, div⟩, hMemD, hMap⟩ := List.mem_filterMap.mp he
+      dsimp only at hMap
+      split at hMap
+      · obtain ⟨lo, hi, hEvDiv, _⟩ := hDimEnvEv (w, div) hMemD
+        have hSafeDiv : IntervalSafe (fun _ => True) div :=
+          collectSymOutputDimEnv_safe hBoxesSafe (w, div) hMemD
+        unfold intervalIsEmptyExpr at hMap
+        cases hMin : div.min with
+        | none => rw [hMin] at hMap; simp at hMap
+        | some eLo =>
+          cases hMax : div.max with
+          | none => rw [hMin, hMax] at hMap; simp at hMap
+          | some eHi =>
+            rw [hMin, hMax] at hMap
+            simp only [Option.some.injEq] at hMap; subst e
+            obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff fnEnv curEnv div (some lo) (some hi)).mp hEvDiv
+            rw [hMin] at hLo; rw [hMax] at hHi
+            have hpLo := (hSafeDiv.1 eLo hMin).1
+            have hpHi := (hSafeDiv.2 eHi hMax).1
+            exact ⟨ofBool (decide (hi < lo)), evalPureInt_binOp (op := .lt) hpLo hHi hLo,
+              by simp [Expr.lt, isPureExpr, hpLo, hpHi]⟩
+      · simp at hMap
+    cases hUE : usedEmpty with
+    | nil => simp [hUE] at hG
+    | cons c0 cs =>
+      simp only [hUE, Option.some.injEq] at hG; subst cond
+      have hFoldOr : ∀ (es : List Expr) (acc : Expr),
+          (∃ v : Int, evalPureInt fnEnv curEnv acc = .ok v ∧ isPureExpr acc = true) →
+          (∀ e ∈ es, ∃ v : Int, evalPureInt fnEnv curEnv e = .ok v ∧ isPureExpr e = true) →
+          ∃ v : Int, evalPureInt fnEnv curEnv (es.foldl Expr.or acc) = .ok v ∧
+            isPureExpr (es.foldl Expr.or acc) = true := by
+        intro es; induction es with
+        | nil => intro acc h _; exact h
+        | cons e0 er ih =>
+          intro acc ⟨va, ha, hpa⟩ hall
+          obtain ⟨ve, he, hpe⟩ := hall e0 List.mem_cons_self
+          exact ih (Expr.or acc e0)
+            ⟨_, evalPureInt_binOp (op := .or) hpe ha he, by simp [Expr.or, isPureExpr, hpa, hpe]⟩
+            (fun x hx => hall x (List.mem_cons_of_mem _ hx))
+      obtain ⟨v0, hv0, hp0⟩ := hAllUsed c0 (hUE ▸ List.mem_cons_self)
+      exact hFoldOr cs c0 ⟨v0, hv0, hp0⟩ (fun x hx => hAllUsed x (hUE ▸ List.mem_cons_of_mem _ hx))
+  -- Step 4: unpack `iv = boundsOfIntervalWithCrop dimEnv ib crop?` and prove `∃ oiOrig, evalPureInterval fnEnv curEnv iv = .ok oiOrig`.
+  have hdB : d < inp.bounds.length := by
+    have := (List.getElem?_eq_some_iff.mp hComp).1; simpa [computeInputBounds] using this
+  have hIvEq : iv = boundsOfIntervalWithCrop dimEnv inp.bounds[d] inp.inputCrop[d]? := by
+    have hG : (computeInputBounds f inp outBoxesA)[d]? =
+        some (boundsOfIntervalWithCrop dimEnv inp.bounds[d] inp.inputCrop[d]?) := by
+      unfold computeInputBounds
+      simp only [List.getElem?_map, List.getElem?_zipIdx, List.getElem?_eq_getElem hdB,
+        Nat.zero_add, Option.map_some]
+      rfl
+    exact Option.some.inj (hComp.symm.trans hG)
+  set ib := inp.bounds[d]
+  set crop? := inp.inputCrop[d]?
+  have hReqD : ∃ reqIv, reqBox[d]? = some reqIv ∧
+      evalPureInterval fnEnv (bindOutputCoords curEnv o.dims (dropSlicedCoords inp.outputSlice c)) ib = .ok reqIv :=
+    (evalPureBox_getElem?_ok hReq).2 d ib (List.getElem?_eq_getElem hdB)
+  obtain ⟨reqIv, hGetReq, hEvReq⟩ := hReqD
+  have hRawSel : ∀ (e : Expr) (val : Int),
+      exprHasNoBufField e = true →
+      evalPureInt fnEnv (bindOutputCoords curEnv o.dims (dropSlicedCoords inp.outputSlice c)) e = .ok val →
+      (∀ c1 t1 f1, (rawBoundsOfExpr (dimEnvLookup dimEnv) e).min = some (.select c1 t1 f1) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c1 t1 f1) = .ok w) ∧
+      (∀ c2 t2 f2, (rawBoundsOfExpr (dimEnvLookup dimEnv) e).max = some (.select c2 t2 f2) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c2 t2 f2) = .ok w) := by
+    intro e val hnb hEvE
+    unfold rawBoundsOfExpr
+    split
+    · rename_i hNoUse
+      have hAgE : ∀ w, exprMentionsVar w e = true →
+          bindOutputCoords curEnv o.dims (dropSlicedCoords inp.outputSlice c) w = curEnv w := by
+        intro w hwm
+        have hNotInO : w ∉ o.dims := by
+          intro hwO
+          have hSome := hODimInEnv w hwO
+          have hUses : exprUsesVarPred (fun v => (dimEnvLookup dimEnv v).isSome) e = true :=
+            exprMentionsVar_imp_usesVarPred hSome e hnb hwm
+          simp [hUses] at hNoUse
+        exact bindOutputCoords_not_mem curEnv o.dims _ hNotInO
+      have hEvCurE : evalPureInt fnEnv curEnv e = .ok val := by
+        unfold evalPureInt at hEvE ⊢
+        rw [← evalPureExpr_agreeOn fnEnv e hAgE]; exact hEvE
+      exact ⟨fun _ _ _ hEq => by simp only [Option.some.injEq] at hEq; subst hEq; exact ⟨val, hEvCurE⟩,
+             fun _ _ _ hEq => by simp only [Option.some.injEq] at hEq; subst hEq; exact ⟨val, hEvCurE⟩⟩
+    · cases e with
+      | var v =>
+        cases hLk : dimEnvLookup dimEnv v with
+        | none =>
+          constructor <;> (intro _ _ _ hEq; simp [hLk] at hEq)
+        | some div =>
+          have hMem : (v, div) ∈ dimEnv := by
+            unfold dimEnvLookup at hLk
+            cases hf0 : dimEnv.find? (fun p => p.1 == v) with
+            | none => simp [hf0] at hLk
+            | some p =>
+              simp only [hf0, Option.map_some, Option.some.injEq] at hLk
+              have hP1 : p.1 = v := beq_iff_eq.mp (List.find?_some (p := fun q : Var × IntervalExpr => q.1 == v) hf0)
+              have hEqP : p = (v, div) := Prod.ext hP1 hLk
+              exact hEqP ▸ List.mem_of_find?_eq_some hf0
+          obtain ⟨lo, hi, hEvDiv, _⟩ := hDimEnvEv (v, div) hMem
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff fnEnv curEnv div (some lo) (some hi)).mp hEvDiv
+          constructor
+          · intro c1 t1 f1 hEq; simp only [hLk] at hEq; rw [hEq] at hLo; exact ⟨lo, hLo⟩
+          · intro c2 t2 f2 hEq; simp only [hLk] at hEq; rw [hEq] at hHi; exact ⟨hi, hHi⟩
+      | const _ | bufField _ _ | constBuf _ | letE _ _ | not _ | call _ _ =>
+        constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+      | select _ t f =>
+        constructor
+        · intro _ _ _ hEq; simp only [IntervalExpr.union] at hEq
+          split at hEq <;> simp [Expr.min] at hEq
+        · intro _ _ _ hEq; simp only [IntervalExpr.union] at hEq
+          split at hEq <;> simp [Expr.max] at hEq
+      | intrinsic fn args =>
+        cases fn with
+        | abs =>
+          cases args with
+          | nil => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+          | cons a0 ar =>
+            cases a0 with
+            | none => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+            | some a =>
+              cases ar with
+              | cons _ _ => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+              | nil =>
+                constructor
+                · intro _ _ _ hEq; dsimp only at hEq; split at hEq <;> simp at hEq
+                · intro _ _ _ hEq; dsimp only at hEq; split at hEq <;> simp [Expr.max] at hEq
+        | _ => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+      | binOp op a b =>
+        cases op with
+        | add =>
+          constructor
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).min <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).min <;> simp [h1, h2, Expr.add] at hEq
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).max <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).max <;> simp [h1, h2, Expr.add] at hEq
+        | sub =>
+          constructor
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).min <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).max <;> simp [h1, h2, Expr.sub] at hEq
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).max <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).min <;> simp [h1, h2, Expr.sub] at hEq
+        | min =>
+          constructor
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).min <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).min <;> simp [h1, h2, Expr.min] at hEq
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).max <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).max <;> simp [h1, h2, Expr.min] at hEq
+        | max =>
+          constructor
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).min <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).min <;> simp [h1, h2, Expr.max] at hEq
+          · intro _ _ _ hEq; dsimp only at hEq
+            cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).max <;>
+            cases h2 : (rawBoundsOfExpr (dimEnvLookup dimEnv) b).max <;> simp [h1, h2, Expr.max] at hEq
+        | mul =>
+          constructor
+          · intro _ _ _ hEq; dsimp only at hEq; split at hEq <;> simp [IntervalExpr.all, Expr.min] at hEq
+          · intro _ _ _ hEq; dsimp only at hEq; split at hEq <;> simp [IntervalExpr.all, Expr.max] at hEq
+        | div =>
+          cases b with
+          | const c0 =>
+            constructor
+            · intro _ _ _ hEq; dsimp only at hEq; split at hEq
+              · cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).min <;> simp [h1, Expr.div] at hEq
+              · simp [IntervalExpr.all] at hEq
+            · intro _ _ _ hEq; dsimp only at hEq; split at hEq
+              · cases h1 : (rawBoundsOfExpr (dimEnvLookup dimEnv) a).max <;> simp [h1, Expr.div] at hEq
+              · simp [IntervalExpr.all] at hEq
+          | _ => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+        | mod =>
+          cases b with
+          | const c0 =>
+            constructor <;> (intro _ _ _ hEq; dsimp only at hEq; split at hEq <;> simp [IntervalExpr.all] at hEq)
+          | _ => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+        | _ => constructor <;> (intro _ _ _ hEq; simp [IntervalExpr.all] at hEq)
+  set raw : IntervalExpr :=
+    ⟨ib.min.bind fun e => (rawBoundsOfExpr (dimEnvLookup dimEnv) e).min,
+     ib.max.bind fun e => (rawBoundsOfExpr (dimEnvLookup dimEnv) e).max⟩
+  set cropped := cropRawInterval raw crop?
+  have hCroppedSel :
+      (∀ c1 t1 f1, cropped.min = some (.select c1 t1 f1) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c1 t1 f1) = .ok w) ∧
+      (∀ c2 t2 f2, cropped.max = some (.select c2 t2 f2) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c2 t2 f2) = .ok w) := by
+    have hRawMinSel : ∀ c1 t1 f1, raw.min = some (.select c1 t1 f1) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c1 t1 f1) = .ok w := by
+      intro c1 t1 f1 hEq
+      cases hIbMin : ib.min with
+      | none => simp [raw, hIbMin] at hEq
+      | some e =>
+        simp only [raw, hIbMin, Option.bind_some] at hEq
+        obtain ⟨hLo, _⟩ := (evalPureInterval_iff fnEnv _ ib reqIv.1 reqIv.2).mp hEvReq
+        rw [hIbMin] at hLo
+        have hnbE := ((hBSafe ib (List.getElem_mem hdB)).1 e hIbMin).2
+        cases hR1 : reqIv.1 with
+        | none => simp [hR1, OptEndpointEval] at hLo
+        | some v1 => rw [hR1] at hLo; exact (hRawSel e v1 hnbE hLo).1 c1 t1 f1 hEq
+    have hRawMaxSel : ∀ c2 t2 f2, raw.max = some (.select c2 t2 f2) →
+        ∃ w : Int, evalPureInt fnEnv curEnv (.select c2 t2 f2) = .ok w := by
+      intro c2 t2 f2 hEq
+      cases hIbMax : ib.max with
+      | none => simp [raw, hIbMax] at hEq
+      | some e =>
+        simp only [raw, hIbMax, Option.bind_some] at hEq
+        obtain ⟨_, hHi⟩ := (evalPureInterval_iff fnEnv _ ib reqIv.1 reqIv.2).mp hEvReq
+        rw [hIbMax] at hHi
+        have hnbE := ((hBSafe ib (List.getElem_mem hdB)).2 e hIbMax).2
+        cases hR2 : reqIv.2 with
+        | none => simp [hR2, OptEndpointEval] at hHi
+        | some v2 => rw [hR2] at hHi; exact (hRawSel e v2 hnbE hHi).2 c2 t2 f2 hEq
+    dsimp only [cropped, cropRawInterval]
+    cases hCr : crop? with
+    | none => exact ⟨hRawMinSel, hRawMaxSel⟩
+    | some ic =>
+      by_cases hNT : (ic.min.isSome || ic.max.isSome) = true
+      · simp only [hNT, ↓reduceIte]
+        obtain ⟨oiC, _, hEvIc⟩ := (evalPureBox_getElem?_ok hCrop).2 d ic hCr
+        obtain ⟨hCLo, hCHi⟩ := (evalPureInterval_iff fnEnv curEnv ic oiC.1 oiC.2).mp hEvIc
+        constructor
+        · intro c1 t1 f1 hEq
+          simp only [IntervalExpr.intersect] at hEq
+          cases hrm : raw.min with
+          | none =>
+            cases him : ic.min with
+            | none => rw [hrm, him] at hEq; simp at hEq
+            | some e =>
+              rw [hrm, him] at hEq; simp only [Option.some.injEq] at hEq; subst e
+              rw [him] at hCLo
+              cases h1 : oiC.1 with | none => simp [h1, OptEndpointEval] at hCLo | some v => rw [h1] at hCLo; exact ⟨v, hCLo⟩
+          | some e1 =>
+            cases him : ic.min with
+            | none => rw [hrm, him] at hEq; simp only [Option.some.injEq] at hEq; subst e1; exact hRawMinSel c1 t1 f1 hrm
+            | some e2 => rw [hrm, him] at hEq; simp [Expr.max] at hEq
+        · intro c2 t2 f2 hEq
+          simp only [IntervalExpr.intersect] at hEq
+          cases hrm : raw.max with
+          | none =>
+            cases him : ic.max with
+            | none => rw [hrm, him] at hEq; simp at hEq
+            | some e =>
+              rw [hrm, him] at hEq; simp only [Option.some.injEq] at hEq; subst e
+              rw [him] at hCHi
+              cases h2 : oiC.2 with | none => simp [h2, OptEndpointEval] at hCHi | some v => rw [h2] at hCHi; exact ⟨v, hCHi⟩
+          | some e1 =>
+            cases him : ic.max with
+            | none => rw [hrm, him] at hEq; simp only [Option.some.injEq] at hEq; subst e1; exact hRawMaxSel c2 t2 f2 hrm
+            | some e2 => rw [hrm, him] at hEq; simp [Expr.min] at hEq
+      · simp only [hNT]; exact ⟨hRawMinSel, hRawMaxSel⟩
+  have hEvOrig : ∃ oiOrig, evalPureInterval fnEnv curEnv iv = .ok oiOrig := by
+    have hGuardLift : ∀ (cond : Expr) (oiC : Option Int × Option Int),
+        intervalEmptyGuard dimEnv ib = some cond →
+        evalPureInterval fnEnv curEnv cropped = .ok oiC →
+        ∃ oiOrig, evalPureInterval fnEnv curEnv (guardIntervalByEmpty cond cropped) = .ok oiOrig := by
+      intro cond oiC hG hEvC
+      obtain ⟨vc, hVc, hCondPure⟩ := hGuardEv ib cond hG
+      unfold guardIntervalByEmpty
+      cases hCm : cropped.min with
+      | none => exact ⟨oiC, hEvC⟩
+      | some lo =>
+        cases hCM : cropped.max with
+        | none => exact ⟨oiC, hEvC⟩
+        | some hi =>
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff fnEnv curEnv cropped oiC.1 oiC.2).mp hEvC
+          rw [hCm] at hLo; rw [hCM] at hHi
+          cases h1 : oiC.1 with | none => simp [h1, OptEndpointEval] at hLo | some vLo =>
+          cases h2 : oiC.2 with | none => simp [h2, OptEndpointEval] at hHi | some vHi =>
+          rw [h1] at hLo; rw [h2] at hHi
+          have hCondExpr : evalPureExpr fnEnv curEnv cond = .ok (.int vc) := by
+            unfold evalPureInt at hVc
+            cases h0 : evalPureExpr fnEnv curEnv cond with
+            | error _ => simp [h0, bind, Except.bind] at hVc
+            | ok rv => cases rv with | int n => simp [h0, bind, Except.bind] at hVc; rw [hVc] | _ => simp [h0, bind, Except.bind] at hVc
+          have hCondEv : evalExpr fnEnv (fun _ => false) curEnv {} cond = .ok (.int vc, {}) :=
+            evalExpr_of_evalPureExpr hCondPure hCondExpr
+          have hSelOk : ∀ (tVal : Int) (fExpr : Expr) (fVal : Int),
+              evalPureInt fnEnv curEnv fExpr = .ok fVal →
+              ∃ w, evalPureInt fnEnv curEnv (.select cond (.const tVal) fExpr) = .ok w := by
+            intro tVal fExpr fVal hF
+            have hSelStep :
+                evalExpr fnEnv (fun _ => false) curEnv {} (.select cond (.const tVal) fExpr) =
+                  if (RuntimeVal.int vc).isTruthy then
+                    evalExpr fnEnv (fun _ => false) curEnv {} (.const tVal)
+                  else
+                    evalExpr fnEnv (fun _ => false) curEnv {} fExpr := by
+              simp [evalExpr, bind, Except.bind, hCondEv]
+            unfold evalPureInt evalPureExpr
+            rw [hSelStep]
+            split
+            · exact ⟨tVal, by simp [evalExpr, Except.map, bind, Except.bind]⟩
+            · exact ⟨fVal, hF⟩
+          obtain ⟨w1, hw1⟩ := hSelOk 1 lo vLo hLo
+          obtain ⟨w2, hw2⟩ := hSelOk 0 hi vHi hHi
+          exact ⟨(some w1, some w2), (evalPureInterval_iff ..).mpr ⟨hw1, hw2⟩⟩
+    cases hmC : stripEmptyGuardMatch cropped with
+    | some s =>
+      have hEvC : ∃ oiC, evalPureInterval fnEnv curEnv cropped = .ok oiC := by
+        cases s with
+        | inl p =>
+          rcases p with ⟨c0, lo0, hi0⟩
+          have hEq := stripEmptyGuardMatch_spec.1 c0 lo0 hi0 hmC
+          obtain ⟨w1, hw1⟩ := hCroppedSel.1 c0 (.const 1) lo0 (by rw [hEq])
+          obtain ⟨w2, hw2⟩ := hCroppedSel.2 c0 (.const 0) hi0 (by rw [hEq])
+          exact ⟨(some w1, some w2), by rw [hEq]; exact (evalPureInterval_iff ..).mpr ⟨hw1, hw2⟩⟩
+        | inr p =>
+          rcases p with ⟨la, ha, lb, hb⟩
+          have hEq := stripEmptyGuardMatch_spec.2 la ha lb hb hmC
+          simp only [emptyAwareIntervalUnion] at hEq
+          obtain ⟨w1, hw1⟩ := hCroppedSel.1 _ _ _ (by rw [hEq])
+          obtain ⟨w2, hw2⟩ := hCroppedSel.2 _ _ _ (by rw [hEq])
+          exact ⟨(some w1, some w2), by rw [hEq]; exact (evalPureInterval_iff ..).mpr ⟨hw1, hw2⟩⟩
+      obtain ⟨oiC, hEvC⟩ := hEvC
+      rw [hIvEq]; unfold boundsOfIntervalWithCrop; dsimp only
+      cases hG : intervalEmptyGuard dimEnv ib with
+      | none => exact ⟨oiC, hEvC⟩
+      | some cond => exact hGuardLift cond oiC hG hEvC
+    | none =>
+      have hStripCrop : ∀ m, stripEmptyGuardReqAux m cropped = cropped := by
+        intro m; cases m with | zero => rfl | succ m' => simp [stripEmptyGuardReqAux, hmC]
+      rw [hIvEq] at hEvSub ⊢
+      unfold boundsOfIntervalWithCrop at hEvSub ⊢; dsimp only at hEvSub ⊢
+      cases hG : intervalEmptyGuard dimEnv ib with
+      | none =>
+        simp only [hG] at hEvSub ⊢
+        rw [hStripCrop k] at hEvSub; exact ⟨oiSub, hEvSub⟩
+      | some cond =>
+        simp only [hG] at hEvSub ⊢
+        cases k with
+        | zero => exact ⟨oiSub, hEvSub⟩
+        | succ k' =>
+          cases hCm : cropped.min with
+          | none =>
+            have hGEq : guardIntervalByEmpty cond cropped = cropped := by simp [guardIntervalByEmpty, hCm]
+            rw [hGEq] at hEvSub ⊢; rw [hStripCrop (k' + 1)] at hEvSub; exact ⟨oiSub, hEvSub⟩
+          | some lo =>
+            cases hCM : cropped.max with
+            | none =>
+              have hGEq : guardIntervalByEmpty cond cropped = cropped := by simp [guardIntervalByEmpty, hCm, hCM]
+              rw [hGEq] at hEvSub ⊢; rw [hStripCrop (k' + 1)] at hEvSub; exact ⟨oiSub, hEvSub⟩
+            | some hi =>
+              have hGEq : guardIntervalByEmpty cond cropped =
+                  ⟨some (.select cond (.const 1) lo), some (.select cond (.const 0) hi)⟩ := by
+                simp [guardIntervalByEmpty, hCm, hCM]
+              rw [hGEq] at hEvSub
+              have hMatchG : stripEmptyGuardMatch ⟨some (.select cond (.const 1) lo), some (.select cond (.const 0) hi)⟩ =
+                  some (.inl (cond, lo, hi)) := by
+                simp [stripEmptyGuardMatch, matchGuardEmpty?, exprBeq_refl]
+              unfold stripEmptyGuardReqAux at hEvSub
+              rw [hMatchG] at hEvSub; dsimp only at hEvSub
+              have hCropEq : (⟨some lo, some hi⟩ : IntervalExpr) = cropped := by
+                cases hC : cropped with | mk cmin cmax => simp [hC] at hCm hCM; simp [hCm, hCM]
+              rw [hCropEq, hStripCrop k'] at hEvSub
+              exact hGuardLift cond oiSub hG hEvSub
+  obtain ⟨oiOrig, hEvOrig⟩ := hEvOrig
+  -- Step 5: apply `computeInputBounds_dim_sound` + `stripEmptyGuardReqAux_superset`!
+  have hContOrig : OptIntervalContains oiOrig (cSrc.getD d 0) :=
+    computeInputBounds_dim_sound hLenA hLenEA hBoxesSafe hEvA hBSafe hICSafe
+      ho hEobA hDimsNd hDimsHomog hUnslLt hcA (List.getElem?_eq_getElem hdB) hComp hEvReq
+      (fun ic hic _ => by
+        obtain ⟨oiC, hGetC, hEvC⟩ := (evalPureBox_getElem?_ok hCrop).2 d ic hic
+        exact ⟨oiC, hEvC, hcCrop d oiC.1 oiC.2 hGetC⟩)
+      (hcReq d reqIv.1 reqIv.2 hGetReq) hEvOrig
+  have hIvSafe : IntervalSafe (fun _ => True) iv := by
+    have hAllSafe := computeInputBounds_safe (f := f) (inp := inp) (okVar := fun _ => True) hBoxesSafe
+      (fun iv' hiv' =>
+        ⟨fun e he => let h := (hBSafe iv' hiv').1 e he; ⟨h.1, h.2, fun _ _ _ => trivial⟩,
+         fun e he => let h := (hBSafe iv' hiv').2 e he; ⟨h.1, h.2, fun _ _ _ => trivial⟩⟩)
+      hICSafe
+    exact hAllSafe iv (List.mem_of_getElem? hComp)
+  exact optIntervalSubset_contains (stripEmptyGuardReqAux_superset k iv hIvSafe oiOrig oiSub hEvOrig hEvSub) hContOrig
+
 /-- Core soundness bridge for internal inputs: if `sf` runs at scope `r` with output coord `c`
-    in `eOutBoxesR[j]`, and `cSrc` lies in `sinp`'s required input box (and `sinp.inputCrop`),
-    then for EVERY ancestor `r_anc` of `r` with `Ancestor r_anc (computeAt prod.id)` (where `prod`
-    produces `sinp.orig.buffer`), `cSrc` lies in `scopeBoundsAt r_anc sinp.orig.buffer`! -/
-theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {curEnv : Env}
-    {sf : SanitizedFunc} (hsf : sf ∈ ap.sanFuncs)
+    in `eOutBoxesR[j]` (`fp.curBoundsAt r`), and `cSrc` lies in `sinp`'s required input box (and
+    `sinp.inputCrop`), then for EVERY ancestor `r_anc` of `r` with `Ancestor r_anc (computeAt prod.id)`
+    (where `prod` produces `sinp.orig.buffer`), `cSrc` lies in `fp.rawBoundsAt r_anc sinp.orig.buffer`! -/
+theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
+    {sf : SanitizedFunc} (hsf : sf ∈ fp.base.sanFuncs)
     {r : LoopRef} (hr : r < spec.loops.size)
-    (hSfAnc : spec.loops.Ancestor r (ap.resolved.computeAt sf.orig.id))
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp)
+    (hSfAnc : spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id))
+    (hFInt : FoldIntEnv fp r curEnv)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
     {outBoxesR : List BoxExpr} {eOutBoxesR : List (List (Option Int × Option Int))}
-    (hOBR : sf.orig.outputs.mapM (fun o => ap.scopeBoundsAt r o.buffer) = some outBoxesR)
+    (hOBR : sf.orig.outputs.mapM (fun o => fp.curBoundsAt r o.buffer) = some outBoxesR)
     (hLenER : eOutBoxesR.length = outBoxesR.length)
     (hEvR : ∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
       outBoxesR[k]? = some ob → eOutBoxesR[k]? = some eob → evalPureBox fnEnv curEnv ob = .ok eob)
@@ -4595,10 +5735,11 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
     (hCrop : evalPureBox fnEnv curEnv sinp.inputCrop = .ok cropBox)
     {cSrc : Coord} (hcReq : MathBuf.CoordInOptBox reqBox cSrc) (hcCrop : MathBuf.CoordInOptBox cropBox cSrc) :
     ∀ r_anc, spec.loops.Ancestor r_anc r →
-      spec.loops.Ancestor r_anc (ap.resolved.computeAt prod.id) →
-      ∀ inBox eIn, ap.scopeBoundsAt r_anc inBuf.sym = some inBox →
+      spec.loops.Ancestor r_anc (fp.base.resolved.computeAt prod.id) →
+      ∀ inBox eIn, fp.rawBoundsAt r_anc inBuf.sym = some inBox →
         evalPureBox fnEnv curEnv inBox = .ok eIn →
         MathBuf.CoordInOptBox eIn cSrc := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   have hfMem := (ha.sanFuncs_props sf hsf).1
   have hInBufMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfin
@@ -4609,9 +5750,9 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
       (by rw [List.getElem?_eq_getElem hk, hgk]) (List.getElem?_eq_getElem hkO)).1
     rw [hInBufMem.2, hOrigK]
     exact hv.outputs_sinks sf.orig hfMem _ (List.getElem_mem hkO)
-  have hRawAtAnc : ∀ a, spec.loops.Ancestor a r →
+  have hStripAtAnc : ∀ a, spec.loops.Ancestor a r →
       ∀ (outBoxesA : List BoxExpr) (eOutBoxesA : List (List (Option Int × Option Int))),
-        sf.orig.outputs.mapM (fun o' => ap.scopeBoundsAt a o'.buffer) = some outBoxesA →
+        sf.orig.outputs.mapM (fun o' => fp.curBoundsAt a o'.buffer) = some outBoxesA →
         outBoxesA.length = sf.orig.outputs.length →
         eOutBoxesA.length = outBoxesA.length →
         (∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
@@ -4620,9 +5761,11 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
         (∀ (k : Nat) (e1 e2 : List (Option Int × Option Int)),
           eOutBoxesR[k]? = some e1 → eOutBoxesA[k]? = some e2 →
           ∀ x : Coord, MathBuf.CoordInOptBox e1 x → MathBuf.CoordInOptBox e2 x) →
-        ∀ eRaw, evalPureBox fnEnv curEnv (computeInputBounds sf.toFunc sinp.toFuncInput outBoxesA) = .ok eRaw →
-          MathBuf.CoordInOptBox eRaw cSrc := by
-    intro a hAncA outBoxesA eOutBoxesA hOBA hLenA hLenEA hEvA hSubA eRaw hEvRaw
+        ∀ (d : Nat) (iv : IntervalExpr) (m : Nat) (oiSub : Option Int × Option Int),
+          (computeInputBounds sf.toFunc sinp.toFuncInput outBoxesA)[d]? = some iv →
+          evalPureInterval fnEnv curEnv (stripEmptyGuardReqAux m iv) = .ok oiSub →
+          OptIntervalContains oiSub (cSrc.getD d 0) := by
+    intro a hAncA outBoxesA eOutBoxesA hOBA hLenA hLenEA hEvA hSubA d iv m oiSub hComp hEvSub
     have haLt : a < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hr hAncA
     obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hsinp
     have hkO : k < sf.orig.inputs.length := by have := (ha.sanFuncs_props sf hsf).2.1; omega
@@ -4634,64 +5777,50 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
     have hjLt : j < eOutBoxesA.length := by have := (List.getElem?_eq_some_iff.mp ho).1; omega
     set eobA := eOutBoxesA[j]
     have hcA : MathBuf.CoordInOptBox eobA c := hSubA j eobR eobA heobR (List.getElem?_eq_getElem hjLt) c hc
+    have hMapGetAux : ∀ {α β : Type} {g : α → Option β} {xs : List α} {ys : List β},
+        xs.mapM g = some ys → ∀ (idx : Nat) (x : α) (y : β), xs[idx]? = some x → ys[idx]? = some y → g x = some y := by
+      intro α β g xs; induction xs with
+      | nil => intro ys _ _ _ _ h; simp at h
+      | cons x xr ih =>
+        intro ys h idx x0 y0 hx0 hy0
+        simp only [List.mapM_cons, bind, Option.bind, pure] at h
+        cases hx : g x with | none => simp [hx] at h | some y =>
+        simp only [hx] at h
+        cases hxr : xr.mapM g with | none => simp [hxr] at h | some yr =>
+        simp only [hxr, Option.some.injEq] at h; subst h
+        cases idx with
+        | zero => simp at hx0 hy0; subst hx0; subst hy0; exact hx
+        | succ idx' => exact ih hxr idx' x0 y0 (by simpa using hx0) (by simpa using hy0)
     have hBoxesSafe : ∀ ob ∈ outBoxesA, BoxSafe (fun _ => True) ob := by
       intro ob hob
-      obtain ⟨m, hm, hgm⟩ := List.getElem_of_mem hob
-      have hmO : m < sf.orig.outputs.length := by omega
-      obtain ⟨bm, hfbm, _⟩ := hv.funcs_outputs_valid sf.orig hfMem _ (List.getElem_mem hmO)
+      obtain ⟨idx, hidx, hgidx⟩ := List.getElem_of_mem hob
+      have hidxO : idx < sf.orig.outputs.length := by omega
+      obtain ⟨bm, hfbm, _⟩ := hv.funcs_outputs_valid sf.orig hfMem _ (List.getElem_mem hidxO)
       have hbmMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbm
-      obtain ⟨box', hbox', _, hSafe', _⟩ := ha.scopeBounds_complete a haLt bm hbmMem.1
-      have hAux : ∀ {α β : Type} {g : α → Option β} {xs : List α} {ys : List β},
-          xs.mapM g = some ys → ∀ (idx : Nat) (x : α) (y : β), xs[idx]? = some x → ys[idx]? = some y → g x = some y := by
-        intro α β g xs; induction xs with
-        | nil => intro ys _ _ _ _ h; simp at h
-        | cons x xr ih =>
-          intro ys h idx x0 y0 hx0 hy0
-          simp only [List.mapM_cons, bind, Option.bind, pure] at h
-          cases hx : g x with | none => simp [hx] at h | some y =>
-          simp only [hx] at h
-          cases hxr : xr.mapM g with | none => simp [hxr] at h | some yr =>
-          simp only [hxr, Option.some.injEq] at h; subst h
-          cases idx with
-          | zero => simp at hx0 hy0; subst hx0; subst hy0; exact hx
-          | succ idx' => exact ih hxr idx' x0 y0 (by simpa using hx0) (by simpa using hy0)
-      have hMapGet := hAux hOBA m _ ob (List.getElem?_eq_getElem hmO) (by rw [List.getElem?_eq_getElem hm, hgm])
+      obtain ⟨_, box', _, hbox', _, _, _, hSafe', _⟩ := hf.bounds_complete a haLt bm hbmMem.1
+      have hMapGet := hMapGetAux hOBA idx _ ob (List.getElem?_eq_getElem hidxO) (by rw [List.getElem?_eq_getElem hidx, hgidx])
       rw [hbmMem.2, hMapGet, Option.some.injEq] at hbox'; subst box'
-      exact boxSafe_true_of_scope hSafe'
+      exact boxSafe_true_of_foldScope hSafe'
     have hEobALen : eobA.length = bo.dims.length := by
-      obtain ⟨ob', hOb', hLenOb', _, _⟩ := ha.scopeBounds_complete a haLt bo hboMem.1
-      have hAux : ∀ {α β : Type} {g : α → Option β} {xs : List α} {ys : List β},
-          xs.mapM g = some ys → ∀ (idx : Nat) (x : α) (y : β), xs[idx]? = some x → ys[idx]? = some y → g x = some y := by
-        intro α β g xs; induction xs with
-        | nil => intro ys _ _ _ _ h; simp at h
-        | cons x xr ih =>
-          intro ys h idx x0 y0 hx0 hy0
-          simp only [List.mapM_cons, bind, Option.bind, pure] at h
-          cases hx : g x with | none => simp [hx] at h | some y =>
-          simp only [hx] at h
-          cases hxr : xr.mapM g with | none => simp [hxr] at h | some yr =>
-          simp only [hxr, Option.some.injEq] at h; subst h
-          cases idx with
-          | zero => simp at hx0 hy0; subst hx0; subst hy0; exact hx
-          | succ idx' => exact ih hxr idx' x0 y0 (by simpa using hx0) (by simpa using hy0)
-      have hMapGet := hAux hOBA j o _ ho (List.getElem?_eq_getElem (by omega))
+      obtain ⟨_, ob', _, hOb', _, hLenOb', _, _, _⟩ := hf.bounds_complete a haLt bo hboMem.1
+      have hMapGet := hMapGetAux hOBA j o _ ho (List.getElem?_eq_getElem (by omega))
       have hObEq : ob' = outBoxesA[j]'(by omega) := Option.some.inj (hOb'.symm.trans (hboMem.2 ▸ hMapGet))
       rw [hObEq] at hLenOb'
       have hEvJ := (hEvA j _ eobA (List.getElem?_eq_getElem (by omega)) (List.getElem?_eq_getElem hjLt)).1
       have hL := (evalPureBox_getElem?_ok hEvJ).1; omega
-    have hUnslEq : ∀ d, unslicedDim sinp.outputSlice d = unslicedDim sinp.orig.outputSlice d :=
+    have hUnslEq : ∀ d', unslicedDim sinp.outputSlice d' = unslicedDim sinp.orig.outputSlice d' :=
       unslicedDim_eq_of_isSome_eq (by rw [hOrigK]; exact hLenOS) (fun idx => by rw [hOrigK]; exact hSlShape idx)
-    exact computeInputBounds_sound (f := sf.toFunc) (inp := sinp.toFuncInput)
+    exact stripEmptyGuardReqAux_computeInputBounds_contains (f := sf.toFunc) (inp := sinp.toFuncInput)
       hLenA hLenEA hBoxesSafe hEvA
-      (fun iv hiv => ⟨fun e he => let h := (hBSafe iv hiv).1 e he; ⟨h.1, h.2.1⟩,
-                      fun e he => let h := (hBSafe iv hiv).2 e he; ⟨h.1, h.2.1⟩⟩)
+      (fun iv' hiv' => ⟨fun e he => let h := (hBSafe iv' hiv').1 e he; ⟨h.1, h.2.1⟩,
+                        fun e he => let h := (hBSafe iv' hiv').2 e he; ⟨h.1, h.2.1⟩⟩)
       (boxSafe_true_of_scope hICSafe)
       ho (List.getElem?_eq_getElem hjLt) hDimsNd
       (fun o' ho' v hv' => hv.funcs_dims_homog sf.orig hfMem o (List.mem_of_getElem? ho) o' ho' v hv')
-      (fun d hd => by
-        rw [SanitizedFuncInput.toFuncInput, hUnslEq d, hEobALen]
-        exact (hInOutValid sinp.orig (hOrigK ▸ List.getElem_mem hkO)).2.2 d hd)
-      hcA hReq hCrop hEvRaw hcReq hcCrop
+      (fun d' hd' => by
+        rw [SanitizedFuncInput.toFuncInput, hUnslEq d', hEobALen]
+        exact (hInOutValid sinp.orig (hOrigK ▸ List.getElem_mem hkO)).2.2 d' hd')
+      hcA hReq hCrop hcReq hcCrop hComp hEvSub
   intro r_anc
   induction r_anc using Nat.strong_induction_on with
   | ind r_anc ih =>
@@ -4699,10 +5828,19 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
     by_cases hr0 : r_anc = 0
     · subst r_anc
       obtain ⟨outBoxes0, eOutBoxes0, hOB0, hLen0, hLenE0, hEv0, hSub0⟩ :=
-        evalOutBoxes_to_anc ha hsf hr hAncR hAncLV hOBR hLenER hEvR
+        evalOutBoxes_to_anc hf hsf hr hAncR hFInt hAncLV hOBR hLenER hEvR
       have hCov0 := ((ha.rootBounds_covers_inputs sf hsf outBoxes0 hOB0).1 sinp hsinp inBuf hfin).1 hni hnc
       obtain ⟨eRaw0, hEvRaw0, hSubRaw0⟩ := hCov0.2.2 inBox hInBox fnEnv curEnv eIn hEvIn
-      exact hSubRaw0 cSrc (hRawAtAnc 0 hAncR outBoxes0 eOutBoxes0 hOB0 hLen0 hLenE0 hEv0 hSub0 eRaw0 hEvRaw0)
+      apply hSubRaw0 cSrc
+      intro d lo? hi? hd
+      obtain ⟨_, hMapR⟩ := evalPureBox_getElem?_ok hEvRaw0
+      have hdLt : d < (computeInputBounds sf.toFunc sinp.toFuncInput outBoxes0).length := by
+        have := (List.getElem?_eq_some_iff.mp hd).1
+        have := (evalPureBox_getElem?_ok hEvRaw0).1; omega
+      obtain ⟨oi, hGetO, hEvIv⟩ := hMapR d _ (List.getElem?_eq_getElem hdLt)
+      rw [hd, Option.some.injEq] at hGetO; subst oi
+      exact hStripAtAnc 0 hAncR outBoxes0 eOutBoxes0 hOB0 hLen0 hLenE0 hEv0 hSub0 d _ 0 (lo?, hi?)
+        (List.getElem?_eq_getElem hdLt) hEvIv
     · have hr1 : 1 ≤ r_anc := Nat.pos_of_ne_zero hr0
       have hrALt : r_anc < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hr hAncR
       have hParLtA : spec.loops.parentOf r_anc < r_anc := LoopNest.parentOf_lt hv.tree_wf hr0 hrALt
@@ -4710,9 +5848,9 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
       have hParStep : spec.loops.Ancestor (spec.loops.parentOf r_anc) r_anc :=
         LoopNest.Ancestor.step hr0 (LoopNest.Ancestor.refl _)
       have hParAncR : spec.loops.Ancestor (spec.loops.parentOf r_anc) r := LoopNest.Ancestor.trans hParStep hAncR
-      have hParAncP : spec.loops.Ancestor (spec.loops.parentOf r_anc) (ap.resolved.computeAt prod.id) :=
+      have hParAncP : spec.loops.Ancestor (spec.loops.parentOf r_anc) (fp.base.resolved.computeAt prod.id) :=
         LoopNest.Ancestor.trans hParStep hAncP
-      have hNotTiled : ∀ dim, (inBuf.sym, dim) ∉ ap.resolved.loopCrops r_anc := by
+      have hNotTiled : ∀ dim, (inBuf.sym, dim) ∉ fp.base.resolved.loopCrops r_anc := by
         intro dim hDim
         obtain ⟨_, _, _, _, _, _, _, hNoCons⟩ := (hv.loopCrops_valid r_anc hr1 hrALt).2.2 inBuf.sym dim hDim
         obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hsinp
@@ -4721,53 +5859,67 @@ theorem input_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline
           (by rw [List.getElem?_eq_getElem hk, hgk]) (List.getElem?_eq_getElem hkO)).1
         exact hNoCons sf.orig hfMem ⟨sf.orig.inputs[k], List.getElem_mem hkO, by rw [← hOrigK, hInBufMem.2]⟩
           (LoopNest.Ancestor.trans hAncR hSfAnc)
-      obtain ⟨sa, _, hFindSa, _⟩ := ha.scopes_complete r_anc hr1 hrALt
-      obtain ⟨parBox, hPar, _⟩ := ha.scopeBounds_complete (spec.loops.parentOf r_anc) hParLt inBuf hInBufMem.1
-      have hSfLF : sf.orig.id ∈ ap.resolved.loopFuncs r_anc := by
+      obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete r_anc hr1 hrALt
+      obtain ⟨parRaw, parCur, hParRaw, hParCur, hParLen, _⟩ :=
+        hf.bounds_complete (spec.loops.parentOf r_anc) hParLt inBuf hInBufMem.1
+      obtain ⟨inBox', inCur, hInBox', hInCur, hInLen, _⟩ := hf.bounds_complete r_anc hrALt inBuf hInBufMem.1
+      rw [hInBox, Option.some.injEq] at hInBox'; subst inBox'
+      have hSfLF : sf.orig.id ∈ fp.base.resolved.loopFuncs r_anc := by
         rw [hv.loopFuncs_eq r_anc hrALt, List.mem_filter]
         exact ⟨hv.order_mem sf.orig hfMem,
           (LoopNest.isAncestor_iff_Ancestor hv.tree_wf (hv.func_scopes_valid sf.orig hfMem).2.1).mpr
             (LoopNest.Ancestor.trans hAncR hSfAnc)⟩
       obtain ⟨outBoxesA, eOutBoxesA, hOBA, hLenA, hLenEA, hEvA, hSubA⟩ :=
-        evalOutBoxes_to_anc ha hsf hr hAncR hAncLV hOBR hLenER hEvR
-      have hUntiled := (ha.scopeBounds_rel_parent r_anc hr1 hrALt sa hFindSa inBuf hInBufMem.1 parBox inBox hPar hInBox).2.2.2.1
-        hni hInNoOut hnc hNotTiled prod hProd hAncP sf hsf hSfLF outBoxesA hOBA |>.1
-        sinp hsinp hInBufMem.2.symm
-      obtain ⟨eRawA, ePar, hEvRawA, hEvPar, hComb⟩ := hUntiled.2.2 fnEnv curEnv eIn hEvIn
+        evalOutBoxes_to_anc hf hsf hr hAncR hFInt hAncLV hOBR hLenER hEvR
+      obtain ⟨hRawLen, _, hCovSubPar⟩ :=
+        ((hf.bounds_rel_parent r_anc hr1 hrALt sa sfi hSa hSfi inBuf hInBufMem.1 parRaw parCur inBox inCur
+          hParRaw hParCur hInBox hInCur).2.2.2.1
+          hni hInNoOut hnc hNotTiled prod hProd hAncP sf hsf hSfLF outBoxesA hOBA).1
+          sinp hsinp hInBufMem.2.symm
+      obtain ⟨ePar, hEvPar, hPerDim⟩ := hCovSubPar fnEnv curEnv eIn hEvIn
       have hcPar : MathBuf.CoordInOptBox ePar cSrc :=
-        ih (spec.loops.parentOf r_anc) hParLtA hParAncR hParAncP parBox ePar hPar hEvPar
-      have hcRawA : MathBuf.CoordInOptBox eRawA cSrc :=
-        hRawAtAnc r_anc hAncR outBoxesA eOutBoxesA hOBA hLenA hLenEA hEvA hSubA eRawA hEvRawA
-      exact hComb cSrc hcRawA hcPar
+        ih (spec.loops.parentOf r_anc) hParLtA hParAncR hParAncP parRaw ePar hParRaw hEvPar
+      intro d lo? hi? hd
+      have hdLt : d < inBox.length := by
+        have := (List.getElem?_eq_some_iff.mp hd).1
+        have := (evalPureBox_getElem?_ok hEvIn).1; omega
+      have hdSub : d < (computeInputBounds sf.toFunc sinp.toFuncInput outBoxesA).length := by omega
+      have hdPar : d < ePar.length := by
+        have := (evalPureBox_getElem?_ok hEvPar).1; omega
+      obtain ⟨m, _, oiSub, hEvSub, hComb⟩ := hPerDim d _ (List.getElem?_eq_getElem hdSub)
+      have hSubCont := hStripAtAnc r_anc hAncR outBoxesA eOutBoxesA hOBA hLenA hLenEA hEvA hSubA
+        d _ m oiSub (List.getElem?_eq_getElem hdSub) hEvSub
+      exact hComb ePar[d] (lo?, hi?) (List.getElem?_eq_getElem hdPar) hd (cSrc.getD d 0)
+        hSubCont (hcPar d ePar[d].1 ePar[d].2 (List.getElem?_eq_getElem hdPar))
 
 /-- Same bridge as `input_in_scopeBounds_of_anc`, specialized to the `padBuf` input of a padded copy! -/
-theorem pad_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {curEnv : Env}
-    {sf : SanitizedFunc} (hsf : sf ∈ ap.sanFuncs)
+theorem pad_in_scopeBounds_of_anc {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
+    {sf : SanitizedFunc} (hsf : sf ∈ fp.base.sanFuncs)
     {copyOp : Option CopyOpId} {o : FuncOutput} {srcInp padInp : SanitizedFuncInput}
     (hk : sf.orig.kind = .copy copyOp true) (ho : sf.orig.outputs = [o])
     (hInps : sf.inputs = [srcInp, padInp])
     {r : LoopRef} (hr : r < spec.loops.size)
-    (hSfAnc : spec.loops.Ancestor r (ap.resolved.computeAt sf.orig.id))
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp)
+    (hSfAnc : spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id))
+    (hFInt : FoldIntEnv fp r curEnv)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
     {obR : BoxExpr} {eobR : List (Option Int × Option Int)}
-    (hObR : ap.scopeBoundsAt r o.buffer = some obR)
+    (hObR : fp.curBoundsAt r o.buffer = some obR)
     (hEvObR : evalPureBox fnEnv curEnv obR = .ok eobR)
     {c : Coord} (hc : MathBuf.CoordInOptBox eobR c)
     {padBuf : BufferExpr} (hfp : spec.findBuffer? padInp.orig.buffer = some padBuf)
     (hni : padBuf.sym ∉ spec.inputs) (hnc : padBuf.constant.isNone = true)
     {prod : Func} (hProd : spec.findProducer? padBuf.sym = some prod) :
     ∀ r_anc, spec.loops.Ancestor r_anc r →
-      spec.loops.Ancestor r_anc (ap.resolved.computeAt prod.id) →
-      ∀ padBox ePad, ap.scopeBoundsAt r_anc padBuf.sym = some padBox →
+      spec.loops.Ancestor r_anc (fp.base.resolved.computeAt prod.id) →
+      ∀ padBox ePad, fp.rawBoundsAt r_anc padBuf.sym = some padBox →
         evalPureBox fnEnv curEnv padBox = .ok ePad →
         MathBuf.CoordInOptBox ePad c := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   have hfMem := (ha.sanFuncs_props sf hsf).1
   have hPadBufMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfp
-  have hOBR : sf.orig.outputs.mapM (fun o' => ap.scopeBoundsAt r o'.buffer) = some [obR] := by
+  have hOBR : sf.orig.outputs.mapM (fun o' => fp.curBoundsAt r o'.buffer) = some [obR] := by
     simp [ho, hObR, bind, Option.bind, pure]
   have hPadNoOut : padBuf.sym ∉ spec.outputs := by
     have hPadMem : padInp ∈ sf.inputs := by simp [hInps]
@@ -4802,7 +5954,7 @@ theorem pad_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
     by_cases hr0 : r_anc = 0
     · subst r_anc
       obtain ⟨outBoxes0, eOutBoxes0, hOB0, hLen0, hLenE0, hEv0, hSub0⟩ :=
-        evalOutBoxes_to_anc ha hsf hr hAncR hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+        evalOutBoxes_to_anc hf hsf hr hAncR hFInt hAncLV hOBR (eOutBoxesR := [eobR]) rfl
           (fun k ob eob h1 h2 => by cases k with | zero => simp at h1 h2; subst h1; subst h2; exact hEvObR | succ _ => simp at h1)
       cases outBoxes0 with | nil => simp [ho] at hLen0 | cons ob0 rest0 =>
       cases rest0 with | cons _ _ => simp [ho] at hLen0 | nil =>
@@ -4820,9 +5972,9 @@ theorem pad_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
       have hParStep : spec.loops.Ancestor (spec.loops.parentOf r_anc) r_anc :=
         LoopNest.Ancestor.step hr0 (LoopNest.Ancestor.refl _)
       have hParAncR : spec.loops.Ancestor (spec.loops.parentOf r_anc) r := LoopNest.Ancestor.trans hParStep hAncR
-      have hParAncP : spec.loops.Ancestor (spec.loops.parentOf r_anc) (ap.resolved.computeAt prod.id) :=
+      have hParAncP : spec.loops.Ancestor (spec.loops.parentOf r_anc) (fp.base.resolved.computeAt prod.id) :=
         LoopNest.Ancestor.trans hParStep hAncP
-      have hNotTiled : ∀ dim, (padBuf.sym, dim) ∉ ap.resolved.loopCrops r_anc := by
+      have hNotTiled : ∀ dim, (padBuf.sym, dim) ∉ fp.base.resolved.loopCrops r_anc := by
         intro dim hDim
         obtain ⟨_, _, _, _, _, _, _, hNoCons⟩ := (hv.loopCrops_valid r_anc hr1 hrALt).2.2 padBuf.sym dim hDim
         have hPadMem : padInp ∈ sf.inputs := by simp [hInps]
@@ -4832,47 +5984,86 @@ theorem pad_in_scopeBounds_of_anc {spec : PipelineSpec} {ap : AnalyzedPipeline}
           (by rw [List.getElem?_eq_getElem hk', hgk]) (List.getElem?_eq_getElem hkO)).1
         exact hNoCons sf.orig hfMem ⟨sf.orig.inputs[k], List.getElem_mem hkO, by rw [← hOrigK, hPadBufMem.2]⟩
           (LoopNest.Ancestor.trans hAncR hSfAnc)
-      obtain ⟨sa, _, hFindSa, _⟩ := ha.scopes_complete r_anc hr1 hrALt
-      obtain ⟨parBox, hPar, _⟩ := ha.scopeBounds_complete (spec.loops.parentOf r_anc) hParLt padBuf hPadBufMem.1
-      have hSfLF : sf.orig.id ∈ ap.resolved.loopFuncs r_anc := by
+      obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete r_anc hr1 hrALt
+      obtain ⟨parRaw, parCur, hParRaw, hParCur, hParLen, _⟩ :=
+        hf.bounds_complete (spec.loops.parentOf r_anc) hParLt padBuf hPadBufMem.1
+      obtain ⟨padBox', padCur, hPadBox', hPadCur, hPadLen, _⟩ := hf.bounds_complete r_anc hrALt padBuf hPadBufMem.1
+      rw [hPadBox, Option.some.injEq] at hPadBox'; subst padBox'
+      have hSfLF : sf.orig.id ∈ fp.base.resolved.loopFuncs r_anc := by
         rw [hv.loopFuncs_eq r_anc hrALt, List.mem_filter]
         exact ⟨hv.order_mem sf.orig hfMem,
           (LoopNest.isAncestor_iff_Ancestor hv.tree_wf (hv.func_scopes_valid sf.orig hfMem).2.1).mpr
             (LoopNest.Ancestor.trans hAncR hSfAnc)⟩
       obtain ⟨outBoxesA, eOutBoxesA, hOBA, hLenA, hLenEA, hEvA, hSubA⟩ :=
-        evalOutBoxes_to_anc ha hsf hr hAncR hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+        evalOutBoxes_to_anc hf hsf hr hAncR hFInt hAncLV hOBR (eOutBoxesR := [eobR]) rfl
           (fun k ob eob h1 h2 => by cases k with | zero => simp at h1 h2; subst h1; subst h2; exact hEvObR | succ _ => simp at h1)
       cases outBoxesA with | nil => simp [ho] at hLenA | cons obA restA =>
       cases restA with | cons _ _ => simp [ho] at hLenA | nil =>
       cases eOutBoxesA with | nil => simp at hLenEA | cons eobA erestA =>
       cases erestA with | cons _ _ => simp at hLenEA | nil =>
-      have hUntiled := (ha.scopeBounds_rel_parent r_anc hr1 hrALt sa hFindSa padBuf hPadBufMem.1 parBox padBox hPar hPadBox).2.2.2.1
-        hni hPadNoOut hnc hNotTiled prod hProd hAncP sf hsf hSfLF [obA] hOBA |>.2
+      have hCovSubPar := ((hf.bounds_rel_parent r_anc hr1 hrALt sa sfi hSa hSfi padBuf hPadBufMem.1 parRaw parCur padBox padCur
+        hParRaw hParCur hPadBox hPadCur).2.2.2.1
+        hni hPadNoOut hnc hNotTiled prod hProd hAncP sf hsf hSfLF [obA] hOBA).2
         copyOp o obA padInp hk ho rfl (by simp [hInps]) hPadBufMem.2.symm
-      obtain ⟨eTakeA, ePar, hEvTakeA, hEvPar, hComb⟩ := hUntiled fnEnv curEnv ePad hEvPad
+      obtain ⟨ePar, hEvPar, hPerDim⟩ := hCovSubPar fnEnv curEnv ePad hEvPad
       have hcPar : MathBuf.CoordInOptBox ePar c :=
-        ih (spec.loops.parentOf r_anc) hParLtA hParAncR hParAncP parBox ePar hPar hEvPar
+        ih (spec.loops.parentOf r_anc) hParLtA hParAncR hParAncP parRaw ePar hParRaw hEvPar
       have hcA : MathBuf.CoordInOptBox eobA c := hSubA 0 eobR eobA rfl rfl c hc
-      exact hComb c (hTakeIn obA eobA eTakeA (hEvA 0 obA eobA rfl rfl).1 hEvTakeA hcA) hcPar
+      have hEvObA := (hEvA 0 obA eobA rfl rfl).1
+      obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid sf.orig hfMem o (by simp [ho])
+      have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+      obtain ⟨_, obA', _, hObA', _, hObALen, _, hObASafe, _⟩ := hf.bounds_complete r_anc hrALt bo hboMem.1
+      have hObA_eq : obA' = obA := by
+        simp only [ho, List.mapM_cons, List.mapM_nil, bind, Option.bind, pure] at hOBA
+        rw [hboMem.2.symm, hObA'] at hOBA
+        simp only [Option.some.injEq, List.cons.injEq] at hOBA; exact hOBA.1
+      subst obA'
+      have hPadRankLe : padBuf.dims.length ≤ obA.length := by
+        obtain ⟨srcInp', padInp', o', pb, db, hInEq, hOutEq, _, _, _, _, _, hpb, hdb, hLeP⟩ :=
+          (hv.copy_struct sf.orig hfMem copyOp true hk).2.2.1 rfl
+        have hLenI := (ha.sanFuncs_props sf hsf).2.1
+        rw [hInps, hInEq] at hLenI
+        have hOrig1 := ((ha.sanFuncs_props sf hsf).2.2.1 1 padInp padInp'
+          (by simp [hInps]) (by simp [hInEq])).1
+        rw [hOrig1, hpb, Option.some.injEq] at hfp; subst pb
+        rw [ho, List.cons.injEq] at hOutEq; rcases hOutEq with ⟨rfl, _⟩
+        rw [hfbo, Option.some.injEq] at hdb; subst db
+        omega
+      intro d lo? hi? hd
+      have hdLt : d < padBox.length := by
+        have := (List.getElem?_eq_some_iff.mp hd).1
+        have := (evalPureBox_getElem?_ok hEvPad).1; omega
+      have hdPar : d < ePar.length := by have := (evalPureBox_getElem?_ok hEvPar).1; omega
+      have hdOb : d < obA.length := by omega
+      have hGetTake : (obA.take padBuf.dims.length)[d]? = some obA[d] := by
+        rw [List.getElem?_take_of_lt (by omega), List.getElem?_eq_getElem hdOb]
+      obtain ⟨m, _, oiSub, hEvSub, hComb⟩ := hPerDim d obA[d] hGetTake
+      obtain ⟨oiA, hGetEobA, hEvObAD⟩ := (evalPureBox_getElem?_ok hEvObA).2 d obA[d] (List.getElem?_eq_getElem hdOb)
+      have hSubCont : OptIntervalContains oiSub (c.getD d 0) :=
+        optIntervalSubset_contains
+          (stripEmptyGuardReqAux_superset m obA[d] (intervalSafe_true_of_foldScope (hObASafe obA[d] (List.getElem_mem hdOb)))
+            oiA oiSub hEvObAD hEvSub)
+          (hcA d oiA.1 oiA.2 hGetEobA)
+      exact hComb ePar[d] (lo?, hi?) (List.getElem?_eq_getElem hdPar) hd (c.getD d 0)
+        hSubCont (hcPar d ePar[d].1 ePar[d].2 (List.getElem?_eq_getElem hdPar))
 
 /-- Soundness bridge for constant buffer inputs to `.call` funcs: using `RootChecksOk.call_srcConst`,
     `computeInputBounds_dim_sound`, and `hv.funcs_inputs_valid`, every required source coordinate
     `cSrc` lies within `(BufferVal.ofConst cb).ContainsCoord`. -/
-theorem call_const_in_bounds {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {rootEnv sanEnv curEnv : Env}
+theorem call_const_in_bounds {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {rootEnv sanEnv curEnv : Env}
     {inBufs outBufs : List BufferVal}
-    (hSan : ap.sanitizer.EnvSoundAt fnEnv [] rootEnv sanEnv sanEnv)
-    (hChecks : RootChecksOk ap fnEnv sanEnv inBufs outBufs)
-    (hAg0 : ∀ v, OkVarAtScope spec ap.resolved ap.sanitizer 0 v → curEnv v = sanEnv v)
-    {sf : SanitizedFunc} (hsf : sf ∈ ap.sanFuncs)
+    (hSan : fp.base.sanitizer.EnvSoundAt fnEnv [] rootEnv sanEnv sanEnv)
+    (hChecks : RootChecksOk fp.base fnEnv sanEnv inBufs outBufs)
+    (hAg0 : ∀ v, OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0 v → curEnv v = sanEnv v)
+    {sf : SanitizedFunc} (hsf : sf ∈ fp.base.sanFuncs)
     {opId : OpId} {origS : List Expr} {attrs : CallAttrs}
     (hk : sf.orig.kind = .call opId origS attrs)
     {r : LoopRef} (hr : r < spec.loops.size)
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp)
+    (hFInt : FoldIntEnv fp r curEnv)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
     {outBoxesR : List BoxExpr} {eOutBoxesR : List (List (Option Int × Option Int))}
-    (hOBR : sf.orig.outputs.mapM (fun o => ap.scopeBoundsAt r o.buffer) = some outBoxesR)
+    (hOBR : sf.orig.outputs.mapM (fun o => fp.curBoundsAt r o.buffer) = some outBoxesR)
     (hLenER : eOutBoxesR.length = outBoxesR.length)
     (hEvR : ∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
       outBoxesR[k]? = some ob → eOutBoxesR[k]? = some eob → evalPureBox fnEnv curEnv ob = .ok eob)
@@ -4886,14 +6077,15 @@ theorem call_const_in_bounds {spec : PipelineSpec} {ap : AnalyzedPipeline}
     (hReq : evalPureBox fnEnv (bindOutputCoords sanEnv o.dims c) sinp.bounds = .ok reqBox)
     {cSrc : Coord} (hcReq : MathBuf.CoordInOptBox reqBox cSrc) :
     (BufferVal.ofConst cb).ContainsCoord cSrc := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   have hSpec := ha.spec_eq
   have hfMem := (ha.sanFuncs_props sf hsf).1
   have h0Lt : 0 < spec.loops.size := by unfold LoopNest.size; omega
   have h0Anc : spec.loops.Ancestor 0 r := LoopNest.root_ancestor hv.tree_wf hr
   obtain ⟨outBoxes0, eOutBoxes0, hOB0, hLen0, hLenE0, hEv0, hSub0⟩ :=
-    evalOutBoxes_to_anc ha hsf hr h0Anc hAncLV hOBR hLenER hEvR
-  have hBoxes0SafeScope : ∀ ob ∈ outBoxes0, BoxSafe (OkVarAtScope spec ap.resolved ap.sanitizer 0) ob := by
+    evalOutBoxes_to_anc hf hsf hr h0Anc hFInt hAncLV hOBR hLenER hEvR
+  have hBoxes0SafeScope : ∀ ob ∈ outBoxes0, BoxSafe (OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0) ob := by
     intro ob hob
     obtain ⟨m, hm, hgm⟩ := List.getElem_of_mem hob
     have hmO : m < sf.orig.outputs.length := by omega
@@ -4915,6 +6107,7 @@ theorem call_const_in_bounds {spec : PipelineSpec} {ap : AnalyzedPipeline}
         | zero => simp at hx0 hy0; subst hx0; subst hy0; exact hx
         | succ idx' => exact ih hxr idx' x0 y0 (by simpa using hx0) (by simpa using hy0)
     have hMapGet := hAux hOB0 m _ ob (List.getElem?_eq_getElem hmO) (by rw [List.getElem?_eq_getElem hm, hgm])
+    change fp.base.scopeBoundsAt 0 sf.orig.outputs[m].buffer = some ob at hMapGet
     rw [hbmMem.2, hMapGet, Option.some.injEq] at hbox'; subst box'; exact hSafe'
   have hEv0San : ∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
       outBoxes0[k]? = some ob → eOutBoxes0[k]? = some eob →
@@ -5003,16 +6196,13 @@ theorem call_const_in_bounds {spec : PipelineSpec} {ap : AnalyzedPipeline}
       (by rw [SanitizedFuncInput.toFuncInput, hDropId]; exact hEvReq)
       (fun ic hic hcon => by rw [hSinpICUncon d ic hic] at hcon; simp at hcon)
       (hcReq d reqIv.1 reqIv.2 hGetReq) hOut
-  -- Apply `RootChecksOk.call_srcConst`!
   have hChk := hChecks.call_srcConst sf hsf opId origS attrs outBoxes0 hk hOB0 sinp hsinp b cb (hSpec.symm ▸ hfb) hcb
   rcases hChk with ⟨d0, iv0, lo0, hi0, hget0, hEv0', hlt0⟩ | hCovAll
-  · -- Empty rawIn contradicts `hDimSound` on `d0`!
-    obtain ⟨h1, h2⟩ := hDimSound d0 iv0 (some lo0, some hi0) hget0 hEv0'
+  · obtain ⟨h1, h2⟩ := hDimSound d0 iv0 (some lo0, some hi0) hget0 hEv0'
     have hle1 := h1 lo0 rfl
     have hle2 := h2 hi0 rfl
     omega
-  · -- Check `(BufferVal.ofConst cb).ContainsCoord cSrc` across all dims `d < cb.dims.length`!
-    intro d dv hd
+  · intro d dv hd
     dsimp only [BufferVal.ofConst] at hd
     have hRankEq : b.dims.length = cb.dims.length := (ha.rootBounds_const b ((findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb).1 cb hcb).1
     have hdLt : d < cb.dims.length := (List.getElem?_eq_some_iff.mp hd).1
@@ -5024,8 +6214,7 @@ theorem call_const_in_bounds {spec : PipelineSpec} {ap : AnalyzedPipeline}
       · exact Or.inl hStr0
       · obtain ⟨h1, h2⟩ := hDimSound d rawIn[d] (some lo, some hi) (List.getElem?_eq_getElem hdRaw) hEvD
         exact Or.inr ⟨Int.le_trans hLoLe (h1 lo rfl), Int.le_trans (h2 hi rfl) hHiLe⟩
-    · -- `d ≥ rawIn.length = sinp.orig.bounds.length`: `hv.funcs_inputs_valid` clause 4 guarantees `(cb.dim d).stride = 0`!
-      have hRawLen : rawIn.length = sf.orig.inputs[k].bounds.length := by
+    · have hRawLen : rawIn.length = sf.orig.inputs[k].bounds.length := by
         simp [rawIn, computeInputBounds, SanitizedFuncInput.toFuncInput, hLenB]
       obtain ⟨b', hfb', _, _, hConstRankCov, _, _⟩ := hv.funcs_inputs_valid sf.orig hfMem sf.orig.inputs[k] (List.getElem_mem hkO)
       rw [← hOrigK, hfb, Option.some.injEq] at hfb'; subst b'
@@ -5259,8 +6448,8 @@ def IsInternalBuf (spec : PipelineSpec) (b : BufferExpr) : Prop :=
 /-- Immutable simulation context fixed after top-level checks & setup (before `makeLoop 0`). -/
 structure SimCtx where
   spec      : PipelineSpec
-  ap        : AnalyzedPipeline
-  ha        : AnalyzedValid spec ap
+  fp        : FoldedPipeline
+  hf        : FoldedValid spec fp
   opEnv     : OpEnv
   rtEnv     : RuntimeOpEnv
   hRef      : rtEnv.Refines opEnv spec
@@ -5272,25 +6461,29 @@ structure SimCtx where
   rootEnv   : Env
   hRootEnv  : buildSpecEnv opEnv.exprFns spec argVals inBufs outBufs = .ok rootEnv
   sanEnv    : Env
-  hSan      : ap.sanitizer.EnvSoundAt opEnv.exprFns [] rootEnv sanEnv sanEnv
+  hSan      : fp.base.sanitizer.EnvSoundAt opEnv.exprFns [] rootEnv sanEnv sanEnv
   hInRank   : ∀ (i : Nat) (v : Var) (b : BufferExpr) (ib : BufferVal),
     spec.inputs[i]? = some v → spec.findBuffer? v = some b → inBufs[i]? = some ib → ib.rank = b.dims.length
   hOutRank  : ∀ (j : Nat) (v : Var) (b : BufferExpr) (ob : BufferVal),
     spec.outputs[j]? = some v → spec.findBuffer? v = some b → outBufs[j]? = some ob → ob.rank = b.dims.length
   hOutNsa   : ∀ ob ∈ outBufs, NonSelfAliased ob
-  hChecks   : RootChecksOk ap opEnv.exprFns sanEnv inBufs outBufs
+  hChecks   : RootChecksOk fp.base opEnv.exprFns sanEnv inBufs outBufs
   valMap    : Var → Option MathBuf
   hValMap   : ValMapValid opEnv spec rootEnv inBufs st₀.heap valMap
   hIntDom   : ∀ b, IsInternalBuf spec b →
     ∃ mb, valMap b.sym = some mb ∧
-      ∀ box0 eBox0, ap.scopeBoundsAt 0 b.sym = some box0 →
+      ∀ box0 eBox0, fp.base.scopeBoundsAt 0 b.sym = some box0 →
         evalPureBox opEnv.exprFns sanEnv box0 = .ok eBox0 →
         ∀ c : Coord, MathBuf.CoordInOptBox eBox0 c → mb.ContainsCoord c
-  hHoisted  : ∀ p ∈ ap.hoistedScalars, ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val
+  hHoisted  : ∀ p ∈ fp.base.hoistedScalars, ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val
+
+abbrev SimCtx.ap (ctx : SimCtx) : AnalyzedPipeline := ctx.fp.base
+abbrev SimCtx.ha (ctx : SimCtx) : AnalyzedValid ctx.spec ctx.ap := ctx.hf.base_valid
 
 /-- Additional completeness hypotheses unpacked from `FunctionalInputsSufficient`. -/
 structure CompleteCtx (ctx : SimCtx) where
   hRun        : analyzePipeline ctx.spec ctx.ap.resolved = .ok ctx.ap
+  hSlide      : slideAndFold ctx.ap = .ok ctx.fp
   outMathBufs : List MathBuf
   reqBox      : Var → Box
   hOutMBLen   : outMathBufs.length = ctx.spec.outputs.length
@@ -5334,6 +6527,108 @@ structure CompleteCtx (ctx : SimCtx) where
           (reqBox o.buffer)[d]? = some ivO → (reqBox padInp.buffer)[d]? = some ivP →
           OptIntervalSubset (some ivO.min, some ivO.max) (some ivP.min, some ivP.max))
 
+/-- Slot-level preservation of `done` across execution inside scope `r` with live map `live`:
+    (1) Non-live buffers (including all external outputs) preserve `done` unconditionally.
+    (2) Live internal buffers whose producer is NOT inside `r` preserve `done` unconditionally.
+    (3) Live internal buffers preserve `done` at every coordinate whose physical ring-buffer
+        slot is disjoint from `info.curBuf`. -/
+def DonePreserved (ctx : SimCtx) (r : LoopRef) (live : LiveMap) (done done' : DonePred) : Prop :=
+  (∀ v c, live v = none → done v c → done' v c) ∧
+  (∀ b info, ctx.spec.findBuffer? b.sym = some b → live b.sym = some info →
+    (∀ prod, ctx.spec.findProducer? b.sym = some prod →
+      ¬ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt prod.id)) →
+    ∀ c, done b.sym c → done' b.sym c) ∧
+  (∀ b info, ctx.spec.findBuffer? b.sym = some b → live b.sym = some info →
+    ∀ c, done b.sym c →
+      (∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) →
+      done' b.sym c)
+
+theorem DonePreserved.refl (ctx : SimCtx) (r : LoopRef) (live : LiveMap) (done : DonePred) :
+    DonePreserved ctx r live done done :=
+  ⟨fun _ _ _ h => h, fun _ _ _ _ _ _ h => h, fun _ _ _ _ _ h _ => h⟩
+
+theorem DonePreserved.trans {ctx : SimCtx} {r : LoopRef} {live : LiveMap}
+    {d₁ d₂ d₃ : DonePred}
+    (h12 : DonePreserved ctx r live d₁ d₂) (h23 : DonePreserved ctx r live d₂ d₃) :
+    DonePreserved ctx r live d₁ d₃ :=
+  ⟨fun v c hl h => h23.1 v c hl (h12.1 v c hl h),
+   fun b info hfb hl hnp c h => h23.2.1 b info hfb hl hnp c (h12.2.1 b info hfb hl hnp c h),
+   fun b info hfb hl c h hdisj => h23.2.2 b info hfb hl c (h12.2.2 b info hfb hl c h hdisj) hdisj⟩
+
+theorem DonePreserved.lift_parent {ctx : SimCtx} {a r : LoopRef} {liveA liveR : LiveMap}
+    {done done' : DonePred}
+    (hAnc : ctx.spec.loops.Ancestor a r)
+    (hDom : ∀ v, (liveR v).isSome = (liveA v).isSome)
+    (hSub : ∀ v iA iR, liveA v = some iA → liveR v = some iR →
+      iR.allocDims = iA.allocDims ∧ ∀ c, iR.curBuf.ContainsCoord c → iA.curBuf.ContainsCoord c)
+    (hPres : DonePreserved ctx r liveR done done') :
+    DonePreserved ctx a liveA done done' := by
+  refine ⟨fun v c hlA h => ?_, fun b infoA hfb hlA hnpA c h => ?_, fun b infoA hfb hlA c h hdisjA => ?_⟩
+  · have hlR : liveR v = none := by
+      cases h0 : liveR v with | none => rfl | some _ => have := hDom v; simp [h0, hlA] at this
+    exact hPres.1 v c hlR h
+  · have hSomeR : (liveR b.sym).isSome = true := by rw [hDom, hlA]; rfl
+    cases hlR : liveR b.sym with
+    | none => simp [hlR] at hSomeR
+    | some infoR =>
+      exact hPres.2.1 b infoR hfb hlR (fun prod hP hAncR => hnpA prod hP (LoopNest.Ancestor.trans hAnc hAncR)) c h
+  · have hSomeR : (liveR b.sym).isSome = true := by rw [hDom, hlA]; rfl
+    cases hlR : liveR b.sym with
+    | none => simp [hlR] at hSomeR
+    | some infoR =>
+      obtain ⟨hDims, hSubC⟩ := hSub b.sym infoA infoR hlA hlR
+      exact hPres.2.2 b infoR hfb hlR c h (fun cW hcW => by rw [hDims]; exact hdisjA cW (hSubC cW hcW))
+
+/-- Bounds region established as `done` for buffer `v` within scope `r`:
+    - `rawBoundsAt r v` if `v` is NOT slid at a strict ancestor of `r` (including when slid AT `r`);
+    - `curBoundsAt r v` if `v` IS slid at a strict ancestor of `r`. -/
+def scopeDoneBoundsAt (fp : FoldedPipeline) (r : LoopRef) (v : Var) : Option BoxExpr :=
+  match fp.slideInfoOf v with
+  | some si =>
+    if si.loopRef != r && fp.base.spec.loops.isAncestor si.loopRef r then fp.curBoundsAt r v
+    else fp.rawBoundsAt r v
+  | none => fp.rawBoundsAt r v
+
+theorem scopeDoneBoundsAt_eq_raw_of_not_strict {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size) {v : Var}
+    (h : ∀ si, fp.slideInfoOf v = some si → ¬ (si.loopRef ≠ r ∧ spec.loops.Ancestor si.loopRef r)) :
+    scopeDoneBoundsAt fp r v = fp.rawBoundsAt r v := by
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
+  unfold scopeDoneBoundsAt
+  cases hSl : fp.slideInfoOf v with
+  | none => rfl
+  | some si =>
+    by_cases hCond : (si.loopRef != r && fp.base.spec.loops.isAncestor si.loopRef r) = true
+    · simp only [Bool.and_eq_true, bne_iff_ne] at hCond
+      exact absurd ⟨hCond.1, (LoopNest.isAncestor_iff_Ancestor hv.tree_wf hr).mp (hSpec ▸ hCond.2)⟩ (h si hSl)
+    · simp [hCond]
+
+theorem scopeDoneBoundsAt_eq_cur_of_not_slid_here {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size)
+    {b : BufferExpr} (hb : b ∈ spec.buffers)
+    (h : ∀ si, fp.slideInfoOf b.sym = some si → si.loopRef ≠ r) :
+    scopeDoneBoundsAt fp r b.sym = fp.curBoundsAt r b.sym := by
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
+  unfold scopeDoneBoundsAt
+  cases hSl : fp.slideInfoOf b.sym with
+  | none =>
+    exact (fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc hf hr hb (fun _ h0 => by rw [hSl] at h0; simp at h0)).symm
+  | some si =>
+    have hNe : si.loopRef ≠ r := h si hSl
+    by_cases hAnc : spec.loops.Ancestor si.loopRef r
+    · have hAncB : fp.base.spec.loops.isAncestor si.loopRef r = true :=
+        hSpec.symm ▸ (LoopNest.isAncestor_iff_Ancestor hv.tree_wf hr).mpr hAnc
+      simp [bne_iff_ne.mpr hNe, hAncB]
+    · have hAncF : fp.base.spec.loops.isAncestor si.loopRef r = false := by
+        cases hb0 : fp.base.spec.loops.isAncestor si.loopRef r with
+        | false => rfl
+        | true => exact absurd ((LoopNest.isAncestor_iff_Ancestor hv.tree_wf hr).mp (hSpec ▸ hb0)) hAnc
+      simp only [hAncF, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+      exact (fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc hf hr hb
+        (fun si' h0 => by rw [hSl, Option.some.injEq] at h0; subst si'; exact hAnc)).symm
+
 /-- Core simulation invariant maintained across `emitFunc`, `emitBufferDecl`, `emitLoopCrops`,
     `loopCrops`, and `makeLoop` at scope `r`. -/
 structure SimInv (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap)
@@ -5342,9 +6637,7 @@ structure SimInv (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap)
   hHeapLen : ctx.st₀.heap.allocs.length ≤ st.heap.allocs.length
   hFrame : HeapFrame ctx.outBufs ctx.st₀.heap st.heap
   hAg0 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env v = ctx.sanEnv v
-  hAncLV : ∀ a, 1 ≤ a → ctx.spec.loops.Ancestor a r →
-    (∃ v : Int, env (ctx.ap.resolved.loopVar a) = some (.int v)) ∧
-    ∀ sa, ctx.ap.findScope? a = some sa → ∃ stp : Int, evalPureInt ctx.opEnv.exprFns env sa.step = .ok stp
+  hAncLV : AncLoopEnvOk ctx.spec ctx.fp ctx.opEnv.exprFns r env
   hHoist : ∀ p ∈ ctx.ap.hoistedScalars,
     ∃ val : Int, evalPureInt ctx.opEnv.exprFns ctx.sanEnv p.2 = .ok val ∧ env p.1 = some (.int val)
   hExtIn : ∀ (i : Nat) (v : Var) (ib : BufferVal),
@@ -5364,7 +6657,7 @@ structure SimInv (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap)
       CoordMapInRange curOb ∧
       (∀ id a, ob0.backing = .alloc id → ctx.st₀.heap.get? id = some a → InjectiveStorage curOb a.dims) ∧
       ((∃ f, ctx.spec.findProducer? v = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-        ∃ curBox eCurBox, ctx.ap.scopeBoundsAt r v = some curBox ∧
+        ∃ curBox eCurBox, ctx.fp.curBoundsAt r v = some curBox ∧
           evalPureBox ctx.opEnv.exprFns env curBox = .ok eCurBox ∧
           ∀ c : Coord, curOb.ContainsCoord c ↔ MathBuf.CoordInOptBox eCurBox c) ∧
       (∀ mb, ctx.valMap v = some mb →
@@ -5380,13 +6673,17 @@ structure SimInv (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap)
     info.fullBuf.rank = b.dims.length ∧
     info.fullBuf.backing = .alloc info.allocId ∧
     NonBroadcast info.fullBuf ∧
-    NonSelfAliased info.fullBuf ∧
+    (info.fullBuf.dims = info.allocDims ∧
+      info.fullBuf.coordMap = CoordMap.identity b.dims.length ∧
+      ∀ (d : Nat) (dv : DimVal), info.allocDims[d]? = some dv →
+        dv.stride = 1 ∧ dv.foldFactor = ((ctx.fp.dimFoldAt b.sym d).map (·.factor)).getD DimVal.unfolded) ∧
     CoordMapInRange info.fullBuf ∧
-    InjectiveStorage info.fullBuf info.allocDims ∧
+    info.curBuf.coordMap = CoordMap.identity b.dims.length ∧
     (∃ allocBox eAllocBox,
-      ctx.ap.scopeBoundsAt (ctx.ap.resolved.storeAt b.sym) b.sym = some allocBox ∧
+      ctx.fp.rawBoundsAt (ctx.ap.resolved.storeAt b.sym) b.sym = some allocBox ∧
       evalPureBox ctx.opEnv.exprFns env allocBox = .ok eAllocBox ∧
-      ∀ c : Coord, info.fullBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eAllocBox c) ∧
+      (∀ c : Coord, info.fullBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eAllocBox c) ∧
+      DimBoundedByBox info.fullBuf eAllocBox) ∧
     env.lookupBuf b.sym = some info.curBuf ∧
     env.lookupBuf (inputSymForUse ctx.ap b.sym) = some info.fullBuf ∧
     (∀ n u, ctx.ap.findNode? b.sym = some n → n.uncroppedSym = some u → env.lookupBuf u = some info.fullBuf) ∧
@@ -5397,24 +6694,31 @@ structure SimInv (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap)
       info.fullBuf.ContainsCoord c ∧
       info.curBuf.toAllocCoord c = info.fullBuf.toAllocCoord c) ∧
     NonBroadcast info.curBuf ∧
-    NonSelfAliased info.curBuf ∧
+    (∀ (d : Nat) (dv : DimVal), info.curBuf.dims[d]? = some dv →
+      dv.stride = 1 ∧ dv.foldFactor = ((ctx.fp.dimFoldAt b.sym d).map (·.factor)).getD DimVal.unfolded) ∧
     CoordMapInRange info.curBuf ∧
-    InjectiveStorage info.curBuf info.allocDims ∧
+    (∀ (d : Nat) (dv : DimVal) (fi : DimFoldInfo),
+      info.curBuf.dims[d]? = some dv →
+      ctx.fp.dimFoldAt b.sym d = some fi →
+      ctx.spec.loops.Ancestor fi.loopRef r →
+      dv.extent ≤ fi.factor) ∧
     ((∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-      ∃ curBox eCurBox, ctx.ap.scopeBoundsAt r b.sym = some curBox ∧
+      ∃ curBox eCurBox, ctx.fp.curBoundsAt r b.sym = some curBox ∧
         evalPureBox ctx.opEnv.exprFns env curBox = .ok eCurBox ∧
-        ∀ c : Coord, info.curBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eCurBox c) ∧
+        (∀ c : Coord, info.curBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eCurBox c) ∧
+        DimBoundedByBox info.curBuf eCurBox) ∧
     (∀ mb, ctx.valMap b.sym = some mb →
-      (∀ c : Coord, info.fullBuf.ContainsCoord c →
-        st.heap.readBuf info.fullBuf c = none ∨ st.heap.readBuf info.fullBuf c = mb.data c) ∧
+      ((∀ d fi, ctx.fp.dimFoldAt b.sym d = some fi → fi.loopRef = ctx.ap.resolved.storeAt b.sym) →
+        ∀ c : Coord, info.fullBuf.ContainsCoord c →
+          st.heap.readBuf info.fullBuf c = none ∨ st.heap.readBuf info.fullBuf c = mb.data c) ∧
       (∀ c : Coord, info.fullBuf.ContainsCoord c → done b.sym c →
         st.heap.readBuf info.fullBuf c = mb.data c))
   hLiveDisj : ∀ v₁ v₂ info₁ info₂, v₁ ≠ v₂ → live v₁ = some info₁ → live v₂ = some info₂ →
     info₁.allocId ≠ info₂.allocId
 
-/-- Precondition on `done` needed to execute `emitFunc ap sf` at scope `r`:
+/-- Precondition on `done` needed to execute `emitFunc fp sf` at scope `r`:
     every internal buffer read by `sf` is already `done` throughout some common ancestor `r_anc`
-    of `r` and its producer's `computeAt`, with its evaluated scope bounds `eIn` witnessed. -/
+    of `r` and its producer's `computeAt`, with its evaluated raw scope bounds `eIn` witnessed. -/
 def PreFuncInputsDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred) (f : Func) : Prop :=
   ∀ inp ∈ f.inputs, ∀ inBuf prod,
     ctx.spec.findBuffer? inp.buffer = some inBuf →
@@ -5423,17 +6727,637 @@ def PreFuncInputsDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred)
     ∃ r_anc inBox eIn,
       ctx.spec.loops.Ancestor r_anc r ∧
       ctx.spec.loops.Ancestor r_anc (ctx.ap.resolved.computeAt prod.id) ∧
-      ctx.ap.scopeBoundsAt r_anc inBuf.sym = some inBox ∧
+      ctx.fp.rawBoundsAt r_anc inBuf.sym = some inBox ∧
       evalPureBox ctx.opEnv.exprFns env inBox = .ok eIn ∧
       ∀ c : Coord, MathBuf.CoordInOptBox eIn c → done inBuf.sym c
 
-/-- Postcondition on `done'` after executing `emitFunc ap sf` at scope `r`. -/
-def FuncPostDone (ctx : SimCtx) (r : LoopRef) (env : Env) (f : Func) (done done' : DonePred) : Prop :=
-  (∀ v c, done v c → done' v c) ∧
+/-- Postcondition on `done'` after executing `emitFunc fp sf` at scope `r`. -/
+def FuncPostDone (ctx : SimCtx) (r : LoopRef) (live : LiveMap) (env : Env) (f : Func) (done done' : DonePred) : Prop :=
+  DonePreserved ctx r live done done' ∧
+  (∀ v c, (∀ o ∈ f.outputs, o.buffer ≠ v) → done v c → done' v c) ∧
   ∀ o ∈ f.outputs, ∃ ob eob,
-    ctx.ap.scopeBoundsAt r o.buffer = some ob ∧
+    ctx.fp.curBoundsAt r o.buffer = some ob ∧
     evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
     ∀ c : Coord, MathBuf.CoordInOptBox eob c → done' o.buffer c
+
+/-- Every `isTotalSanReplacement` expression evaluates to an `.int` value. -/
+theorem evalPureExpr_isTotalSanReplacement_int {fnEnv : PureExprEnv} {ρ : Env}
+    {extSyms : List Var} {e : Expr} {rv : RuntimeVal}
+    (hTot : isTotalSanReplacement extSyms e = true)
+    (hEv : evalPureExpr fnEnv ρ e = .ok rv) : ∃ n : Int, rv = .int n := by
+  cases e with
+  | bufField sym field =>
+    unfold evalPureExpr evalExpr at hEv
+    cases hLk : ρ.lookupBuf sym with
+    | none => simp [hLk, Except.map] at hEv
+    | some b =>
+      simp only [hLk, Except.map, Except.ok.injEq] at hEv
+      exact ⟨_, hEv.symm⟩
+  | intrinsic fn args =>
+    cases fn with
+    | bufferSizeBytes =>
+      cases args with
+      | nil => simp [isTotalSanReplacement] at hTot
+      | cons a0 rest =>
+        cases a0 with
+        | none => simp [isTotalSanReplacement] at hTot
+        | some e0 =>
+          cases e0 with
+          | var sym =>
+            cases rest with
+            | nil =>
+              unfold evalPureExpr evalExpr at hEv
+              cases hLk : ρ.lookupBuf sym <;> simp [hLk, Except.map] at hEv <;> exact ⟨_, hEv.symm⟩
+            | cons _ _ => simp [isTotalSanReplacement] at hTot
+          | _ => simp [isTotalSanReplacement] at hTot
+    | validateBuffer =>
+      cases args with
+      | nil => simp [isTotalSanReplacement] at hTot
+      | cons a0 rest =>
+        cases a0 with
+        | none => simp [isTotalSanReplacement] at hTot
+        | some e0 =>
+          cases e0 with
+          | var sym =>
+            cases rest with
+            | nil =>
+              unfold evalPureExpr evalExpr at hEv
+              cases hLk : ρ.lookupBuf sym <;> simp [hLk, Except.map] at hEv <;> exact ⟨_, hEv.symm⟩
+            | cons _ _ => simp [isTotalSanReplacement] at hTot
+          | _ => simp [isTotalSanReplacement] at hTot
+    | _ => simp [isTotalSanReplacement] at hTot
+  | _ => simp [isTotalSanReplacement] at hTot
+
+/-- `buildSpecEnv` binds every unshadowed `v ∈ spec.args` to an `.int` value. -/
+theorem buildSpecEnv_args_int {fnEnv : PureExprEnv} {spec : PipelineSpec} {sched : ResolvedSchedule}
+    (hv : ResolvedValid spec sched)
+    {argVals : List Int} {inBufs outBufs : List BufferVal} {ρ : Env}
+    (hLenA : argVals.length = spec.args.length)
+    (hRoot : buildSpecEnv fnEnv spec argVals inBufs outBufs = .ok ρ)
+    {v : Var} (hvA : v ∈ spec.args) (hNotLet : v ∉ spec.lets.map Prod.fst) :
+    ∃ val : Int, ρ v = some (.int val) := by
+  unfold buildSpecEnv at hRoot
+  have hLetsPres : ∀ (ls : List (Var × Expr)) (e0 e1 : Env),
+      (∀ p ∈ ls, p.1 ≠ v) →
+      ls.foldlM (fun e (w, ex) => do let rv ← evalPureExpr fnEnv e ex; .ok (e.set w rv)) e0 = .ok e1 →
+      e1 v = e0 v := by
+    intro ls; induction ls with
+    | nil => intro e0 e1 _ h; simp only [List.foldlM_nil, pure, Except.pure, Except.ok.injEq] at h; subst h; rfl
+    | cons p rest ih =>
+      intro e0 e1 hne h
+      simp only [List.foldlM_cons, bind, Except.bind] at h
+      cases he : evalPureExpr fnEnv e0 p.2 with
+      | error _ => simp [he] at h
+      | ok rv =>
+        simp only [he] at h
+        rw [ih _ e1 (fun q hq => hne q (List.mem_cons_of_mem _ hq)) h,
+            Env.set_ne e0 rv (hne p List.mem_cons_self).symm]
+  have hPresBufs : ∀ (vs : List Var) (bs : List BufferVal) (e : Env),
+      v ∉ vs → ((vs.zip bs).foldl (fun e' (u, b) => e'.set u (.buf b)) e) v = e v := by
+    intro vs; induction vs with
+    | nil => intro _ _ _; rfl
+    | cons u ur ih =>
+      intro bs e hnv
+      cases bs with
+      | nil => rfl
+      | cons y yr =>
+        simp only [List.zip_cons_cons, List.foldl_cons]
+        rw [ih yr _ (fun h => hnv (List.mem_cons_of_mem _ h)),
+            Env.set_ne e _ (fun h => hnv (by rw [h]; exact List.mem_cons_self))]
+  have hExtNd := hv.ext_nodup
+  have hNotOut : v ∉ spec.outputs := by
+    intro hO; exact (List.nodup_append.mp hExtNd).2.2 v (List.mem_append_left _ hvA) v hO rfl
+  have hNotIn : v ∉ spec.inputs := by
+    intro hI; exact (List.nodup_append.mp (List.nodup_append.mp hExtNd).1).2.2 v hvA v hI rfl
+  have hArgsNd : spec.args.Nodup := (List.nodup_append.mp (List.nodup_append.mp hExtNd).1).1
+  have hEnvEq : ρ v = ((spec.args.zip argVals).foldl (fun e (w, x) => e.set w (.int x)) Env.empty) v := by
+    rw [hLetsPres spec.lets _ ρ (fun p hp heq => hNotLet (List.mem_map.mpr ⟨p, hp, heq⟩)) hRoot,
+        hPresBufs spec.outputs outBufs _ hNotOut, hPresBufs spec.inputs inBufs _ hNotIn]
+  have hZipArgs : ∀ (vs : List Var) (xs : List Int) (e0 : Env),
+      vs.Nodup → xs.length = vs.length → v ∈ vs →
+      ∃ val : Int, ((vs.zip xs).foldl (fun e (w, x) => e.set w (.int x)) e0) v = some (.int val) := by
+    intro vs; induction vs with
+    | nil => intro _ _ _ _ h; simp at h
+    | cons w wr ih =>
+      intro xs e0 hnd hlen hm
+      cases xs with
+      | nil => simp at hlen
+      | cons x xr =>
+        obtain ⟨hwNot, hndR⟩ := List.nodup_cons.mp hnd
+        simp only [List.zip_cons_cons, List.foldl_cons]
+        rcases List.mem_cons.mp hm with rfl | hmr
+        · have hPresA : ∀ (us : List Var) (ys : List Int) (e : Env),
+              v ∉ us → ((us.zip ys).foldl (fun e' (u, y) => e'.set u (.int y)) e) v = e v := by
+            intro us; induction us with
+            | nil => intro _ _ _; rfl
+            | cons u ur ihu =>
+              intro ys e hnu; cases ys with | nil => rfl | cons y yr =>
+              simp only [List.zip_cons_cons, List.foldl_cons]
+              rw [ihu yr _ (fun h => hnu (List.mem_cons_of_mem _ h)),
+                  Env.set_ne e _ (fun h => hnu (by rw [h]; exact List.mem_cons_self))]
+          exact ⟨x, by rw [hPresA wr xr _ hwNot]; simp [Env.set]⟩
+        · exact ih xr _ hndR (by simpa using hlen) hmr
+  rw [hEnvEq]; exact hZipArgs spec.args argVals Env.empty hArgsNd hLenA hvA
+
+/-- Every `SimInv` state satisfies Stage 3a `FoldIntEnv ctx.fp r env`. -/
+theorem SimInv.foldIntEnv {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
+    {done : DonePred} {st : RuntimeState} (hInv : SimInv ctx r env live done st) :
+    FoldIntEnv ctx.fp r env := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro v hvA hNotLet
+    have hvA' : v ∈ ctx.spec.args := hSpec ▸ hvA
+    have hNotLet' : v ∉ ctx.spec.lets.map Prod.fst := hSpec ▸ hNotLet
+    obtain ⟨val, hRootV⟩ := buildSpecEnv_args_int hv ctx.hExt.1 ctx.hRootEnv hvA' hNotLet'
+    have hLt := mem_args_le_specMaxVarId hvA'
+    have hBase := hv.baseVarId_eq
+    have hNext := hv.nextVarId_eq
+    have hSanInit := ctx.ha.san_init
+    have hSanLe := ctx.ha.san_wf.init_le
+    have hNotBuf : v ∉ ctx.spec.buffers.map (·.sym) := by
+      intro hm; obtain ⟨b, hb, hbEq⟩ := List.mem_map.mp hm
+      exact (hv.buffers_disjoint_args_lets b hb).1 (hbEq ▸ hvA')
+    have hOk0 : OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v :=
+      ⟨by unfold LoopNest.size at hNext; omega, hNotBuf, Or.inl (by omega)⟩
+    have hSanEq : ctx.sanEnv v = ctx.rootEnv v :=
+      ctx.hSan.2.2.2.1 v (by dsimp only [SimCtx.ap] at *; unfold LoopNest.size at hNext; omega) (by simp)
+    exact ⟨val, by rw [hInv.hAg0 v hOk0, hSanEq, hRootV]⟩
+  · intro p hp
+    obtain ⟨rv, _, hSanP, hEvP⟩ := ctx.hSan.2.2.2.2 p hp
+    obtain ⟨n, rfl⟩ := evalPureExpr_isTotalSanReplacement_int (ctx.ha.san_total p hp) hEvP
+    have hBnd := ctx.ha.san_wf.repl_bounds p hp
+    have hNext := hv.nextVarId_eq
+    have hSanInit := ctx.ha.san_init
+    have hNotBuf : p.1 ∉ ctx.spec.buffers.map (·.sym) := by
+      intro hm; obtain ⟨b, hb, hbEq⟩ := List.mem_map.mp hm
+      have hbLe := (mem_buffers_sym_lt_nextVarId hv hb).2
+      rw [hbEq] at hbLe; omega
+    have hOk0 : OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 p.1 :=
+      okVarAtScope_of_sanitized ctx.ha.san_wf ctx.ha.san_init hBnd.2.1 hNotBuf (Or.inr ⟨p.2, hp⟩)
+    exact ⟨n, by rw [hInv.hAg0 p.1 hOk0, hSanP]⟩
+  · intro a ha1 haAnc
+    exact (hInv.hAncLV a ha1 (hSpec ▸ haAnc)).1
+  · intro a sfi mv ha1 haAnc hFind hOmv
+    obtain ⟨lbLo, _, _, hBind⟩ := (hInv.hAncLV a ha1 (hSpec ▸ haAnc)).2.2 sfi hFind
+    exact ⟨lbLo, hBind mv hOmv⟩
+
+/-- Any live buffer `b` whose producer runs at `r` has BOTH `NonSelfAliased info.curBuf` and
+    `InjectiveStorage info.curBuf info.allocDims`! -/
+theorem SimInv.live_curBuf_nsa_and_inj {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
+    {done : DonePred} {st : RuntimeState} (hInv : SimInv ctx r env live done st)
+    {b : BufferExpr} {info : LiveBufInfo}
+    (hfb : ctx.spec.findBuffer? b.sym = some b) (hLv : live b.sym = some info)
+    {prod : Func} (hProd : ctx.spec.findProducer? b.sym = some prod)
+    (hComp : ctx.ap.resolved.computeAt prod.id = r) :
+    NonSelfAliased info.curBuf ∧ InjectiveStorage info.curBuf info.allocDims := by
+  have hv := ctx.ha.resolved_valid
+  have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+  have hLP := hInv.hLiveProps b info hfb hLv
+  obtain ⟨hFullDims, _, hAllocProps⟩ := hLP.2.2.2.2.2.2.1
+  have hCurCM := hLP.2.2.2.2.2.2.2.2.1
+  have hCurRk := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hCurProps := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hSlot20 := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hAllocLen : info.allocDims.length = b.dims.length := by rw [← hFullDims]; exact hLP.2.2.2.1
+  obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid b hbM.1
+  have hDimFold : ∀ (d : Nat) (dv : DimVal), info.curBuf.dims[d]? = some dv →
+      dv.foldFactor ≤ 0 ∨ dv.extent ≤ dv.foldFactor := by
+    intro d dv hdv
+    have hFldEq := (hCurProps d dv hdv).2
+    cases hDF : ctx.fp.dimFoldAt b.sym d with
+    | none => left; rw [hFldEq, hDF]; decide
+    | some fi =>
+      right
+      have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+        unfold FoldedPipeline.dimFoldAt at hDF
+        rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+        cases h0 : bf.foldFactors[d]? with
+        | none => simp [h0] at hDF
+        | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+      have hAncR : ctx.spec.loops.Ancestor fi.loopRef r :=
+        hComp ▸ (hFoldsV d fi hGetFi).2.2.2.1 prod hProd
+      rw [hFldEq, hDF]; exact hSlot20 d dv fi hdv hDF hAncR
+  refine ⟨nonSelfAliased_of_fold_ge_extent (fun d dv hdv => Or.inr (hDimFold d dv hdv)), ?_⟩
+  exact injectiveStorage_folded_of_extent_le
+    (hCM := by rw [hCurRk]; exact hCurCM)
+    (hLen := by rw [hCurRk, hAllocLen])
+    (hNbA := fun da hda => by
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hda
+      rw [(hAllocProps d info.allocDims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hNbB := fun dv hdv => by
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hdv
+      rw [(hCurProps d info.curBuf.dims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hExt := fun d dv da hdv hda hFPos => by
+      have hFldEq : dv.foldFactor = da.foldFactor := by rw [(hCurProps d dv hdv).2, (hAllocProps d da hda).2]
+      rcases hDimFold d dv hdv with hLe0 | hExtLe
+      · omega
+      · omega)
+
+/-- Any live buffer `b` at `parentOf r` that escapes `r` (consumed outside `r`) has
+    `InjectiveStorage info.curBuf info.allocDims`! -/
+theorem SimInv.live_curBuf_inj_of_escapes {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
+    {done : DonePred} {st : RuntimeState}
+    (_hr1 : 1 ≤ r) (_hrLt : r < ctx.spec.loops.size)
+    (hInv : SimInv ctx (ctx.spec.loops.parentOf r) env live done st)
+    {b : BufferExpr} {info : LiveBufInfo}
+    (hfb : ctx.spec.findBuffer? b.sym = some b) (hLv : live b.sym = some info)
+    {prod : Func} (hProd : ctx.spec.findProducer? b.sym = some prod)
+    (hAncRF : ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt prod.id))
+    {g : Func} (hg : g ∈ ctx.spec.funcs) (hCons : ∃ inp ∈ g.inputs, inp.buffer = b.sym)
+    (hNotAncG : ¬ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt g.id)) :
+    InjectiveStorage info.curBuf info.allocDims := by
+  have hv := ctx.ha.resolved_valid
+  have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+  have hLP := hInv.hLiveProps b info hfb hLv
+  obtain ⟨_, _, _, hStAncPar⟩ := hInv.hLiveSound b.sym info hLv
+  obtain ⟨hFullDims, _, hAllocProps⟩ := hLP.2.2.2.2.2.2.1
+  have hCurCM := hLP.2.2.2.2.2.2.2.2.1
+  have hCurRk := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hCurProps := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hSlot20 := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have hAllocLen : info.allocDims.length = b.dims.length := by rw [← hFullDims]; exact hLP.2.2.2.1
+  obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid b hbM.1
+  have hProdMem := ((findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd).1
+  have hCompPLt := (hv.func_scopes_valid prod hProdMem).2.1
+  exact injectiveStorage_folded_of_extent_le
+    (hCM := by rw [hCurRk]; exact hCurCM)
+    (hLen := by rw [hCurRk, hAllocLen])
+    (hNbA := fun da hda => by
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hda
+      rw [(hAllocProps d info.allocDims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hNbB := fun dv hdv => by
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hdv
+      rw [(hCurProps d info.curBuf.dims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hExt := fun d dv da hdv hda hFPos => by
+      have hFldEq := (hCurProps d dv hdv).2
+      have hAllocFldEq := (hAllocProps d da hda).2
+      cases hDF : ctx.fp.dimFoldAt b.sym d with
+      | none => rw [hAllocFldEq, hDF] at hFPos; simp [DimVal.unfolded] at hFPos
+      | some fi =>
+        have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+          unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+          cases h0 : bf.foldFactors[d]? with
+          | none => simp [h0] at hDF
+          | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+        have hFV := hFoldsV d fi hGetFi
+        have hAncPar : ctx.spec.loops.Ancestor fi.loopRef (ctx.spec.loops.parentOf r) := by
+          by_cases hEqSt : fi.loopRef = ctx.ap.resolved.storeAt b.sym
+          · exact hEqSt ▸ hStAncPar
+          · have hAncP := hFV.2.2.2.1 prod hProd
+            have hAncG := (hFV.2.2.2.2.1 hEqSt).2.2.1 g hg hCons
+            have hNeR : fi.loopRef ≠ r := fun hEq => hNotAncG (hEq ▸ hAncG)
+            have hLeR : fi.loopRef ≤ r := by
+              by_contra hgt
+              have hRLtFi : r ≤ fi.loopRef := Nat.le_of_not_ge hgt
+              have hRAncFi : ctx.spec.loops.Ancestor r fi.loopRef :=
+                LoopNest.Ancestor_of_common_desc hv.tree_wf hCompPLt hAncRF hAncP hRLtFi
+              exact hNotAncG (LoopNest.Ancestor.trans hRAncFi hAncG)
+            have hFiAncR : ctx.spec.loops.Ancestor fi.loopRef r :=
+              LoopNest.Ancestor_of_common_desc hv.tree_wf hCompPLt hAncP hAncRF hLeR
+            exact (LoopNest.Ancestor_parentOf_of_ne hNeR hFiAncR).2
+        have hS20 := hSlot20 d dv fi hdv hDF hAncPar
+        rw [hAllocFldEq, hDF]; exact hS20)
+
+/-- Any live buffer `b` whose folds (if any) are all static at `storeAt b.sym` has
+    `InjectiveStorage info.fullBuf info.allocDims`! -/
+theorem SimInv.live_fullBuf_inj_of_storeAt_folds {ctx : SimCtx} {r : LoopRef} {env : Env}
+    {live : LiveMap} {done : DonePred} {st : RuntimeState}
+    (hInv : SimInv ctx r env live done st)
+    {b : BufferExpr} {info : LiveBufInfo}
+    (hfb : ctx.spec.findBuffer? b.sym = some b) (hLv : live b.sym = some info)
+    (hStoreFolds : ∀ d fi, ctx.fp.dimFoldAt b.sym d = some fi → fi.loopRef = ctx.ap.resolved.storeAt b.sym) :
+    InjectiveStorage info.fullBuf info.allocDims := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+  have hLP := hInv.hLiveProps b info hfb hLv
+  obtain ⟨b', hfb', hInt', hStAnc⟩ := hInv.hLiveSound b.sym info hLv
+  rw [hfb, Option.some.injEq] at hfb'; subst b'
+  have hInt : IsInternalBuf ctx.spec b := hInt'
+  have hStLt := LoopNest.Ancestor_lt_size hv.tree_wf hInv.hr hStAnc
+  obtain ⟨hFullDims, hFullCM, hAllocProps⟩ := hLP.2.2.2.2.2.2.1
+  obtain ⟨allocBox, eAllocBox, hAllocB, hEvAlloc, _, hDimBnd⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+  obtain ⟨allocBox', _, hAllocB', _, _, _, _, _, hBndAlloc⟩ :=
+    ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1
+  rw [hAllocB, Option.some.injEq] at hAllocB'; subst allocBox'
+  obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid b hbM.1
+  exact injectiveStorage_folded_of_extent_le
+    (hCM := by rw [hLP.2.2.2.1]; exact hFullCM)
+    (hLen := by unfold BufferVal.rank; rw [hFullDims])
+    (hNbA := fun da hda => by
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hda
+      rw [(hAllocProps d info.allocDims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hNbB := fun dv hdv => by
+      rw [hFullDims] at hdv
+      obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hdv
+      rw [(hAllocProps d info.allocDims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+    (hExt := fun d dv da hdv hda hFPos => by
+      rw [hFullDims] at hdv
+      have hEqD : dv = da := Option.some.inj (hdv.symm.trans hda)
+      subst hEqD
+      have hFldEq := (hAllocProps d dv hdv).2
+      cases hDF : ctx.fp.dimFoldAt b.sym d with
+      | none => rw [hFldEq, hDF] at hFPos; simp [DimVal.unfolded] at hFPos
+      | some fi =>
+        have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+          unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+          cases h0 : bf.foldFactors[d]? with
+          | none => simp [h0] at hDF
+          | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+        have hFiSt := hStoreFolds d fi hDF
+        have hFV := hFoldsV d fi hGetFi
+        have hdLt : d < allocBox.length := by
+          have := (List.getElem?_eq_some_iff.mp hdv).1
+          have h1 : info.allocDims.length = b.dims.length := by rw [← hFullDims]; exact hLP.2.2.2.1
+          have h2 := (ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1).choose_spec.choose_spec.2.2.1
+          have hEqA : (ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1).choose = allocBox :=
+            Option.some.inj ((ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1).choose_spec.choose_spec.1.symm.trans hAllocB)
+          rw [hEqA] at h2; omega
+        obtain ⟨oi, hGetE, hEvD⟩ := (evalPureBox_getElem?_ok hEvAlloc).2 d allocBox[d] (List.getElem?_eq_getElem hdLt)
+        have hIvB := List.all_eq_true.mp (hBndAlloc hInt.2.1).1 allocBox[d] (List.getElem_mem hdLt)
+        simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hIvB
+        rcases hIvB with ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩
+        rcases oi with ⟨lo?, hi?⟩
+        obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff ..).mp hEvD
+        rw [hL] at hLo; rw [hH] at hHi
+        cases lo? with | none => simp [OptEndpointEval] at hLo | some lo =>
+        cases hi? with | none => simp [OptEndpointEval] at hHi | some hi =>
+        have hExtLe := hFV.2.2.2.2.2.2 allocBox (hFiSt.symm ▸ hAllocB) ctx.opEnv.exprFns env eAllocBox
+          (foldIntEnv_of_anc hSpec (hFiSt.symm ▸ hStAnc) hInv.foldIntEnv)
+          (fun sa h1 hSa => let ⟨stp, hEvS, _⟩ := (hInv.hAncLV fi.loopRef h1 (hFiSt.symm ▸ hStAnc)).2.1 sa hSa; ⟨stp, hEvS⟩)
+          hEvAlloc lo hi hGetE
+        obtain ⟨hMinLe, hMaxLe⟩ := hDimBnd d dv (some lo) (some hi) (hFullDims.symm ▸ hdv) hGetE
+        have hLoL := hMinLe lo rfl; have hHiL := hMaxLe hi rfl
+        have hPos := hFV.1
+        rw [hFldEq, hDF]; simp only [Option.map_some, Option.getD_some]; unfold DimVal.extent; split <;> omega)
+
+/-- Binding a child loop's `origMinVar` at parent scope `parentOf r` preserves `SimInv`! -/
+theorem SimInv.set_origMinVar {ctx : SimCtx} {r : LoopRef} {sfi : ScopeFoldInfo} {mv : Var}
+    {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState}
+    (hr1 : 1 ≤ r) (hrLt : r < ctx.spec.loops.size)
+    (hSfi : ctx.fp.findScopeFold? r = some sfi) (hOmv : sfi.origMinVar? = some mv)
+    (hInv : SimInv ctx (ctx.spec.loops.parentOf r) env live done st) (v : Int) :
+    SimInv ctx (ctx.spec.loops.parentOf r) (env.set mv (.int v)) live done st := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
+  have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size := Nat.lt_trans hParLtR hrLt
+  have hNotAncPar : ¬ ctx.spec.loops.Ancestor r (ctx.spec.loops.parentOf r) := by
+    intro hA; exact Nat.not_le.mpr hParLtR (LoopNest.Ancestor_le hv.tree_wf hParLt hA)
+  have hSfiMem := (findScopeFold?_getElem? ctx.hf hr1 hrLt hSfi).2
+  have hMvGe := (ctx.hf.origMinVars_range sfi hSfiMem mv hOmv).1
+  have hAgPar : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → env.set mv (.int v) w = env w :=
+    fun w hw => Env.set_ne env _ (origMinVar_ne_of_okVarAtFoldScope_not_anc ctx.hf hr1 hrLt hParLt hNotAncPar hSfi hOmv hw)
+  have hAg0 : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → env.set mv (.int v) w = ctx.sanEnv w := by
+    intro w hw0
+    have hwF : OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w :=
+      okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt) ((okVarAtFoldScope_zero_iff ctx.hf).mpr hw0)
+    exact (hAgPar w hwF).trans (hInv.hAg0 w hw0)
+  have hNeBuf : ∀ b ∈ ctx.spec.buffers, b.sym ≠ mv := fun b hb hEq => by
+    have hLt := (mem_buffers_sym_lt_nextVarId hv hb).2
+    have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+    dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+  have hNeUnc : ∀ n ∈ ctx.ap.nodes, ∀ u, n.uncroppedSym = some u → u ≠ mv := fun n hn u hu hEq => by
+    have hLt := (ctx.ha.uncropped_disjoint_hoisted n hn u hu).2.1
+    dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+  refine
+    { hr := hInv.hr
+      hHeapLen := hInv.hHeapLen
+      hFrame := hInv.hFrame
+      hAg0 := hAg0
+      hAncLV := ?_
+      hHoist := ?_
+      hExtIn := ?_
+      hConst := ?_
+      hExtOut := ?_
+      hLiveSound := hInv.hLiveSound
+      hLiveProps := ?_
+      hLiveDisj := hInv.hLiveDisj }
+  · intro a ha1 haAnc
+    have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt haAnc
+    obtain ⟨⟨lvV, hLv⟩, hStp, hSfiEv⟩ := hInv.hAncLV a ha1 haAnc
+    have hLvNe : ctx.ap.resolved.loopVar a ≠ mv := fun hEq => by
+      have hFr := resolved_loopVars_fresh hv ha1 haLt
+      have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+      dsimp only [SimCtx.ap] at *; rw [hEq] at hFr; omega
+    refine ⟨⟨lvV, (Env.set_ne env _ hLvNe).trans hLv⟩, fun sa hSa => ?_, fun sfiA hSfiA => ?_⟩
+    · obtain ⟨sa', _, hFS', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
+      rw [hSa, Option.some.injEq] at hFS'; subst sa'
+      obtain ⟨stp, hEvS, hPos⟩ := hStp sa hSa
+      exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe (fun w hw => (hAg0 w hw).trans (hInv.hAg0 w hw).symm)).trans hEvS, hPos⟩
+    · obtain ⟨sfiA', _, hFS', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete a ha1 haLt
+      rw [hSfiA, Option.some.injEq] at hFS'; subst sfiA'
+      obtain ⟨lo, hi, hEvLB, hBind⟩ := hSfiEv sfiA hSfiA
+      have hParA : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf a) (ctx.spec.loops.parentOf r) :=
+        LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt ha1) (LoopNest.Ancestor.refl _)) haAnc
+      have hAgPA : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf a) w → env.set mv (.int v) w = env w :=
+        fun w hw => hAgPar w (okVarAtFoldScope_mono hSpec hParA hw)
+      refine ⟨lo, hi, (evalPureInterval_agreeOn_foldScope hLBSafe hAgPA).trans hEvLB, fun mvA hOmvA => ?_⟩
+      have hNeA : a ≠ r := fun hEq => hNotAncPar (hEq ▸ haAnc)
+      have hMvNe : mvA ≠ mv := origMinVar_ne_of_loop_ne ctx.hf ha1 haLt hr1 hrLt hNeA hSfiA hSfi hOmvA hOmv
+      exact (Env.set_ne env _ hMvNe).trans (hBind mvA hOmvA)
+  · intro p hp
+    obtain ⟨val, hEv, hP⟩ := hInv.hHoist p hp
+    have hNeP : p.1 ≠ mv := fun hEq => by
+      have hLt := (ctx.ha.hoisted_ids_range p hp).2.1
+      dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+    exact ⟨val, hEv, (Env.set_ne env _ hNeP).trans hP⟩
+  · intro i vIn ib hvi hib
+    obtain ⟨bi, hfbi, _⟩ := hv.inputs_valid vIn (List.mem_of_getElem? hvi)
+    have hbiM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbi
+    simpa [Env.lookupBuf, Env.set_ne env _ (hbiM.2 ▸ hNeBuf bi hbiM.1)] using hInv.hExtIn i vIn ib hvi hib
+  · intro b hb cb hcb
+    simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hb)] using hInv.hConst b hb cb hcb
+  · intro j vOut ob0 hj hob0
+    obtain ⟨bo, hfbo, _⟩ := hv.outputs_valid vOut (List.mem_of_getElem? hj)
+    have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+    obtain ⟨curOb, hLk, hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, hDom, hDone⟩ := hInv.hExtOut j vOut ob0 hj hob0
+    refine ⟨curOb, by simpa [Env.lookupBuf, Env.set_ne env _ (hboM.2 ▸ hNeBuf bo hboM.1)] using hLk,
+      hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, fun hEx => ?_, hDone⟩
+    obtain ⟨curBox, eCurBox, hCur, hEv, hIff⟩ := hDom hEx
+    obtain ⟨_, curBox', _, hCur', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
+    rw [hboM.2, hCur, Option.some.injEq] at hCur'; subst curBox'
+    exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEv, hIff⟩
+  · intro b info hfb hLv
+    have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+    have hLP := hInv.hLiveProps b info hfb hLv
+    obtain ⟨_, _, _, hStAnc⟩ := hInv.hLiveSound b.sym info hLv
+    have hStLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt hStAnc
+    obtain ⟨allocBox, eAllocBox, hAlB, hEvAl, hAlIff, hAlDim⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+    obtain ⟨allocBox', _, hAlB', _, _, _, hAlSafe, _, _⟩ :=
+      ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1
+    rw [hAlB, Option.some.injEq] at hAlB'; subst allocBox'
+    have hLkIn : (env.set mv (.int v)).lookupBuf (inputSymForUse ctx.ap b.sym) = some info.fullBuf := by
+      have hOld := hLP.2.2.2.2.2.2.2.2.2.2.2.1
+      unfold inputSymForUse at hOld ⊢
+      cases hfnB : ctx.ap.findNode? b.sym with
+      | none => simp only [hfnB] at hOld ⊢; simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+      | some nB =>
+        simp only [hfnB] at hOld ⊢
+        cases hNeed : nB.needsUncropped with
+        | false => simp only [hNeed, Bool.false_eq_true, ↓reduceIte] at hOld ⊢; simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+        | true =>
+          simp only [hNeed, ↓reduceIte] at hOld ⊢
+          cases hu : nB.uncroppedSym with
+          | none => simpa [hu, Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+          | some u =>
+            have hnM := List.mem_of_find?_eq_some hfnB
+            simpa [hu, Env.lookupBuf, Env.set_ne env _ (hNeUnc nB hnM u hu)] using hOld
+    refine ⟨hLP.1, hLP.2.1, hLP.2.2.1, hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.1,
+      ⟨allocBox, eAllocBox, hAlB,
+        (evalPureBox_agreeOn_foldScope hAlSafe (fun w hw => hAgPar w (okVarAtFoldScope_mono hSpec hStAnc hw))).trans hEvAl,
+        hAlIff, hAlDim⟩,
+      by simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hLP.2.2.2.2.2.2.2.2.2.2.1,
+      hLkIn,
+      fun nB u hfnB hu => by
+        have hnM := List.mem_of_find?_eq_some hfnB
+        simpa [Env.lookupBuf, Env.set_ne env _ (hNeUnc nB hnM u hu)] using hLP.2.2.2.2.2.2.2.2.2.2.2.2.1 nB u hfnB hu,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    obtain ⟨curBox, eCurBox, hCur, hEv, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hEx
+    obtain ⟨_, curBox', _, hCur', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
+    rw [hCur, Option.some.injEq] at hCur'; subst curBox'
+    exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEv, hIff, hDim⟩
+
+/-- Dropping a child loop's `origMinVar` back to `env` after the child loop finishes preserves `SimInv`! -/
+theorem SimInv.drop_origMinVar {ctx : SimCtx} {r : LoopRef} {sfi : ScopeFoldInfo} {mv : Var}
+    {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState} {v : Int}
+    (hr1 : 1 ≤ r) (hrLt : r < ctx.spec.loops.size)
+    (hSfi : ctx.fp.findScopeFold? r = some sfi) (hOmv : sfi.origMinVar? = some mv)
+    (hInv : SimInv ctx (ctx.spec.loops.parentOf r) (env.set mv (.int v)) live done st) :
+    SimInv ctx (ctx.spec.loops.parentOf r) env live done st := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
+  have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size := Nat.lt_trans hParLtR hrLt
+  have hNotAncPar : ¬ ctx.spec.loops.Ancestor r (ctx.spec.loops.parentOf r) := by
+    intro hA; exact Nat.not_le.mpr hParLtR (LoopNest.Ancestor_le hv.tree_wf hParLt hA)
+  have hSfiMem := (findScopeFold?_getElem? ctx.hf hr1 hrLt hSfi).2
+  have hMvGe := (ctx.hf.origMinVars_range sfi hSfiMem mv hOmv).1
+  have hAgPar : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → env w = env.set mv (.int v) w :=
+    fun w hw => (Env.set_ne env _ (origMinVar_ne_of_okVarAtFoldScope_not_anc ctx.hf hr1 hrLt hParLt hNotAncPar hSfi hOmv hw)).symm
+  have hAg0 : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → env w = ctx.sanEnv w := by
+    intro w hw0
+    have hwF : OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w :=
+      okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt) ((okVarAtFoldScope_zero_iff ctx.hf).mpr hw0)
+    exact (hAgPar w hwF).trans (hInv.hAg0 w hw0)
+  have hNeBuf : ∀ b ∈ ctx.spec.buffers, b.sym ≠ mv := fun b hb hEq => by
+    have hLt := (mem_buffers_sym_lt_nextVarId hv hb).2
+    have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+    dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+  have hNeUnc : ∀ n ∈ ctx.ap.nodes, ∀ u, n.uncroppedSym = some u → u ≠ mv := fun n hn u hu hEq => by
+    have hLt := (ctx.ha.uncropped_disjoint_hoisted n hn u hu).2.1
+    dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+  refine
+    { hr := hInv.hr
+      hHeapLen := hInv.hHeapLen
+      hFrame := hInv.hFrame
+      hAg0 := hAg0
+      hAncLV := ?_
+      hHoist := ?_
+      hExtIn := ?_
+      hConst := ?_
+      hExtOut := ?_
+      hLiveSound := hInv.hLiveSound
+      hLiveProps := ?_
+      hLiveDisj := hInv.hLiveDisj }
+  · intro a ha1 haAnc
+    have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt haAnc
+    obtain ⟨⟨lvV, hLv⟩, hStp, hSfiEv⟩ := hInv.hAncLV a ha1 haAnc
+    have hLvNe : ctx.ap.resolved.loopVar a ≠ mv := fun hEq => by
+      have hFr := resolved_loopVars_fresh hv ha1 haLt
+      have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+      dsimp only [SimCtx.ap] at *; rw [hEq] at hFr; omega
+    refine ⟨⟨lvV, (Env.set_ne env _ hLvNe).symm.trans hLv⟩, fun sa hSa => ?_, fun sfiA hSfiA => ?_⟩
+    · obtain ⟨sa', _, hFS', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
+      rw [hSa, Option.some.injEq] at hFS'; subst sa'
+      obtain ⟨stp, hEvS, hPos⟩ := hStp sa hSa
+      exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe (fun w hw => (hAg0 w hw).trans (hInv.hAg0 w hw).symm)).trans hEvS, hPos⟩
+    · obtain ⟨sfiA', _, hFS', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete a ha1 haLt
+      rw [hSfiA, Option.some.injEq] at hFS'; subst sfiA'
+      obtain ⟨lo, hi, hEvLB, hBind⟩ := hSfiEv sfiA hSfiA
+      have hParA : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf a) (ctx.spec.loops.parentOf r) :=
+        LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt ha1) (LoopNest.Ancestor.refl _)) haAnc
+      have hAgPA : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf a) w → env w = env.set mv (.int v) w :=
+        fun w hw => hAgPar w (okVarAtFoldScope_mono hSpec hParA hw)
+      refine ⟨lo, hi, (evalPureInterval_agreeOn_foldScope hLBSafe hAgPA).trans hEvLB, fun mvA hOmvA => ?_⟩
+      have hNeA : a ≠ r := fun hEq => hNotAncPar (hEq ▸ haAnc)
+      have hMvNe : mvA ≠ mv := origMinVar_ne_of_loop_ne ctx.hf ha1 haLt hr1 hrLt hNeA hSfiA hSfi hOmvA hOmv
+      exact (Env.set_ne env _ hMvNe).symm.trans (hBind mvA hOmvA)
+  · intro p hp
+    obtain ⟨val, hEv, hP⟩ := hInv.hHoist p hp
+    have hNeP : p.1 ≠ mv := fun hEq => by
+      have hLt := (ctx.ha.hoisted_ids_range p hp).2.1
+      dsimp only [SimCtx.ap] at *; rw [hEq] at hLt; omega
+    exact ⟨val, hEv, (Env.set_ne env _ hNeP).symm.trans hP⟩
+  · intro i vIn ib hvi hib
+    obtain ⟨bi, hfbi, _⟩ := hv.inputs_valid vIn (List.mem_of_getElem? hvi)
+    have hbiM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbi
+    have := hInv.hExtIn i vIn ib hvi hib
+    simpa [Env.lookupBuf, Env.set_ne env _ (hbiM.2 ▸ hNeBuf bi hbiM.1)] using this
+  · intro b hb cb hcb
+    have := hInv.hConst b hb cb hcb
+    simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hb)] using this
+  · intro j vOut ob0 hj hob0
+    obtain ⟨bo, hfbo, _⟩ := hv.outputs_valid vOut (List.mem_of_getElem? hj)
+    have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+    obtain ⟨curOb, hLk, hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, hDom, hDone⟩ := hInv.hExtOut j vOut ob0 hj hob0
+    refine ⟨curOb, by simpa [Env.lookupBuf, Env.set_ne env _ (hboM.2 ▸ hNeBuf bo hboM.1)] using hLk,
+      hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, fun hEx => ?_, hDone⟩
+    obtain ⟨curBox, eCurBox, hCur, hEv, hIff⟩ := hDom hEx
+    obtain ⟨_, curBox', _, hCur', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
+    rw [hboM.2, hCur, Option.some.injEq] at hCur'; subst curBox'
+    exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEv, hIff⟩
+  · intro b info hfb hLv
+    have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+    have hLP := hInv.hLiveProps b info hfb hLv
+    obtain ⟨_, _, _, hStAnc⟩ := hInv.hLiveSound b.sym info hLv
+    have hStLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt hStAnc
+    obtain ⟨allocBox, eAllocBox, hAlB, hEvAl, hAlIff, hAlDim⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+    obtain ⟨allocBox', _, hAlB', _, _, _, hAlSafe, _, _⟩ :=
+      ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1
+    rw [hAlB, Option.some.injEq] at hAlB'; subst allocBox'
+    have hLkIn : env.lookupBuf (inputSymForUse ctx.ap b.sym) = some info.fullBuf := by
+      have hOld := hLP.2.2.2.2.2.2.2.2.2.2.2.1
+      unfold inputSymForUse at hOld ⊢
+      cases hfnB : ctx.ap.findNode? b.sym with
+      | none => simp only [hfnB] at hOld ⊢; simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+      | some nB =>
+        simp only [hfnB] at hOld ⊢
+        cases hNeed : nB.needsUncropped with
+        | false => simp only [hNeed, Bool.false_eq_true, ↓reduceIte] at hOld ⊢; simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+        | true =>
+          simp only [hNeed, ↓reduceIte] at hOld ⊢
+          cases hu : nB.uncroppedSym with
+          | none => simpa [hu, Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hOld
+          | some u =>
+            have hnM := List.mem_of_find?_eq_some hfnB
+            simpa [hu, Env.lookupBuf, Env.set_ne env _ (hNeUnc nB hnM u hu)] using hOld
+    refine ⟨hLP.1, hLP.2.1, hLP.2.2.1, hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.1,
+      ⟨allocBox, eAllocBox, hAlB,
+        (evalPureBox_agreeOn_foldScope hAlSafe (fun w hw => hAgPar w (okVarAtFoldScope_mono hSpec hStAnc hw))).trans hEvAl,
+        hAlIff, hAlDim⟩,
+      by simpa [Env.lookupBuf, Env.set_ne env _ (hNeBuf b hbM.1)] using hLP.2.2.2.2.2.2.2.2.2.2.1,
+      hLkIn,
+      fun nB u hfnB hu => by
+        have hnM := List.mem_of_find?_eq_some hfnB
+        have := hLP.2.2.2.2.2.2.2.2.2.2.2.2.1 nB u hfnB hu
+        simpa [Env.lookupBuf, Env.set_ne env _ (hNeUnc nB hnM u hu)] using this,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    obtain ⟨curBox, eCurBox, hCur, hEv, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hEx
+    obtain ⟨_, curBox', _, hCur', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
+    rw [hCur, Option.some.injEq] at hCur'; subst curBox'
+    exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEv, hIff, hDim⟩
 
 /-- `buildSpecEnv` binds every external output buffer symbol `spec.outputs[j]` to `outBufs[j]`. -/
 theorem buildSpecEnv_lookupBuf_out {fnEnv : PureExprEnv} {spec : PipelineSpec} {sched : ResolvedSchedule}
@@ -5648,7 +7572,7 @@ theorem SimInv.evalOutBoxes_at_r {ctx : SimCtx} {r : LoopRef} {env : Env} {live 
     {sf : SanitizedFunc} (hsf : sf ∈ ctx.ap.sanFuncs)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r) :
     ∃ (outBoxesR : List BoxExpr) (eOutBoxesR : List (List (Option Int × Option Int))) (outBufsC : List BufferVal),
-      sf.orig.outputs.mapM (fun o => ctx.ap.scopeBoundsAt r o.buffer) = some outBoxesR ∧
+      sf.orig.outputs.mapM (fun o => ctx.fp.curBoundsAt r o.buffer) = some outBoxesR ∧
       outBoxesR.length = sf.orig.outputs.length ∧
       eOutBoxesR.length = outBoxesR.length ∧
       lookupBuffers env (sf.orig.outputs.map (·.buffer)) = .ok outBufsC ∧
@@ -5663,7 +7587,7 @@ theorem SimInv.evalOutBoxes_at_r {ctx : SimCtx} {r : LoopRef} {env : Env} {live 
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   have hPerOut : ∀ (k : Nat) (hk : k < sf.orig.outputs.length),
       ∃ (ob : BoxExpr) (eob : List (Option Int × Option Int)) (curB : BufferVal),
-        ctx.ap.scopeBoundsAt r (sf.orig.outputs[k]'hk).buffer = some ob ∧
+        ctx.fp.curBoundsAt r (sf.orig.outputs[k]'hk).buffer = some ob ∧
         evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
         env.lookupBuf (sf.orig.outputs[k]'hk).buffer = some curB ∧
         (∀ c : Coord, curB.ContainsCoord c ↔ MathBuf.CoordInOptBox eob c) := by
@@ -5704,7 +7628,7 @@ theorem SimInv.evalOutBoxes_at_r {ctx : SimCtx} {r : LoopRef} {env : Env} {live 
       | none => simp [hLv] at hSome
       | some info =>
         have hLP := hInv.hLiveProps bo info (hboMem.2 ▸ hfbo) hLv
-        obtain ⟨curBox, eCurBox, hBox, hEv, hIff⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        obtain ⟨curBox, eCurBox, hBox, hEv, hIff, _⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
           ⟨sf.orig, hboMem.2 ▸ hProd, hAncF⟩
         exact ⟨curBox, eCurBox, info.curBuf, hboMem.2 ▸ hBox, hEv, hboMem.2 ▸ hLP.2.2.2.2.2.2.2.2.2.2.1, hIff⟩
   let outBoxesR : List BoxExpr :=
@@ -5716,12 +7640,12 @@ theorem SimInv.evalOutBoxes_at_r {ctx : SimCtx} {r : LoopRef} {env : Env} {live 
   let outBufsC : List BufferVal :=
     (List.range sf.orig.outputs.length).attach.map fun ⟨k, hk⟩ =>
       Classical.choose (Classical.choose_spec (Classical.choose_spec (hPerOut k (List.mem_range.mp hk))))
-  have hMapM : sf.orig.outputs.mapM (fun o => ctx.ap.scopeBoundsAt r o.buffer) = some outBoxesR := by
+  have hMapM : sf.orig.outputs.mapM (fun o => ctx.fp.curBoundsAt r o.buffer) = some outBoxesR := by
     have hAux : ∀ (xs : List FuncOutput) (ys : List BoxExpr),
         xs.length = ys.length →
         (∀ (k : Nat) (o : FuncOutput) (b : BoxExpr), xs[k]? = some o → ys[k]? = some b →
-          ctx.ap.scopeBoundsAt r o.buffer = some b) →
-        xs.mapM (fun o => ctx.ap.scopeBoundsAt r o.buffer) = some ys := by
+          ctx.fp.curBoundsAt r o.buffer = some b) →
+        xs.mapM (fun o => ctx.fp.curBoundsAt r o.buffer) = some ys := by
       intro xs; induction xs with
       | nil => intro ys hl _; cases ys with | nil => rfl | cons _ _ => simp at hl
       | cons x xr ih =>
@@ -5800,7 +7724,7 @@ theorem SimInv.lookupCallInputs {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
         (∃ b info, ctx.spec.findBuffer? sinp.orig.buffer = some b ∧ IsInternalBuf ctx.spec b ∧
           live b.sym = some info ∧ ib = info.fullBuf)) ∧
       (∀ {outBoxesR : List BoxExpr} {eOutBoxesR : List (List (Option Int × Option Int))},
-        sf.orig.outputs.mapM (fun o => ctx.ap.scopeBoundsAt r o.buffer) = some outBoxesR →
+        sf.orig.outputs.mapM (fun o => ctx.fp.curBoundsAt r o.buffer) = some outBoxesR →
         eOutBoxesR.length = outBoxesR.length →
         (∀ (k : Nat) (ob : BoxExpr) (eob : List (Option Int × Option Int)),
           outBoxesR[k]? = some ob → eOutBoxesR[k]? = some eob → evalPureBox ctx.opEnv.exprFns env ob = .ok eob) →
@@ -5949,8 +7873,8 @@ theorem SimInv.lookupCallInputs {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
       have hReqSan : evalPureBox ctx.opEnv.exprFns (bindOutputCoords ctx.sanEnv o.dims c) sinp.bounds = .ok reqBox := by
         rw [evalPureBox_sanBounds_eq ctx.ha ctx.hSan (fun _ _ => rfl) hsf hsinp (List.mem_of_getElem? ho) c, hOrigI]
         exact hReqOrig
-      have hCont := call_const_in_bounds ctx.ha ctx.hSan ctx.hChecks hInv.hAg0 hsf hk
-        hInv.hr hInv.hAncLV hOBR hLenER hEvR ho heobR hc hsinp hfb hcb hReqSan hcSrc
+      have hCont := call_const_in_bounds ctx.hf ctx.hSan ctx.hChecks hInv.hAg0 hsf hk
+        hInv.hr hInv.foldIntEnv hInv.hAncLV hOBR hLenER hEvR ho heobR hc hsinp hfb hcb hReqSan hcSrc
       exact readBuf_ofConst_eq st.heap cb hCont
     · -- Live internal buffer
       rw [hibEq]
@@ -6017,10 +7941,10 @@ theorem SimInv.lookupCallInputs {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
           obtain ⟨eB, hEB, hAllC⟩ := hAllU sinp.inputCrop hICSinp
           exact ⟨eB, hEB, hAllC cSrc⟩
         obtain ⟨cropBox, hEvCrop, hcCrop⟩ := hCropCur
-        have hInAnc := input_in_scopeBounds_of_anc ctx.ha hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
-          hInv.hAncLV hOBR hLenER hEvR ho heobR hc hsinp hfb hInt.2.1 hInt.2.2.2.1 hProd hReqCur hEvCrop hcSrc hcCrop
+        have hInAnc := input_in_scopeBounds_of_anc ctx.hf hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
+          hInv.foldIntEnv hInv.hAncLV hOBR hLenER hEvR ho heobR hc hsinp hfb hInt.2.1 hInt.2.2.2.1 hProd hReqCur hEvCrop hcSrc hcCrop
         -- 1. `cSrc` is in `info.fullBuf` (apply `hInAnc` at `storeAt b.sym`)!
-        obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+        obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff, _⟩ := hLP.2.2.2.2.2.2.2.2.2.1
         obtain ⟨_, _, _, hStAncR⟩ := hInv.hLiveSound b.sym info hLv
         have hStAncP : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt b.sym) (ctx.ap.resolved.computeAt prod.id) := by
           have hStV := hv.storeAt_internal_valid b hInt.1 hInt.2.1 hInt.2.2.1 hInt.2.2.2.1 prod hProd
@@ -6118,10 +8042,10 @@ theorem emitCall_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
     (hk : sf.orig.kind = .call opId origScalars attrs)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig)
-    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st')) :
+    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st')) :
     ∃ done' : DonePred,
       SimInv ctx r env live done' st' ∧
-      FuncPostDone ctx r env sf.orig done done' ∧
+      FuncPostDone ctx r live env sf.orig done done' ∧
       st.heap.allocs.length ≤ st'.heap.allocs.length := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
@@ -6277,9 +8201,13 @@ theorem emitCall_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
       exact hResp ctx.rootEnv scalars' hOrigSc (inBufs.map (readMathBuf st.heap)) inMBs k o c ho
         (by simp [hLenInC]) hInMBLen
         (hInAgree hOBR hLenER hEvR inMBs hInMBLen hInMBs k o eobR ho heobR c hcE)
-    -- Define `done'` extending `done` on all coordinates of `curB` for every `o ∈ sf.orig.outputs`!
+    -- Define `done'` preserving slot-disjoint old cells and marking `curB` of every `o ∈ sf.orig.outputs` done!
     let done' : DonePred := fun v c =>
-      done v c ∨ ∃ (k : Nat) (o : FuncOutput) (eobR : List (Option Int × Option Int)),
+      (done v c ∧
+        ∀ b info, ctx.spec.findBuffer? b.sym = some b → v = b.sym → live b.sym = some info →
+          (∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) →
+          ∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) ∨
+      ∃ (k : Nat) (o : FuncOutput) (eobR : List (Option Int × Option Int)),
         sf.orig.outputs[k]? = some o ∧ eOutBoxesR[k]? = some eobR ∧
         o.buffer = v ∧ MathBuf.CoordInOptBox eobR c
     refine ⟨done', ?_, ?_, hHeapLen'⟩
@@ -6303,7 +8231,7 @@ theorem emitCall_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
           hInv.hExtOut j v ob0 hj hob0
         refine ⟨curOb, hLk, hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, hDom, ?_⟩
         intro mb hmb c hcOb0 hDone'
-        rcases hDone' with hOld | ⟨k, o, eobR, ho, heobR, hoV, hcE⟩
+        rcases hDone' with ⟨hOld, _⟩ | ⟨k, o, eobR, ho, heobR, hoV, hcE⟩
         · -- Either `curOb` was written by `sf` at `c`, OR `c`'s cell was untouched!
           by_cases hIsOut : ∃ (k' : Nat) (o' : FuncOutput), sf.orig.outputs[k']? = some o' ∧ o'.buffer = v
           · obtain ⟨k', o', ho', hoV'⟩ := hIsOut
@@ -6472,88 +8400,106 @@ theorem emitCall_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
           hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, ?_⟩
         intro mb hmb
         obtain ⟨hValOld, hDoneOld⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 mb hmb
-        -- Helper: for any `c` in `info.fullBuf`:
-        -- - If `b.sym` is an output `k` of `sf` AND `info.curBuf.ContainsCoord c`, then `h'.readBuf info.fullBuf c = mb.data c`!
-        -- - Otherwise, `h'.readBuf info.fullBuf c = st.heap.readBuf info.fullBuf c`!
-        have hCellCases : ∀ c : Coord, info.fullBuf.ContainsCoord c →
-            ((∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) ∧ info.curBuf.ContainsCoord c →
-              h'.readBuf info.fullBuf c = mb.data c) ∧
-            (¬ ((∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) ∧ info.curBuf.ContainsCoord c) →
-              h'.readBuf info.fullBuf c = st.heap.readBuf info.fullBuf c) := by
-          intro c hcFull
-          constructor
-          · rintro ⟨⟨k, o, ho, hoB⟩, hcCur⟩
-            have hkB : k < outBufs.length := by have := (List.getElem?_eq_some_iff.mp ho).1; omega
-            have hLkK := (lookupBuffers_ok_iff.mp hLkOut').2 k o.buffer outBufs[k]
-              (by rw [List.getElem?_map, ho]; rfl) (List.getElem?_eq_getElem hkB)
-            rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkK
-            have hNE : info.curBuf.isEmpty = false := by
-              cases hE : info.curBuf.isEmpty with | false => rfl | true =>
-              exact False.elim ((isEmpty_iff_no_coord hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1).mp hE c hcCur)
-            obtain ⟨hBkEq, _, hMapEq⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 c hcCur
-            have hNN : info.curBuf.isNull = false := by simp [BufferVal.isNull, hBkEq, BufBacking.isNone]
-            have hR := hCBPost k info.curBuf (by rw [List.getElem?_eq_getElem hkB, ← hLkK]) hNN hNE c hcCur
-            rw [← readBuf_view_eq h' hcCur (hBkEq.trans hLP.2.2.2.2.1.symm) hcFull hMapEq, hR]
-            have heobK : k < eOutBoxesR.length := by omega
-            rw [hOpEq k o info.curBuf eOutBoxesR[k] ho (by rw [List.getElem?_eq_getElem hkB, ← hLkK]) (List.getElem?_eq_getElem heobK) c hcCur]
-            obtain ⟨outMB, hOutMB, hDataK⟩ := hOutData k o ho
-            rw [hoB, hmb, Option.some.injEq] at hOutMB; subst outMB
-            exact (hDataK c).symm
-          · intro hNotCur
-            by_cases hInM : info.allocId ∈ outBufs.filterMap BufferVal.allocId?
-            · obtain ⟨obM, hobM, hidM⟩ := List.mem_filterMap.mp hInM
-              unfold BufferVal.allocId? BufBacking.allocId? at hidM
-              cases hbkM : obM.backing with | none | const _ => simp [hbkM] at hidM | alloc id' =>
-              simp only [hbkM, Option.some.injEq] at hidM; subst id'
-              obtain ⟨a', hg', hD', _, _, hAl', hC'⟩ := hCBAlloc obM info.allocId aSt hobM hbkM hgSt
-              have hNotW : ¬ CellInWrittenRegion outBufs info.allocId aSt.dims (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) := by
-                rintro ⟨obW, hobW, hbkW, _, cW, hcW, hFoldEq⟩
-                obtain ⟨kW, hkW, hgkW⟩ := List.getElem_of_mem hobW
-                obtain ⟨oW, hoW, hClsW⟩ := hOutClassify kW obW (by rw [List.getElem?_eq_getElem hkW, hgkW])
-                rcases hClsW with ⟨jW, ob0W, _, hob0W, _, hContPW⟩ | ⟨bW, infoW, hfbW, _, hLvW, rfl⟩
-                · obtain ⟨hBkEqW, _, _⟩ := hContPW cW hcW
-                  exact (hInv.live_alloc_disj_ext hfb hLv).2 ob0W (List.mem_of_getElem? hob0W) (hBkEqW.symm.trans hbkW)
-                · have hbMW := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbW
-                  have hLPW := hInv.hLiveProps bW infoW (hbMW.2 ▸ hfbW) hLvW
-                  have hBkEqW := (hLPW.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW).1
-                  rw [hBkEqW, BufBacking.alloc.injEq] at hbkW
-                  have hSymEq : bW.sym = b.sym := by
-                    by_contra hne
-                    exact hInv.hLiveDisj bW.sym b.sym infoW info hne hLvW hLv hbkW
-                  rw [hSymEq, hLv, Option.some.injEq] at hLvW; subst infoW
-                  obtain ⟨_, hcFullW, hMapEqW⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
-                  rw [hMapEqW, hDSt] at hFoldEq
-                  have hEqC := hLP.2.2.2.2.2.2.2.2.1 cW c hcFullW hcFull hFoldEq
-                  have hcCur' : info.curBuf.ContainsCoord c :=
-                    (ContainsCoord_congr info.curBuf (fun d hd => hEqC d (by rw [hLP.2.2.2.1, ← hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; exact hd))).mp hcW
-                  exact hNotCur ⟨⟨kW, oW, hoW, hbMW.2.symm.trans hSymEq⟩, hcCur'⟩
-              unfold Heap.readBuf
-              rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
-              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg', hgSt, hAl', hAlSt, Alloc.read, hD']
-              exact hC' (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) hNotW
-            · have hg' := hCBSameOut info.allocId aSt hInM hgSt
-              unfold Heap.readBuf
-              rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
-              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg', hgSt]
+        obtain ⟨hFullDims, hFullCM, _⟩ := hLP.2.2.2.2.2.2.1
+        have hFoldFullEq : ∀ x : Coord, foldCoord info.allocDims (info.fullBuf.toAllocCoord x) = foldCoord info.allocDims x := by
+          intro x
+          apply foldCoord_congr
+          intro d hd
+          have hdB : d < info.fullBuf.rank := by unfold BufferVal.rank; rw [hFullDims]; exact hd
+          exact toAllocCoord_identity_getD (by rw [hLP.2.2.2.1]; exact hFullCM) x hdB
+        have hWritten : ∀ c : Coord, info.fullBuf.ContainsCoord c →
+            (∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) →
+            info.curBuf.ContainsCoord c →
+            h'.readBuf info.fullBuf c = mb.data c := by
+          rintro c hcFull ⟨k, o, ho, hoB⟩ hcCur
+          have hkB : k < outBufs.length := by have := (List.getElem?_eq_some_iff.mp ho).1; omega
+          have hLkK := (lookupBuffers_ok_iff.mp hLkOut').2 k o.buffer outBufs[k]
+            (by rw [List.getElem?_map, ho]; rfl) (List.getElem?_eq_getElem hkB)
+          rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkK
+          have hNE : info.curBuf.isEmpty = false := by
+            cases hE : info.curBuf.isEmpty with | false => rfl | true =>
+            exact False.elim ((isEmpty_iff_no_coord hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1).mp hE c hcCur)
+          obtain ⟨hBkEq, _, hMapEq⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 c hcCur
+          have hNN : info.curBuf.isNull = false := by simp [BufferVal.isNull, hBkEq, BufBacking.isNone]
+          have hR := hCBPost k info.curBuf (by rw [List.getElem?_eq_getElem hkB, ← hLkK]) hNN hNE c hcCur
+          rw [← readBuf_view_eq h' hcCur (hBkEq.trans hLP.2.2.2.2.1.symm) hcFull hMapEq, hR]
+          have heobK : k < eOutBoxesR.length := by omega
+          rw [hOpEq k o info.curBuf eOutBoxesR[k] ho (by rw [List.getElem?_eq_getElem hkB, ← hLkK]) (List.getElem?_eq_getElem heobK) c hcCur]
+          obtain ⟨outMB, hOutMB, hDataK⟩ := hOutData k o ho
+          rw [hoB, hmb, Option.some.injEq] at hOutMB; subst outMB
+          exact (hDataK c).symm
+        have hUntouched : ∀ c : Coord, info.fullBuf.ContainsCoord c →
+            ((∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) →
+              ∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) →
+            h'.readBuf info.fullBuf c = st.heap.readBuf info.fullBuf c := by
+          intro c hcFull hDisj
+          by_cases hInM : info.allocId ∈ outBufs.filterMap BufferVal.allocId?
+          · obtain ⟨obM, hobM, hidM⟩ := List.mem_filterMap.mp hInM
+            unfold BufferVal.allocId? BufBacking.allocId? at hidM
+            cases hbkM : obM.backing with | none | const _ => simp [hbkM] at hidM | alloc id' =>
+            simp only [hbkM, Option.some.injEq] at hidM; subst id'
+            obtain ⟨a', hg', hD', _, _, hAl', hC'⟩ := hCBAlloc obM info.allocId aSt hobM hbkM hgSt
+            have hNotW : ¬ CellInWrittenRegion outBufs info.allocId aSt.dims (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) := by
+              rintro ⟨obW, hobW, hbkW, _, cW, hcW, hFoldEq⟩
+              obtain ⟨kW, hkW, hgkW⟩ := List.getElem_of_mem hobW
+              obtain ⟨oW, hoW, hClsW⟩ := hOutClassify kW obW (by rw [List.getElem?_eq_getElem hkW, hgkW])
+              rcases hClsW with ⟨jW, ob0W, _, hob0W, _, hContPW⟩ | ⟨bW, infoW, hfbW, _, hLvW, rfl⟩
+              · obtain ⟨hBkEqW, _, _⟩ := hContPW cW hcW
+                exact (hInv.live_alloc_disj_ext hfb hLv).2 ob0W (List.mem_of_getElem? hob0W) (hBkEqW.symm.trans hbkW)
+              · have hbMW := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbW
+                have hLPW := hInv.hLiveProps bW infoW (hbMW.2 ▸ hfbW) hLvW
+                have hBkEqW := (hLPW.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW).1
+                rw [hBkEqW, BufBacking.alloc.injEq] at hbkW
+                have hSymEq : bW.sym = b.sym := by
+                  by_contra hne
+                  exact hInv.hLiveDisj bW.sym b.sym infoW info hne hLvW hLv hbkW
+                rw [hSymEq, hLv, Option.some.injEq] at hLvW; subst infoW
+                obtain ⟨_, _, hMapEqW⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
+                rw [hMapEqW, hDSt, hFoldFullEq cW, hFoldFullEq c] at hFoldEq
+                exact hDisj ⟨kW, oW, hoW, hbMW.2.symm.trans hSymEq⟩ cW hcW hFoldEq.symm
+            unfold Heap.readBuf
+            rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg', hgSt, hAl', hAlSt, Alloc.read, hD']
+            exact hC' (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) hNotW
+          · have hg' := hCBSameOut info.allocId aSt hInM hgSt
+            unfold Heap.readBuf
+            rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg', hgSt]
         constructor
-        · intro c hcFull
+        · intro hStFolds c hcFull
+          have hFullInj := hInv.live_fullBuf_inj_of_storeAt_folds hfb hLv hStFolds
           by_cases hW : (∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) ∧ info.curBuf.ContainsCoord c
-          · exact Or.inr ((hCellCases c hcFull).1 hW)
-          · rw [(hCellCases c hcFull).2 hW]; exact hValOld c hcFull
+          · exact Or.inr (hWritten c hcFull hW.1 hW.2)
+          · rw [hUntouched c hcFull (fun hOut cW hcW hFold => by
+              obtain ⟨_, hcFullW, _⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
+              have hEqC := hFullInj cW c hcFullW hcFull (by rw [hFoldFullEq cW, hFoldFullEq c]; exact hFold.symm)
+              have hcCur' : info.curBuf.ContainsCoord c :=
+                (ContainsCoord_congr info.curBuf (fun d hd => hEqC d (by rw [hLP.2.2.2.1, ← hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; exact hd))).mp hcW
+              exact hW ⟨hOut, hcCur'⟩)]
+            exact hValOld hStFolds c hcFull
         · intro c hcFull hDone'
-          rcases hDone' with hOld | ⟨k, o, eobR, ho, heobR, hoB, hcE⟩
-          · by_cases hW : (∃ (k : Nat) (o : FuncOutput), sf.orig.outputs[k]? = some o ∧ o.buffer = b.sym) ∧ info.curBuf.ContainsCoord c
-            · exact (hCellCases c hcFull).1 hW
-            · rw [(hCellCases c hcFull).2 hW]; exact hDoneOld c hcFull hOld
+          rcases hDone' with ⟨hOld, hSlotDisj⟩ | ⟨k, o, eobR, ho, heobR, hoB, hcE⟩
+          · rw [hUntouched c hcFull (fun hOut => hSlotDisj b info hfb rfl hLv hOut)]
+            exact hDoneOld c hcFull hOld
           · have hkB : k < outBufs.length := by have := (List.getElem?_eq_some_iff.mp ho).1; omega
             have hLkK := (lookupBuffers_ok_iff.mp hLkOut').2 k o.buffer outBufs[k]
               (by rw [List.getElem?_map, ho]; rfl) (List.getElem?_eq_getElem hkB)
             rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkK
             have hcCur : info.curBuf.ContainsCoord c :=
               (hOutDom k o info.curBuf eobR ho (by rw [List.getElem?_eq_getElem hkB, ← hLkK]) heobR c).mpr hcE
-            exact (hCellCases c hcFull).1 ⟨⟨k, o, ho, hoB⟩, hcCur⟩
+            exact hWritten c hcFull ⟨k, o, ho, hoB⟩ hcCur
     · -- `FuncPostDone`
-      refine ⟨fun _ _ h => Or.inl h, fun o ho => ?_⟩
+      refine ⟨⟨fun v c hNone hD => Or.inl ⟨hD, fun b info _ hv hLv => by rw [← hv, hNone] at hLv; cases hLv⟩,
+        fun b info _ _ hNoProd c hD => Or.inl ⟨hD, fun b' info' _ hEq _ hOut => by
+          obtain ⟨k, o, ho, hoB⟩ := hOut
+          have hProd : ctx.spec.findProducer? b.sym = some sf.orig :=
+            (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hfMem, o, List.mem_of_getElem? ho, hoB.trans hEq.symm⟩
+          exact absurd (hComp.symm ▸ LoopNest.Ancestor.refl r) (hNoProd sf.orig hProd)⟩,
+        fun b info hfb hLv c hD hDisj => Or.inl ⟨hD, fun b' info' hfb' hEq hLv' _ => by
+          rw [← hEq, hLv, Option.some.injEq] at hLv'; subst info'; exact hDisj⟩⟩,
+        fun v c hNotOut hD => Or.inl ⟨hD, fun _ _ _ hv _ ⟨_, o, ho, hoB⟩ =>
+          absurd (hoB.trans hv.symm) (hNotOut o (List.mem_of_getElem? ho))⟩,
+        fun o ho => ?_⟩
       obtain ⟨k, hkO, hgkO⟩ := List.getElem_of_mem ho
       have hkOB : k < outBoxesR.length := by omega
       have hkER : k < eOutBoxesR.length := by omega
@@ -6587,7 +8533,7 @@ theorem emitCall_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
     (hk : sf.orig.kind = .call opId origScalars attrs)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig) :
-    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st') := by
+    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st') := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   unfold emitFunc; rw [hk]
@@ -6644,7 +8590,7 @@ theorem emitCall_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
         have hLP := hInv.hLiveProps bo info (hboMem.2 ▸ hfbo) hLv
         have hLkB : env.lookupBuf o.buffer = some info.curBuf := hboMem.2 ▸ hLP.2.2.2.2.2.2.2.2.2.2.1
         rw [hLkB, Option.some.injEq] at hLkK; subst ob
-        exact Or.inr ⟨bo, info, hfbo, hInt, hLv, rfl, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
+        exact Or.inr ⟨bo, info, hfbo, hInt, hLv, rfl, (hInv.live_curBuf_nsa_and_inj (hboMem.2 ▸ hfbo) hLv hProd hComp).1⟩
   -- Check `ValidCallArgs sf.orig attrs inBufsC outBufsC st.heap`!
   have hValid : ValidCallArgs sf.orig attrs inBufsC outBufsC st.heap := by
     refine ⟨hLenInC, hLenOutC, hInLive, ?_, ?_, ?_, ?_⟩
@@ -6783,8 +8729,9 @@ theorem emitCall_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
     rw [loopNest_get?_eq hs1] at hnd
     obtain ⟨⟨stp, hStp, _⟩, _⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hnd)
     exact ⟨stp, hStp⟩
-  have hMonoR := (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).2.2.2 hLoopSteps |>.1
-    r hInv.hr env hInv.hAg0 (fun a ha1 hAnc => (hInv.hAncLV a ha1 hAnc).1)
+  have hRSub := (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).1
+  have hMonoR := (slideAndFold_mono_reqBox ctx.ha ctx.hSan hRSub cctx.hReq hLoopSteps cctx.hSlide).1
+    r hInv.hr env hInv.hAg0 hInv.foldIntEnv
   have hTotPre : ∀ (j : Nat) (ob : BufferVal),
       outBufsC[j]? = some ob → ob.isNull = false → ob.isEmpty = false →
       ∀ c : Coord, ob.ContainsCoord c →
@@ -6825,7 +8772,7 @@ theorem emitCall_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
         | zero => simp at ha' hb'; subst ha'; subst hb'; exact hx
         | succ idx' => exact ih hxr idx' a b' (by simpa using ha') (by simpa using hb')
     have hScopeO := hAuxM hOBR j o outBoxesR[j] ho (List.getElem?_eq_getElem hjOB)
-    have hDimSub := hMonoR bo hboMem.1 hnc outBoxesR[j] (hboMem.2 ▸ hScopeO)
+    have hDimSub := (hMonoR bo hboMem.1 hnc).2 outBoxesR[j] (hboMem.2 ▸ hScopeO)
     have hEvJ := hEvR j outBoxesR[j] eOutBoxesR[j] (List.getElem?_eq_getElem hjOB) (List.getElem?_eq_getElem hjER)
     obtain ⟨hLenE, hMapE⟩ := evalPureBox_getElem?_ok hEvJ
     have hcReq : Box.ContainsCoord (cctx.reqBox bo.sym) c := by
@@ -6958,19 +8905,18 @@ theorem SimInv.lookupCopyBuf {ctx : SimCtx} {r : LoopRef} {env : Env} {live : Li
 
 /-- Helper: every coordinate `cSrc` produced by copy edge `sinp` at `cFull ∈ eobR` (matching `inCrop`)
     lies inside `rawIn := computeInputBounds sf.toFunc sinp.toFuncInput [obRoot]` evaluated at `sanEnv`. -/
-theorem copyEdge_src_in_rawIn {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {sanEnv curEnv : Env}
-    (hAg0 : ∀ v, OkVarAtScope spec ap.resolved ap.sanitizer 0 v → curEnv v = sanEnv v)
-    {sf : SanitizedFunc} (hsf : sf ∈ ap.sanFuncs)
+theorem copyEdge_src_in_rawIn {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {sanEnv curEnv : Env}
+    (hAg0 : ∀ v, OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0 v → curEnv v = sanEnv v)
+    {sf : SanitizedFunc} (hsf : sf ∈ fp.base.sanFuncs)
     {copyOp : Option CopyOpId} {isPadded : Bool} (hk : sf.orig.kind = .copy copyOp isPadded)
     {o : FuncOutput} (ho : sf.orig.outputs = [o])
     {r : LoopRef} (hr : r < spec.loops.size)
-    (hAncLV : ∀ a, 1 ≤ a → spec.loops.Ancestor a r →
-      (∃ v : Int, curEnv (ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ap.findScope? a = some sa → ∃ stp : Int, evalPureInt fnEnv curEnv sa.step = .ok stp)
+    (hFInt : FoldIntEnv fp r curEnv)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
     {obR ob0 : BoxExpr} {eobR : List (Option Int × Option Int)}
-    (hObR : ap.scopeBoundsAt r o.buffer = some obR)
-    (hOb0 : ap.scopeBoundsAt 0 o.buffer = some ob0)
+    (hObR : fp.curBoundsAt r o.buffer = some obR)
+    (hOb0 : fp.base.scopeBoundsAt 0 o.buffer = some ob0)
     (hEvR : evalPureBox fnEnv curEnv obR = .ok eobR)
     {cFull cSrc : Coord} (hcR : MathBuf.CoordInOptBox eobR cFull)
     {sinp : SanitizedFuncInput} (hsinp : sinp ∈ sf.inputs)
@@ -6984,21 +8930,24 @@ theorem copyEdge_src_in_rawIn {spec : PipelineSpec} {ap : AnalyzedPipeline}
     ∀ (d : Nat) (compIv : IntervalExpr) (outIv : Option Int × Option Int),
       rawIn[d]? = some compIv → evalPureInterval fnEnv sanEnv compIv = .ok outIv →
       OptIntervalContains outIv (cSrc.getD d 0) := by
+  have ha := hf.base_valid
   have hv := ha.resolved_valid
   have hfMem := (ha.sanFuncs_props sf hsf).1
   have h0Lt : 0 < spec.loops.size := by unfold LoopNest.size; omega
   have h0Anc : spec.loops.Ancestor 0 r := LoopNest.root_ancestor hv.tree_wf hr
-  have hOBR : sf.orig.outputs.mapM (fun o' => ap.scopeBoundsAt r o'.buffer) = some [obR] := by
+  have hOBR : sf.orig.outputs.mapM (fun o' => fp.curBoundsAt r o'.buffer) = some [obR] := by
     simp [ho, hObR, bind, Option.bind, pure]
   obtain ⟨outBoxes0, eOutBoxes0, hOB0, hLen0, hLenE0, hEv0, hSub0⟩ :=
-    evalOutBoxes_to_anc ha hsf hr h0Anc hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+    evalOutBoxes_to_anc hf hsf hr h0Anc hFInt hAncLV hOBR (eOutBoxesR := [eobR]) rfl
       (fun k ob eob h1 h2 => by cases k with | zero => simp at h1 h2; subst h1; subst h2; exact hEvR | succ _ => simp at h1)
   cases outBoxes0 with | nil => simp [ho] at hLen0 | cons ob0' rest0 =>
   cases rest0 with | cons _ _ => simp [ho] at hLen0 | nil =>
   cases eOutBoxes0 with | nil => simp at hLenE0 | cons eob0 erest0 =>
   cases erest0 with | cons _ _ => simp at hLenE0 | nil =>
   have hOb0Eq : ob0' = ob0 := by
-    simp only [ho, List.mapM_cons, List.mapM_nil, bind, Option.bind, pure, hOb0, Option.some.injEq, List.cons.injEq] at hOB0
+    simp only [ho, List.mapM_cons, List.mapM_nil, bind, Option.bind, pure] at hOB0
+    have hCur0 : fp.curBoundsAt 0 o.buffer = some ob0 := hOb0
+    rw [hCur0] at hOB0; simp only [Option.some.injEq, List.cons.injEq] at hOB0
     exact hOB0.1.symm
   subst ob0'
   obtain ⟨bo, hfbo, hDimsNd, _, _, hInOutValid⟩ := hv.funcs_outputs_valid sf.orig hfMem o (by simp [ho])
@@ -7289,8 +9238,8 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
     (hLkPad : match padSym? with
       | none => padBuf? = none
       | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-          (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId)
-    (hEval : EvalStmt ctx.rtEnv env st (emitCopyEdge ctx.ap copyOp o sinp padSym?) (.ok st')) :
+          (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId)
+    (hEval : EvalStmt ctx.rtEnv env st (emitCopyEdge ctx.fp copyOp o sinp padSym?) (.ok st')) :
     let dstRank := (ctx.ap.spec.findBuffer? o.buffer).map (·.dims.length) |>.getD 0
     let hasInCrop := !edgeInputCropImplied o dstRank sinp.orig
     let hasOutCrop := sinp.outputCrop.any (fun iv => iv.min.isSome || iv.max.isSome)
@@ -7323,10 +9272,10 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
   have hbsMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbs
   obtain ⟨bd, hfbd, hDimsNd, _⟩ := hv.funcs_outputs_valid sf.orig hfMem o (by simp [ho])
   have hbdMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbd
-  have hSrcLt : (inputSymForUse ctx.ap sinp.orig.buffer).id < ctx.ap.nextVarId := by
-    rw [← hbsMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbsMem.1
-  have hDstLt : o.buffer.id < ctx.ap.nextVarId := by
-    rw [← hbdMem.2]; exact bufSym_lt_nextVarId ctx.ha hbdMem.1
+  have hSrcLt : (inputSymForUse ctx.ap sinp.orig.buffer).id < ctx.fp.nextVarId :=
+    Nat.lt_of_lt_of_le (by rw [← hbsMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbsMem.1) ctx.hf.nextVarId_ge
+  have hDstLt : o.buffer.id < ctx.fp.nextVarId :=
+    Nat.lt_of_lt_of_le (by rw [← hbdMem.2]; exact bufSym_lt_nextVarId ctx.ha hbdMem.1) ctx.hf.nextVarId_ge
   have hRtExpr := ctx.hRef.exprFns_eq
   unfold emitCopyEdge at hEval
   dsimp only at hEval
@@ -7334,15 +9283,15 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
   set hasInCrop := !edgeInputCropImplied o dstRank sinp.orig
   set hasOutCrop := sinp.outputCrop.any (fun iv => iv.min.isSome || iv.max.isSome)
   set hasOutSlice := sinp.outputSlice.any Option.isSome
-  set srcView : Var := ⟨ctx.ap.nextVarId⟩
-  set dstCropView : Var := ⟨ctx.ap.nextVarId + 1⟩
-  set dstSliceView : Var := ⟨ctx.ap.nextVarId + 2⟩
+  set srcView : Var := ⟨ctx.fp.nextVarId⟩
+  set dstCropView : Var := ⟨ctx.fp.nextVarId + 1⟩
+  set dstSliceView : Var := ⟨ctx.fp.nextVarId + 2⟩
   set src0 := inputSymForUse ctx.ap sinp.orig.buffer
   set dst0 := o.buffer
   set srcX := sinp.bounds.map (fun iv => iv.min.getD (.const 0))
   -- Step 1: Peel `hasInCrop` wrapper.
   have hStep1 : ∃ (env1 : Env) (inCropBox? : Option (List (Option Int × Option Int))) (srcFinalBuf : BufferVal),
-      (∀ v : Var, v.id < ctx.ap.nextVarId → env1 v = env v) ∧
+      (∀ v : Var, v.id < ctx.fp.nextVarId → env1 v = env v) ∧
       env1.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf ∧
       (if hasInCrop then
         ∃ ib, inCropBox? = some ib ∧ evalPureBox ctx.opEnv.exprFns env sinp.inputCrop = .ok ib ∧
@@ -7376,14 +9325,14 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
         | ok eb =>
           rw [hEB, Except.ok.injEq] at hPureB; subst hPureB
           refine ⟨env.set srcView (.buf (srcBuf0.cropBuffer eb)), some eb, srcBuf0.cropBuffer eb,
-            fun v hvLt => env_set_fresh_eq (bound := ctx.ap.nextVarId) (Nat.le_refl _) hvLt,
+            fun v hvLt => env_set_fresh_eq (bound := ctx.fp.nextVarId) (Nat.le_refl _) hvLt,
             by simp [Env.lookupBuf, Env.set, RuntimeVal.asBuf?], ⟨eb, rfl, rfl, rfl⟩, ?_⟩
           cases hOC : hasOutCrop <;> cases hOS : hasOutSlice <;>
             simp only [hOC, hOS, Bool.false_eq_true, ↓reduceIte] at hBody ⊢ <;> exact hBody
   obtain ⟨env1, inCropBox?, srcFinalBuf, hAg1, hLkSrc1, hICSpec, hEval1⟩ := hStep1
   -- Step 2: Peel `hasOutCrop` wrapper.
   have hStep2 : ∃ (env2 : Env) (outCropBox : List (Option Int × Option Int)) (dstAfterCropBuf : BufferVal),
-      (∀ v : Var, v.id < ctx.ap.nextVarId → env2 v = env v) ∧
+      (∀ v : Var, v.id < ctx.fp.nextVarId → env2 v = env v) ∧
       env2.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf ∧
       env2.lookupBuf (if hasOutCrop then dstCropView else dst0) = some dstAfterCropBuf ∧
       evalPureBox ctx.opEnv.exprFns env sinp.outputCrop = .ok outCropBox ∧
@@ -7415,20 +9364,20 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
         | ok eb =>
           rw [hEB, Except.ok.injEq] at hPureB; subst hPureB
           have hPureB0 : evalPureBox ctx.opEnv.exprFns env sinp.outputCrop = .ok eb := by
-            rw [← evalPureBox_agreeOn_scope hOCSafe (fun v hv0 => hAg1 v (var_lt_nextVarId_of_okVar ctx.ha hv0))]
+            rw [← evalPureBox_agreeOn_scope hOCSafe (fun v hv0 => hAg1 v (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha hv0) ctx.hf.nextVarId_ge))]
             exact hEB
           have hSrcNeDC : (if hasInCrop then srcView else src0) ≠ dstCropView := by
             split
             · intro h; simp [srcView, dstCropView] at h
-            · intro h; have : src0.id = ctx.ap.nextVarId + 1 := congrArg Var.id h; omega
+            · intro h; have : src0.id = ctx.fp.nextVarId + 1 := congrArg Var.id h; omega
           refine ⟨env1.set dstCropView (.buf (dstBuf0.cropBuffer eb)), eb, dstBuf0.cropBuffer eb,
-            fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.ap.nextVarId) (by simp [dstCropView]) hvLt]; exact hAg1 v hvLt,
+            fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.fp.nextVarId) (by simp [dstCropView]) hvLt]; exact hAg1 v hvLt,
             by unfold Env.lookupBuf; rw [Env.set_ne env1 _ hSrcNeDC]; exact hLkSrc1,
             by simp [Env.lookupBuf, Env.set, RuntimeVal.asBuf?], hPureB0, rfl, hBody⟩
   obtain ⟨env2, outCropBox, dstAfterCropBuf, hAg2, hLkSrc2, hLkDst2, hEvOC, hOCSpec, hEval2⟩ := hStep2
   -- Step 3: Peel `hasOutSlice` wrapper.
   have hStep3 : ∃ (env3 : Env) (sliceVals : List (Option Int)) (dstFinalBuf : BufferVal),
-      (∀ v : Var, v.id < ctx.ap.nextVarId → env3 v = env v) ∧
+      (∀ v : Var, v.id < ctx.fp.nextVarId → env3 v = env v) ∧
       env3.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf ∧
       env3.lookupBuf (if hasOutSlice then dstSliceView else (if hasOutCrop then dstCropView else dst0)) = some dstFinalBuf ∧
       evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} sinp.outputSlice = .ok (sliceVals, {}) ∧
@@ -7461,14 +9410,14 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
           rcases hPureS with ⟨rfl, rfl⟩
           have hPureS0 : evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} sinp.outputSlice = .ok (sv, {}) := by
             rw [← evalOptIntExprList_agreeOn ctx.opEnv.exprFns (fun _ => false) {} sinp.outputSlice
-              (fun v hv0 => hAg2 v (var_lt_nextVarId_of_okVar ctx.ha (hSlSafe.2.2 v hv0)))]
+              (fun v hv0 => hAg2 v (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha (hSlSafe.2.2 v hv0)) ctx.hf.nextVarId_ge))]
             exact hSV
           have hSrcNeDS : (if hasInCrop then srcView else src0) ≠ dstSliceView := by
             split
             · intro h; simp [srcView, dstSliceView] at h
-            · intro h; have : src0.id = ctx.ap.nextVarId + 2 := congrArg Var.id h; omega
+            · intro h; have : src0.id = ctx.fp.nextVarId + 2 := congrArg Var.id h; omega
           exact ⟨env2.set dstSliceView (.buf (dstAfterCropBuf.sliceBuffer sv)), sv, dstAfterCropBuf.sliceBuffer sv,
-            fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.ap.nextVarId) (by simp [dstSliceView]) hvLt]; exact hAg2 v hvLt,
+            fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.fp.nextVarId) (by simp [dstSliceView]) hvLt]; exact hAg2 v hvLt,
             by unfold Env.lookupBuf; rw [Env.set_ne env2 _ hSrcNeDS]; exact hLkSrc2,
             by simp [Env.lookupBuf, Env.set, RuntimeVal.asBuf?], hPureS0, rfl, hBody⟩
   obtain ⟨env3, sliceVals, dstFinalBuf, hAg3, hLkSrc3, hLkDst3, hEvOS, hOSSpec, hEval3⟩ := hStep3
@@ -7525,7 +9474,7 @@ theorem emitCopyEdge_inv {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
           rw [bindOutputCoords_getElem env3 hDimsNd c (by rw [List.getElem?_eq_getElem hidx, hgw]),
               bindOutputCoords_getElem env hDimsNd c (by rw [List.getElem?_eq_getElem hidx, hgw])]
         · rw [bindOutputCoords_not_mem env3 o.dims c hInD, bindOutputCoords_not_mem env o.dims c hInD]
-          exact hAg3 w (var_lt_nextVarId_of_okVar ctx.ha hOkW)
+          exact hAg3 w (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha hOkW) ctx.hf.nextVarId_ge)
       -- Prove `evalIntExprList` agrees on `srcX` by induction on `srcX`!
       suffices ∀ (es : List Expr) (s0 : RuntimeState),
           isPureExprList es = true →
@@ -7679,7 +9628,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
     (hLkPad : match padSym? with
       | none => padBuf? = none
       | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-          (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId)
+          (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId)
     {inCropBox : List (Option Int × Option Int)}
     {outCropBox : List (Option Int × Option Int)}
     {sliceVals : List (Option Int)}
@@ -7696,7 +9645,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
       let dstFinalBuf := if hasOutSlice then dstAfterCropBuf.sliceBuffer sliceVals else dstAfterCropBuf
       let srcX := sinp.bounds.map (fun iv => iv.min.getD (.const 0))
       execCopyStmt ctx.opEnv.exprFns (fun _ => true) env st srcFinalBuf srcX dstFinalBuf o.dims padBuf? = .ok st') :
-    EvalStmt ctx.rtEnv env st (emitCopyEdge ctx.ap copyOp o sinp padSym?) (.ok st') := by
+    EvalStmt ctx.rtEnv env st (emitCopyEdge ctx.fp copyOp o sinp padSym?) (.ok st') := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   obtain ⟨k, hkI, hgkI⟩ := List.getElem_of_mem hsinp
@@ -7708,27 +9657,27 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
   have hbsMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbs
   obtain ⟨bd, hfbd, hDimsNd, _⟩ := hv.funcs_outputs_valid sf.orig hfMem o (by simp [ho])
   have hbdMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbd
-  have hSrcLt : (inputSymForUse ctx.ap sinp.orig.buffer).id < ctx.ap.nextVarId := by
-    rw [← hbsMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbsMem.1
-  have hDstLt : o.buffer.id < ctx.ap.nextVarId := by
-    rw [← hbdMem.2]; exact bufSym_lt_nextVarId ctx.ha hbdMem.1
+  have hSrcLt : (inputSymForUse ctx.ap sinp.orig.buffer).id < ctx.fp.nextVarId :=
+    Nat.lt_of_lt_of_le (by rw [← hbsMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbsMem.1) ctx.hf.nextVarId_ge
+  have hDstLt : o.buffer.id < ctx.fp.nextVarId :=
+    Nat.lt_of_lt_of_le (by rw [← hbdMem.2]; exact bufSym_lt_nextVarId ctx.ha hbdMem.1) ctx.hf.nextVarId_ge
   have hRtExpr := ctx.hRef.exprFns_eq
   unfold emitCopyEdge; dsimp only
   set dstRank := (ctx.ap.spec.findBuffer? o.buffer).map (·.dims.length) |>.getD 0
   set hasInCrop := !edgeInputCropImplied o dstRank sinp.orig
   set hasOutCrop := sinp.outputCrop.any (fun iv => iv.min.isSome || iv.max.isSome)
   set hasOutSlice := sinp.outputSlice.any Option.isSome
-  set srcView : Var := ⟨ctx.ap.nextVarId⟩
-  set dstCropView : Var := ⟨ctx.ap.nextVarId + 1⟩
-  set dstSliceView : Var := ⟨ctx.ap.nextVarId + 2⟩
+  set srcView : Var := ⟨ctx.fp.nextVarId⟩
+  set dstCropView : Var := ⟨ctx.fp.nextVarId + 1⟩
+  set dstSliceView : Var := ⟨ctx.fp.nextVarId + 2⟩
   set src0 := inputSymForUse ctx.ap sinp.orig.buffer
   set dst0 := o.buffer
   set srcX := sinp.bounds.map (fun iv => iv.min.getD (.const 0))
   set srcFinalBuf := if hasInCrop then srcBuf0.cropBuffer inCropBox else srcBuf0
   set dstAfterCropBuf := if hasOutCrop then dstBuf0.cropBuffer outCropBox else dstBuf0
   set dstFinalBuf := if hasOutSlice then dstAfterCropBuf.sliceBuffer sliceVals else dstAfterCropBuf
-  -- Helper: transport `execCopyStmt` from `env` to any `env'` agreeing on `< ctx.ap.nextVarId`.
-  have hExecTrans : ∀ (env' : Env), (∀ v : Var, v.id < ctx.ap.nextVarId → env' v = env v) →
+  -- Helper: transport `execCopyStmt` from `env` to any `env'` agreeing on `< ctx.fp.nextVarId`.
+  have hExecTrans : ∀ (env' : Env), (∀ v : Var, v.id < ctx.fp.nextVarId → env' v = env v) →
       execCopyStmt ctx.rtEnv.exprFns (fun _ => true) env' st srcFinalBuf srcX dstFinalBuf o.dims padBuf? = .ok st' := by
     intro env' hAg
     rw [hRtExpr]
@@ -7760,7 +9709,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
           rw [bindOutputCoords_getElem env' hDimsNd c (by rw [List.getElem?_eq_getElem hidx, hgw]),
               bindOutputCoords_getElem env hDimsNd c (by rw [List.getElem?_eq_getElem hidx, hgw])]
         · rw [bindOutputCoords_not_mem env' o.dims c hInD, bindOutputCoords_not_mem env o.dims c hInD]
-          exact hAg w (var_lt_nextVarId_of_okVar ctx.ha hOkW)
+          exact hAg w (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha hOkW) ctx.hf.nextVarId_ge)
       suffices ∀ (es : List Expr) (s0 : RuntimeState), isPureExprList es = true →
           (∀ e ∈ es, ∀ w, exprMentionsVar w e = true →
             bindOutputCoords env' o.dims c w = bindOutputCoords env o.dims c w) →
@@ -7789,7 +9738,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
     exact hExec
   -- Build from inside out: s0 (copyStmt) → s1 (sliceBuffer) → s2 (cropBuffer dst) → s3 (cropBuffer src).
   have hBuildS1 : ∀ (env2 : Env),
-      (∀ v : Var, v.id < ctx.ap.nextVarId → env2 v = env v) →
+      (∀ v : Var, v.id < ctx.fp.nextVarId → env2 v = env v) →
       env2.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf →
       env2.lookupBuf (if hasOutCrop then dstCropView else dst0) = some dstAfterCropBuf →
       EvalStmt ctx.rtEnv env2 st
@@ -7801,7 +9750,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
         (.ok st') := by
     intro env2 hAg2 hSrc2 hDst2
     have hMkCopy : ∀ (env3 : Env),
-        (∀ v : Var, v.id < ctx.ap.nextVarId → env3 v = env v) →
+        (∀ v : Var, v.id < ctx.fp.nextVarId → env3 v = env v) →
         env3.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf →
         env3.lookupBuf (if hasOutSlice then dstSliceView else (if hasOutCrop then dstCropView else dst0)) = some dstFinalBuf →
         EvalStmt ctx.rtEnv env3 st
@@ -7828,20 +9777,20 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
         rw [hRtExpr]
         refine (evalOptIntExprList_of_pure_ok_iff hSlSafe.1).mpr ⟨?_, rfl⟩
         rw [evalOptIntExprList_agreeOn ctx.opEnv.exprFns (fun _ => false) {} sinp.outputSlice
-          (fun v hv0 => hAg2 v (var_lt_nextVarId_of_okVar ctx.ha (hSlSafe.2.2 v hv0)))]
+          (fun v hv0 => hAg2 v (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha (hSlSafe.2.2 v hv0)) ctx.hf.nextVarId_ge))]
         exact hEvOS
       have hSrcNeDS : (if hasInCrop then srcView else src0) ≠ dstSliceView := by
         split
         · intro h; simp [srcView, dstSliceView] at h
-        · intro h; have : src0.id = ctx.ap.nextVarId + 2 := congrArg Var.id h; omega
+        · intro h; have : src0.id = ctx.fp.nextVarId + 2 := congrArg Var.id h; omega
       have hDstF : dstFinalBuf = dstAfterCropBuf.sliceBuffer sliceVals := by simp [dstFinalBuf, hOS]
       apply EvalStmt.sliceBuffer hDst2 hEvS2
       simpa [hOS] using hMkCopy (env2.set dstSliceView (.buf (dstAfterCropBuf.sliceBuffer sliceVals)))
-        (fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.ap.nextVarId) (by simp [dstSliceView]) hvLt]; exact hAg2 v hvLt)
+        (fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.fp.nextVarId) (by simp [dstSliceView]) hvLt]; exact hAg2 v hvLt)
         (by unfold Env.lookupBuf; rw [Env.set_ne env2 _ hSrcNeDS]; exact hSrc2)
         (by simp [hOS, hDstF, Env.lookupBuf, Env.set, RuntimeVal.asBuf?])
   have hBuildS2 : ∀ (env1 : Env),
-      (∀ v : Var, v.id < ctx.ap.nextVarId → env1 v = env v) →
+      (∀ v : Var, v.id < ctx.fp.nextVarId → env1 v = env v) →
       env1.lookupBuf (if hasInCrop then srcView else src0) = some srcFinalBuf →
       EvalStmt ctx.rtEnv env1 st
         (if hasOutCrop then
@@ -7865,18 +9814,18 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
       have hEvC1 : evalOptIntervalList ctx.rtEnv.exprFns (fun _ => true) env1 st sinp.outputCrop = .ok (outCropBox, st) := by
         rw [hRtExpr]
         refine (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_scope hOCSafe)).mpr ⟨?_, rfl⟩
-        rw [evalPureBox_agreeOn_scope hOCSafe (fun v hv0 => hAg1 v (var_lt_nextVarId_of_okVar ctx.ha hv0))]
+        rw [evalPureBox_agreeOn_scope hOCSafe (fun v hv0 => hAg1 v (Nat.lt_of_lt_of_le (var_lt_nextVarId_of_okVar ctx.ha hv0) ctx.hf.nextVarId_ge))]
         exact hEvOC
       have hLkD1 : env1.lookupBuf dst0 = some dstBuf0 := by
         unfold Env.lookupBuf; rw [hAg1 dst0 hDstLt]; exact hLkDst
       have hSrcNeDC : (if hasInCrop then srcView else src0) ≠ dstCropView := by
         split
         · intro h; simp [srcView, dstCropView] at h
-        · intro h; have : src0.id = ctx.ap.nextVarId + 1 := congrArg Var.id h; omega
+        · intro h; have : src0.id = ctx.fp.nextVarId + 1 := congrArg Var.id h; omega
       have hDAC : dstAfterCropBuf = dstBuf0.cropBuffer outCropBox := by simp [dstAfterCropBuf, hOC]
       apply EvalStmt.cropBuffer hLkD1 hEvC1
       simpa [hOC] using hBuildS1 (env1.set dstCropView (.buf (dstBuf0.cropBuffer outCropBox)))
-        (fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.ap.nextVarId) (by simp [dstCropView]) hvLt]; exact hAg1 v hvLt)
+        (fun v hvLt => by rw [env_set_fresh_eq (bound := ctx.fp.nextVarId) (by simp [dstCropView]) hvLt]; exact hAg1 v hvLt)
         (by unfold Env.lookupBuf; rw [Env.set_ne env1 _ hSrcNeDC]; exact hSrc1)
         (by simp [hOC, hDAC, Env.lookupBuf, Env.set, RuntimeVal.asBuf?])
   cases hIC : hasInCrop with
@@ -7894,7 +9843,7 @@ theorem emitCopyEdge_mk {ctx : SimCtx} {env : Env} {st st' : RuntimeState}
     have hSF : srcFinalBuf = srcBuf0.cropBuffer inCropBox := by simp [srcFinalBuf, hIC]
     apply EvalStmt.cropBuffer hLkSrc hEvIC'
     have hRes := hBuildS2 (env.set srcView (.buf (srcBuf0.cropBuffer inCropBox)))
-      (fun v hvLt => env_set_fresh_eq (bound := ctx.ap.nextVarId) (Nat.le_refl _) hvLt)
+      (fun v hvLt => env_set_fresh_eq (bound := ctx.fp.nextVarId) (Nat.le_refl _) hvLt)
       (by simp [hIC, hSF, Env.lookupBuf, Env.set, RuntimeVal.asBuf?])
     cases hOC : hasOutCrop <;> cases hOS : hasOutSlice <;>
       simp only [hIC, hOC, hOS, Bool.false_eq_true, ↓reduceIte] at hRes ⊢ <;> exact hRes
@@ -8007,7 +9956,7 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
       | some pv => isPadded = true ∧ ∃ padInp, sf.inputs = [sinp, padInp] ∧ pv = padInp.orig.buffer)
     {dstBuf0 : BufferVal} {obR : BoxExpr} {eobR : List (Option Int × Option Int)}
     (hLkDst : env.lookupBuf o.buffer = some dstBuf0)
-    (hObR : ctx.ap.scopeBoundsAt r o.buffer = some obR)
+    (hObR : ctx.fp.curBoundsAt r o.buffer = some obR)
     (hEvObR : evalPureBox ctx.opEnv.exprFns env obR = .ok eobR)
     (hDstDom : ∀ c : Coord, dstBuf0.ContainsCoord c ↔ MathBuf.CoordInOptBox eobR c)
     (hDstProps :
@@ -8027,7 +9976,7 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
         ∃ a_c, curSt.heap.get? dstId = some a_c ∧
           a_c.dims = a₀.dims ∧ a_c.elemSize = a₀.elemSize ∧ a_c.storage = a₀.storage ∧ a_c.alive = a₀.alive ∧
           ∀ key, ¬ CellInWrittenRegion [dstBuf0] dstId a₀.dims key → a_c.cells key = a₀.cells key)
-    (hEval : EvalStmt ctx.rtEnv env curSt (emitCopyEdge ctx.ap copyOp o sinp padSym?) (.ok curSt')) :
+    (hEval : EvalStmt ctx.rtEnv env curSt (emitCopyEdge ctx.fp copyOp o sinp padSym?) (.ok curSt')) :
     curSt'.sems = st.sems ∧ curSt'.trace = st.trace ∧ curSt'.nextTraceToken = st.nextTraceToken ∧
     curSt'.heap.allocs.length = st.heap.allocs.length ∧
     Heap.SameOutside (dstBuf0.allocId?.toList) st.heap curSt'.heap ∧
@@ -8082,7 +10031,7 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
       (match padSym? with
        | none => padBuf? = none
        | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-           (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId ∧
+           (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId ∧
            ∃ (bp : BufferExpr), ctx.spec.findBuffer? pv = some bp ∧ pb.rank = bp.dims.length ∧
              CoordMapInRange pb ∧
              ((∃ k : Nat, ctx.spec.inputs[k]? = some pv ∧ ctx.inBufs[k]? = some pb) ∨
@@ -8102,14 +10051,14 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
         exact hEq1 ▸ List.getElem_mem h1O
       obtain ⟨bp, pb, hfbp, hLkP, hPRk, hPCM, _, hPCls⟩ := hInv.lookupCopyBuf hLiveComp hsf hComp hPadMemO
       have hbpMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbp
-      have hPLt : (inputSymForUse ctx.ap padInp.orig.buffer).id < ctx.ap.nextVarId := by
-        rw [← hbpMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbpMem.1
+      have hPLt : (inputSymForUse ctx.ap padInp.orig.buffer).id < ctx.fp.nextVarId :=
+        Nat.lt_of_lt_of_le (by rw [← hbpMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbpMem.1) ctx.hf.nextVarId_ge
       exact ⟨some pb, pb, hLkP, rfl, hPLt, bp, hfbp, hPRk, hPCM, hPCls⟩
   obtain ⟨padBuf?, hPadInfo⟩ := hPadLookup
   have hLkPadSimple : match (generalizing := false) padSym? with
       | none => padBuf? = none
       | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-          (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId := by
+          (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId := by
     cases padSym? with
     | none => exact hPadInfo
     | some pv => obtain ⟨pb, h1, h2, h3, _⟩ := hPadInfo; exact ⟨pb, h1, h2, h3⟩
@@ -8244,7 +10193,9 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
       subst dstId
       obtain ⟨aSt, hgSt, _, hD, _⟩ := hLP.2.2.1
       rw [hgSt, Option.some.injEq] at hG; subst aSt
-      rw [hD]; exact hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      have hProdB : ctx.spec.findProducer? b.sym = some sf.orig :=
+        (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hfMem, o, by simp [ho], hbM.2.symm⟩
+      rw [hD]; exact (hInv.live_curBuf_nsa_and_inj (hbM.2 ▸ hfb) hLv hProdB hComp).2
   -- Properties of `dstAfterCropBuf`!
   have hOCLen : outCropBox.length ≤ dstBuf0.rank := by
     have h1 := (evalPureBox_getElem?_ok hEvOC).1
@@ -8764,13 +10715,13 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
           -- Build `evalPureBox ... sinp.bounds = .ok reqPtBox` for `input_in_scopeBounds_of_anc`!
           have hReqCur := (pointBox_eval_iff_mapM (fun iv hiv => let ⟨e, h1, h2, _⟩ := hPts iv hiv; ⟨e, h1, h2⟩)).mpr hEvSrcCanon
           have hcReq := pointBox_coordInOptBox cSrc
-          have hOBR : sf.orig.outputs.mapM (fun o' => ctx.ap.scopeBoundsAt r o'.buffer) = some [obR] := by
+          have hOBR : sf.orig.outputs.mapM (fun o' => ctx.fp.curBoundsAt r o'.buffer) = some [obR] := by
             simp [ho, hObR, bind, Option.bind, pure]
-          have hInAnc := input_in_scopeBounds_of_anc ctx.ha hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
-            hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+          have hInAnc := input_in_scopeBounds_of_anc ctx.hf hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
+            hInv.foldIntEnv hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
             (fun k' ob eob h1 h2 => by cases k' with | zero => simp at h1 h2; subst h1; subst h2; exact hEvObR | succ _ => simp at h1)
             (j := 0) (by simp [ho]) rfl ((hDstDom c).mp hc0) hsinp hfbs hIntS.2.1 hIntS.2.2.2.1 hProd hReqCur hEvIC hcReq hInIC
-          obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+          obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff, _⟩ := hLP.2.2.2.2.2.2.2.2.2.1
           obtain ⟨_, _, _, hStAncR⟩ := hInv.hLiveSound bs.sym infoS hLvS
           have hStAncP : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt bs.sym) (ctx.ap.resolved.computeAt prod.id) :=
             LoopNest.Ancestor.trans (hv.storeAt_internal_valid bs hIntS.1 hIntS.2.1 hIntS.2.2.1 hIntS.2.2.2.1 prod hProd).2.1
@@ -8787,16 +10738,17 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
               LoopNest.root_ancestor hv.tree_wf (hv.func_scopes_valid prod ((findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd).1).2.1
             have hStLt : ctx.ap.resolved.storeAt bs.sym < ctx.spec.loops.size :=
               LoopNest.Ancestor_lt_size hv.tree_wf hInv.hr hStAncR
-            obtain ⟨box0, eBox0, hBox0, hEvBox0, _⟩ := scopeBounds_to_anc ctx.ha hIntS.1 hIntS.2.1 hStLt
+            obtain ⟨box0, eBox0, hBox0, hEvBox0, _⟩ := rawBounds_to_anc ctx.hf hIntS.1 hIntS.2.1 hStLt
               (LoopNest.root_ancestor hv.tree_wf hStLt)
               (Or.inr (Or.inr ⟨sf.orig, hfMem, sinp.orig, hSinpMemOrig, hbsMem.2.symm⟩))
               allocBox eAllocBox hAllocBox hEvAlloc
             obtain ⟨box0', hBox0', _, hSafe0, _⟩ := ctx.ha.scopeBounds_complete 0 h0Lt bs hIntS.1
-            rw [hBox0, Option.some.injEq] at hBox0'; subst box0'
+            have hBox0Ap : ctx.ap.scopeBoundsAt 0 bs.sym = some box0 := hBox0
+            rw [hBox0Ap, Option.some.injEq] at hBox0'; subst box0'
             have hc0S := hInAnc 0 h0AncR h0AncP box0 eBox0 hBox0 hEvBox0
             obtain ⟨mb0, hmb0, hDom0⟩ := ctx.hIntDom bs hIntS
             rw [hbsMem.2, hSrcVM, Option.some.injEq] at hmb0; subst mb0
-            exact hDom0 box0 eBox0 hBox0 (by rw [← evalPureBox_agreeOn_scope hSafe0 hInv.hAg0]; exact hEvBox0) cSrc hc0S
+            exact hDom0 box0 eBox0 hBox0Ap (by rw [← evalPureBox_agreeOn_scope hSafe0 hInv.hAg0]; exact hEvBox0) cSrc hc0S
           have hRdEq := (hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 srcMB (hbsMem.2 ▸ hSrcVM)).2 cSrc hcInFull hDoneS
           exact ⟨fun _ _ => ⟨hSrcMBCont, hRdEq⟩,
             fun hN => by simp [BufferVal.isNull, hLP.2.2.2.2.1, BufBacking.isNone] at hN,
@@ -8939,8 +10891,8 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
               have hPadMemO : padInp.orig ∈ sf.orig.inputs := by rw [hInps0, hPadIsPad0]; simp
               obtain ⟨r_anc, padBoxAnc, ePadAnc, hAncR, hAncP, hPadBoxAnc, hEvPadAnc, hDoneAnc⟩ :=
                 hPre padInp.orig hPadMemO bp prodP hfbp hIntP hProdP
-              have hPadAnc := pad_in_scopeBounds_of_anc ctx.ha hsf (hIsPad ▸ hk) ho hInpsEq hInv.hr
-                (by rw [hComp]; exact LoopNest.Ancestor.refl r) hInv.hAncLV hObR hEvObR
+              have hPadAnc := pad_in_scopeBounds_of_anc ctx.hf hsf (hIsPad ▸ hk) ho hInpsEq hInv.hr
+                (by rw [hComp]; exact LoopNest.Ancestor.refl r) hInv.foldIntEnv hInv.hAncLV hObR hEvObR
                 ((hDstDom c).mp hc0) hfbp hIntP.2.1 hIntP.2.2.2.1 hProdP
               have hDoneP : done bp.sym c := hDoneAnc c (hPadAnc r_anc hAncR hAncP padBoxAnc ePadAnc hPadBoxAnc hEvPadAnc)
               exact (hLPP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 pm (hbpMem.2 ▸ hPMVM)).2 c hcPad hDoneP
@@ -8953,7 +10905,7 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
             · rcases hSrcCls with ⟨kIn, hkIn, hInK⟩ | ⟨cb, hcb, rfl⟩ | ⟨hIntS, infoS, hLvS, rfl⟩
               · have h0Lt : 0 < ctx.spec.loops.size := by unfold LoopNest.size; omega
                 obtain ⟨ob0, hOb0, _, _, _⟩ := ctx.ha.scopeBounds_complete 0 h0Lt bd hbdMem.1
-                have hInRaw := copyEdge_src_in_rawIn ctx.ha hInv.hAg0 hsf (hIsPad ▸ hk) ho hInv.hr hInv.hAncLV
+                have hInRaw := copyEdge_src_in_rawIn ctx.hf hInv.hAg0 hsf (hIsPad ▸ hk) ho hInv.hr hInv.foldIntEnv hInv.hAncLV
                   hObR (hbdMem.2 ▸ hOb0) hEvObR ((hDstDom c).mp hc0) hsinp (by rw [← mapM_map_except]; exact hEvSrcCanon) hEvIC hcIC
                 have hPChk := ctx.hChecks.paddedCopy_srcExt sf hsf copyOp o ob0 sinp padInp
                   (hIsPad ▸ hk) ho hInpsEq (hbdMem.2 ▸ hOb0) kIn srcBuf0 (ctx.ha.spec_eq.symm ▸ hkIn) hInK
@@ -9038,7 +10990,7 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
         rw [hEvIC, Except.ok.injEq] at hEvImp; subst inCropImp
         have h0Lt : 0 < ctx.spec.loops.size := by unfold LoopNest.size; omega
         obtain ⟨ob0, hOb0, _, _, _⟩ := ctx.ha.scopeBounds_complete 0 h0Lt bd hbdMem.1
-        have hInRaw := copyEdge_src_in_rawIn ctx.ha hInv.hAg0 hsf (hPadSpec ▸ hk) ho hInv.hr hInv.hAncLV
+        have hInRaw := copyEdge_src_in_rawIn ctx.hf hInv.hAg0 hsf (hPadSpec ▸ hk) ho hInv.hr hInv.foldIntEnv hInv.hAncLV
           hObR (hbdMem.2 ▸ hOb0) hEvObR ((hDstDom c).mp hc0) hsinp (by rw [← mapM_map_except]; exact hEvSrcCanon) hEvIC hcIC
         have hSrc0Covers : srcBuf0.isNull = false ∧ srcBuf0.ContainsCoord cSrc := by
           rcases hSrcCls with ⟨kIn, hkIn, hInK⟩ | ⟨cb, hcb, rfl⟩ | ⟨hIntS, infoS, hLvS, rfl⟩
@@ -9087,13 +11039,13 @@ theorem emitCopyEdge_step_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live :
             | some prod =>
               have hReqCur := (pointBox_eval_iff_mapM (fun iv hiv => let ⟨e, h1, h2, _⟩ := hPts iv hiv; ⟨e, h1, h2⟩)).mpr hEvSrcCanon
               have hcReq := pointBox_coordInOptBox cSrc
-              have hOBR : sf.orig.outputs.mapM (fun o' => ctx.ap.scopeBoundsAt r o'.buffer) = some [obR] := by
+              have hOBR : sf.orig.outputs.mapM (fun o' => ctx.fp.curBoundsAt r o'.buffer) = some [obR] := by
                 simp [ho, hObR, bind, Option.bind, pure]
-              have hInAnc := input_in_scopeBounds_of_anc ctx.ha hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
-                hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+              have hInAnc := input_in_scopeBounds_of_anc ctx.hf hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
+                hInv.foldIntEnv hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
                 (fun k' ob eob h1 h2 => by cases k' with | zero => simp at h1 h2; subst h1; subst h2; exact hEvObR | succ _ => simp at h1)
                 (j := 0) (by simp [ho]) rfl ((hDstDom c).mp hc0) hsinp hfbs hIntS.2.1 hIntS.2.2.2.1 hProd hReqCur hEvIC hcReq hcIC
-              obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+              obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff, _⟩ := hLP.2.2.2.2.2.2.2.2.2.1
               obtain ⟨_, _, _, hStAncR⟩ := hInv.hLiveSound bs.sym infoS hLvS
               have hStAncP : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt bs.sym) (ctx.ap.resolved.computeAt prod.id) :=
                 LoopNest.Ancestor.trans (hv.storeAt_internal_valid bs hIntS.1 hIntS.2.1 hIntS.2.2.1 hIntS.2.2.2.1 prod hProd).2.1
@@ -9177,7 +11129,7 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       | some pv => isPadded = true ∧ ∃ padInp, sf.inputs = [sinp, padInp] ∧ pv = padInp.orig.buffer)
     {dstBuf0 : BufferVal} {obR : BoxExpr} {eobR : List (Option Int × Option Int)}
     (hLkDst : env.lookupBuf o.buffer = some dstBuf0)
-    (hObR : ctx.ap.scopeBoundsAt r o.buffer = some obR)
+    (hObR : ctx.fp.curBoundsAt r o.buffer = some obR)
     (hEvObR : evalPureBox ctx.opEnv.exprFns env obR = .ok eobR)
     (hDstDom : ∀ c : Coord, dstBuf0.ContainsCoord c ↔ MathBuf.CoordInOptBox eobR c)
     (hDstProps :
@@ -9194,7 +11146,7 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       Heap.SameOutside (dstBuf0.allocId?.toList) st.heap curSt.heap ∧
       ∀ dstId a₀, dstBuf0.backing = .alloc dstId → st.heap.get? dstId = some a₀ →
         ∃ a_c, curSt.heap.get? dstId = some a_c ∧ a_c.alive = a₀.alive) :
-    ∃ curSt' : RuntimeState, EvalStmt ctx.rtEnv env curSt (emitCopyEdge ctx.ap copyOp o sinp padSym?) (.ok curSt') := by
+    ∃ curSt' : RuntimeState, EvalStmt ctx.rtEnv env curSt (emitCopyEdge ctx.fp copyOp o sinp padSym?) (.ok curSt') := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   obtain ⟨k, hkI, hgkI⟩ := List.getElem_of_mem hsinp
@@ -9232,7 +11184,7 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       (match padSym? with
        | none => padBuf? = none
        | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-           (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId ∧
+           (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId ∧
            ∃ (bp : BufferExpr), ctx.spec.findBuffer? pv = some bp ∧ pb.rank = bp.dims.length ∧
              CoordMapInRange pb ∧
              ((∃ k : Nat, ctx.spec.inputs[k]? = some pv ∧ ctx.inBufs[k]? = some pb) ∨
@@ -9250,14 +11202,14 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
         exact hEq1 ▸ List.getElem_mem h1O
       obtain ⟨bp, pb, hfbp, hLkP, hPRk, hPCM, _, hPCls⟩ := hInv.lookupCopyBuf hLiveComp hsf hComp hPadMemO
       have hbpMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbp
-      have hPLt : (inputSymForUse ctx.ap padInp.orig.buffer).id < ctx.ap.nextVarId := by
-        rw [← hbpMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbpMem.1
+      have hPLt : (inputSymForUse ctx.ap padInp.orig.buffer).id < ctx.fp.nextVarId :=
+        Nat.lt_of_lt_of_le (by rw [← hbpMem.2]; exact inputSymForUse_lt_nextVarId ctx.ha hbpMem.1) ctx.hf.nextVarId_ge
       exact ⟨some pb, pb, hLkP, rfl, hPLt, bp, hfbp, hPRk, hPCM, hPCls⟩
   obtain ⟨padBuf?, hPadInfo⟩ := hPadLookup
   have hLkPadSimple : match (generalizing := false) padSym? with
       | none => padBuf? = none
       | some pv => ∃ pb, env.lookupBuf (inputSymForUse ctx.ap pv) = some pb ∧ padBuf? = some pb ∧
-          (inputSymForUse ctx.ap pv).id < ctx.ap.nextVarId := by
+          (inputSymForUse ctx.ap pv).id < ctx.fp.nextVarId := by
     cases padSym? with | none => exact hPadInfo | some pv => obtain ⟨pb, h1, h2, h3, _⟩ := hPadInfo; exact ⟨pb, h1, h2, h3⟩
   -- Define the view buffers matching `emitCopyEdge_mk`!
   set dstRank := (ctx.ap.spec.findBuffer? o.buffer).map (·.dims.length) |>.getD 0
@@ -9472,7 +11424,8 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       intro s hs1 hsLt node hnd; rw [loopNest_get?_eq hs1] at hnd
       obtain ⟨⟨stp, hStp, _⟩, _⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hnd); exact ⟨stp, hStp⟩
     have hMonoAll := analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq
-    have hMonoR := hMonoAll.2.2.2 hLoopSteps |>.1 r hInv.hr env hInv.hAg0 (fun a ha1 hAnc => (hInv.hAncLV a ha1 hAnc).1)
+    have hMonoR := (slideAndFold_mono_reqBox ctx.ha ctx.hSan hMonoAll.1 cctx.hReq hLoopSteps cctx.hSlide).1
+      r hInv.hr env hInv.hAg0 hInv.foldIntEnv
     have hMonoRaw := hMonoAll.2.2.1 sf hsf
     have h0Lt : 0 < ctx.spec.loops.size := by unfold LoopNest.size; omega
     obtain ⟨ob0, hOb0, _, _, _⟩ := ctx.ha.scopeBounds_complete 0 h0Lt bd hbdMem.1
@@ -9483,7 +11436,7 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
     have hBdNC : bd.constant.isNone = true := by
       cases hcb : bd.constant with | none => rfl | some _ =>
       exact absurd hbdMem.2.symm ((hv.buffers_disjoint_args_lets bd hbdMem.1).2.2 (by simp [hcb]) sf.orig hfMem o (by simp [ho]))
-    have hDimSubO := hMonoR bd hbdMem.1 hBdNC obR (hbdMem.2 ▸ hObR)
+    have hDimSubO := (hMonoR bd hbdMem.1 hBdNC).2 obR (hbdMem.2 ▸ hObR)
     -- `srcBuf0.cropBuffer icOrig` properties when `hasInCrop = true`!
     have hDstRankMatch : dstRank = dstBuf0.rank := by
       dsimp only [dstRank]; rw [ctx.ha.spec_eq, hfbd, hDstRankEq]; rfl
@@ -9621,7 +11574,7 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       obtain ⟨hcIC, hcS0, hRdSF⟩ := hSrcHit
       rw [hRdSF]
       -- Show `Box.ContainsCoord (cctx.reqBox bs.sym) cSrc` via `copyEdge_src_in_rawIn` + `hMonoEdge`!
-      have hInRaw := copyEdge_src_in_rawIn ctx.ha hInv.hAg0 hsf hk ho hInv.hr hInv.hAncLV
+      have hInRaw := copyEdge_src_in_rawIn ctx.hf hInv.hAg0 hsf hk ho hInv.hr hInv.foldIntEnv hInv.hAncLV
         hObR (hbdMem.2 ▸ hOb0) hEvObR hcEobR hsinp
         (by rw [← mapM_map_except]; rw [← hBindCF]; exact hSrcSanEv) hEvIC hcIC
       have hcReqS : Box.ContainsCoord (cctx.reqBox bs.sym) cSrc := by
@@ -9687,10 +11640,10 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
             (fun iv hiv => let ⟨e, h1, h2, _⟩ := hPts iv hiv; ⟨e, h1, h2⟩)).mpr
             (by rw [← hBindCF]; exact hSrcSanEv)
           have hcReq := pointBox_coordInOptBox cSrc
-          have hOBR : sf.orig.outputs.mapM (fun o' => ctx.ap.scopeBoundsAt r o'.buffer) = some [obR] := by
+          have hOBR : sf.orig.outputs.mapM (fun o' => ctx.fp.curBoundsAt r o'.buffer) = some [obR] := by
             simp [ho, hObR, bind, Option.bind, pure]
-          have hInAnc := input_in_scopeBounds_of_anc ctx.ha hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
-            hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
+          have hInAnc := input_in_scopeBounds_of_anc ctx.hf hsf hInv.hr (by rw [hComp]; exact LoopNest.Ancestor.refl r)
+            hInv.foldIntEnv hInv.hAncLV hOBR (eOutBoxesR := [eobR]) rfl
             (fun k' ob eob h1 h2 => by cases k' with | zero => simp at h1 h2; subst h1; subst h2; exact hEvObR | succ _ => simp at h1)
             (j := 0) (by simp [ho]) rfl hcEobR hsinp hfbs hIntS.2.1 hIntS.2.2.2.1 hProd hReqCur hEvIC hcReq hcIC
           have hDoneS : done bs.sym cSrc := hDoneAnc cSrc (hInAnc r_anc hAncR hAncP inBoxAnc eInAnc hInBoxAnc hEvInAnc)
@@ -9775,10 +11728,10 @@ theorem emitCopyEdge_step_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
             have hPadMemO : padInp.orig ∈ sf.orig.inputs := by rw [hInps0, hPadIsPad0]; simp
             obtain ⟨r_anc, padBoxAnc, ePadAnc, hAncR, hAncP, hPadBoxAnc, hEvPadAnc, hDoneAnc⟩ :=
               hPre padInp.orig hPadMemO bp prodP hfbp hIntP hProdP
-            have hPadAnc := pad_in_scopeBounds_of_anc ctx.ha hsf (hIsPad ▸ hk) ho hInpsEq hInv.hr
-              (by rw [hComp]; exact LoopNest.Ancestor.refl r) hInv.hAncLV hObR hEvObR
+            have hPadAnc := pad_in_scopeBounds_of_anc ctx.hf hsf (hIsPad ▸ hk) ho hInpsEq hInv.hr
+              (by rw [hComp]; exact LoopNest.Ancestor.refl r) hInv.foldIntEnv hInv.hAncLV hObR hEvObR
               hcEobR hfbp hIntP.2.1 hIntP.2.2.2.1 hProdP
-            obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff⟩ := hLPP.2.2.2.2.2.2.2.2.2.1
+            obtain ⟨allocBox, eAllocBox, hAllocBox, hEvAlloc, hFullIff, _⟩ := hLPP.2.2.2.2.2.2.2.2.2.1
             obtain ⟨_, _, _, hStAncR⟩ := hInv.hLiveSound bp.sym infoP hLvP
             have hStAncP : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt bp.sym) (ctx.ap.resolved.computeAt prodP.id) :=
               LoopNest.Ancestor.trans (hv.storeAt_internal_valid bp hIntP.1 hIntP.2.1 hIntP.2.2.1 hIntP.2.2.2.1 prodP hProdP).2.1
@@ -9803,7 +11756,7 @@ theorem SimInv.lookupCopyDst {ctx : SimCtx} {r : LoopRef} {env : Env} {live : Li
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r) :
     ∃ (dstBuf0 : BufferVal) (obR : BoxExpr) (eobR : List (Option Int × Option Int)),
       env.lookupBuf o.buffer = some dstBuf0 ∧
-      ctx.ap.scopeBoundsAt r o.buffer = some obR ∧
+      ctx.fp.curBoundsAt r o.buffer = some obR ∧
       evalPureBox ctx.opEnv.exprFns env obR = .ok eobR ∧
       (∀ c : Coord, dstBuf0.ContainsCoord c ↔ MathBuf.CoordInOptBox eobR c) ∧
       ((∃ (j : Nat) (ob0 : BufferVal), ctx.spec.outputs[j]? = some o.buffer ∧ ctx.outBufs[j]? = some ob0 ∧
@@ -9847,7 +11800,7 @@ theorem SimInv.lookupCopyDst {ctx : SimCtx} {r : LoopRef} {env : Env} {live : Li
     | none => simp [hLv] at hLvSome
     | some info =>
       have hLP := hInv.hLiveProps bd info (hbdMem.2 ▸ hfbd) hLv
-      obtain ⟨obR, eobR, hObR, hEvObR, hIff⟩ :=
+      obtain ⟨obR, eobR, hObR, hEvObR, hIff, _⟩ :=
         hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨sf.orig, hbdMem.2.symm ▸ hProd, by rw [hComp]; exact LoopNest.Ancestor.refl r⟩
       exact ⟨info.curBuf, obR, eobR, hbdMem.2 ▸ hLP.2.2.2.2.2.2.2.2.2.2.1,
         hbdMem.2 ▸ hObR, hEvObR, hIff, Or.inr ⟨bd, info, hfbd, hInt, hLv, rfl⟩⟩
@@ -9857,11 +11810,12 @@ theorem SimInv.lookupCopyDst {ctx : SimCtx} {r : LoopRef} {env : Env} {live : Li
     with `done'` extended across `eobR` for `o.buffer`. -/
 theorem SimInv.afterCopyUpdate {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
     {done : DonePred} {st st' : RuntimeState} (hInv : SimInv ctx r env live done st)
-    {sf : SanitizedFunc} (_hsf : sf ∈ ctx.ap.sanFuncs)
+    {sf : SanitizedFunc} (hsf : sf ∈ ctx.ap.sanFuncs)
     {o : FuncOutput} (ho : sf.orig.outputs = [o])
+    (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     {dstBuf0 : BufferVal} {obR : BoxExpr} {eobR : List (Option Int × Option Int)}
     (hLkDst : env.lookupBuf o.buffer = some dstBuf0)
-    (hObR : ctx.ap.scopeBoundsAt r o.buffer = some obR)
+    (hObR : ctx.fp.curBoundsAt r o.buffer = some obR)
     (hEvObR : evalPureBox ctx.opEnv.exprFns env obR = .ok eobR)
     (hDstDom : ∀ c : Coord, dstBuf0.ContainsCoord c ↔ MathBuf.CoordInOptBox eobR c)
     (hDstProps :
@@ -9884,9 +11838,10 @@ theorem SimInv.afterCopyUpdate {ctx : SimCtx} {r : LoopRef} {env : Env} {live : 
       ∀ c : Coord, dstBuf0.ContainsCoord c → st'.heap.readBuf dstBuf0 c = outMB.data c) :
     ∃ done' : DonePred,
       SimInv ctx r env live done' st' ∧
-      FuncPostDone ctx r env sf.orig done done' ∧
+      FuncPostDone ctx r live env sf.orig done done' ∧
       st.heap.allocs.length ≤ st'.heap.allocs.length := by
   have hv := ctx.ha.resolved_valid
+  have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   obtain ⟨hLen', hSO', hAllocUpd⟩ := hFrameSt
   -- Update `HeapFrame ctx.outBufs ctx.st₀.heap st'.heap`!
   have hFrame' : HeapFrame ctx.outBufs ctx.st₀.heap st'.heap := by
@@ -9940,7 +11895,12 @@ theorem SimInv.afterCopyUpdate {ctx : SimCtx} {r : LoopRef} {env : Env} {live : 
             simp only [BufferVal.allocId?, BufBacking.allocId?, hbkD, Option.toList_some, List.mem_singleton]
             intro hEq; subst hEq; exact hDstId hbkD
         exact ⟨aSt, hSO' id aSt hNotInD hgSt, hD1, hE1, hS1, hAl1, hC1⟩
-  let done' : DonePred := fun v c => done v c ∨ (o.buffer = v ∧ MathBuf.CoordInOptBox eobR c)
+  let done' : DonePred := fun v c =>
+    (done v c ∧
+      ∀ b info, ctx.spec.findBuffer? b.sym = some b → v = b.sym → live b.sym = some info →
+        o.buffer = b.sym →
+        ∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) ∨
+    (o.buffer = v ∧ MathBuf.CoordInOptBox eobR c)
   refine ⟨done', ?_, ?_, by omega⟩
   · refine
       { hr := hInv.hr
@@ -10019,7 +11979,7 @@ theorem SimInv.afterCopyUpdate {ctx : SimCtx} {r : LoopRef} {env : Env} {live : 
             unfold Heap.readBuf
             rw [(containsCoord_iff ob0 c).mpr hcOb0, hId0]
             simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg1, hgSt]
-      rcases hDone' with hOld | ⟨hoV, hcE⟩
+      rcases hDone' with ⟨hOld, _⟩ | ⟨hoV, hcE⟩
       · by_cases hHit : o.buffer = v ∧ curOb.ContainsCoord c
         · exact hWriteHit hHit.1 hHit.2
         · rw [hReadSame hHit]; exact hDoneOld mb hmb c hcOb0 hOld
@@ -10051,67 +12011,87 @@ theorem SimInv.afterCopyUpdate {ctx : SimCtx} {r : LoopRef} {env : Env} {live : 
         hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, ?_⟩
       intro mb hmb
       obtain ⟨hValOld, hDoneOld⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 mb hmb
-      have hCellCases : ∀ c : Coord, info.fullBuf.ContainsCoord c →
-          (o.buffer = b.sym ∧ info.curBuf.ContainsCoord c → st'.heap.readBuf info.fullBuf c = mb.data c) ∧
-          (¬ (o.buffer = b.sym ∧ info.curBuf.ContainsCoord c) → st'.heap.readBuf info.fullBuf c = st.heap.readBuf info.fullBuf c) := by
-        intro c hcFull
-        constructor
-        · rintro ⟨hoB, hcCur⟩
-          rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkDst; subst dstBuf0
-          obtain ⟨hBkEq, _, hMapEq⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 c hcCur
-          rw [← readBuf_view_eq st'.heap hcCur (hBkEq.trans hLP.2.2.2.2.1.symm) hcFull hMapEq]
-          exact hOutMatch mb (hoB.symm ▸ hmb) c hcCur
-        · intro hNotHit
-          by_cases hDstId : dstBuf0.backing = .alloc info.allocId
-          · obtain ⟨a₁, hg1, hD2, _, _, hAl2, hC2⟩ := hAllocUpd info.allocId aSt hDstId hgSt
-            have hNotW : ¬ CellInWrittenRegion [dstBuf0] info.allocId aSt.dims (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) := by
-              rintro ⟨bW, hbW, _, _, cW, hcW, hFoldW⟩
-              simp only [List.mem_singleton] at hbW; subst bW
-              rcases hDstProps with ⟨_, ob0D, _, hob0D, _, _, hContPD, _⟩ | ⟨bD, infoD, hfbD, _, hLvD, rfl⟩
-              · obtain ⟨hBkEqD, _, _⟩ := hContPD cW hcW
-                exact (hInv.live_alloc_disj_ext hfb hLv).2 ob0D (List.mem_of_getElem? hob0D) (hBkEqD.symm.trans hDstId)
-              · have hbMD := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbD
-                have hLPD := hInv.hLiveProps bD infoD (hbMD.2 ▸ hfbD) hLvD
-                have hBkEq := (hLPD.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW).1
-                rw [hBkEq, BufBacking.alloc.injEq] at hDstId
-                have hSymEq : bD.sym = b.sym := by
-                  by_contra hne; exact hInv.hLiveDisj bD.sym b.sym infoD info hne hLvD hLv hDstId
-                rw [hSymEq, hLv, Option.some.injEq] at hLvD; subst infoD
-                obtain ⟨_, hcFullW, hMapEqW⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
-                rw [hMapEqW, hDSt] at hFoldW
-                have hEqC := hLP.2.2.2.2.2.2.2.2.1 cW c hcFullW hcFull hFoldW
-                have hcCur' : info.curBuf.ContainsCoord c :=
-                  (ContainsCoord_congr info.curBuf (fun d hd => hEqC d (by rw [hLP.2.2.2.1, ← hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; exact hd))).mp hcW
-                exact hNotHit ⟨hbMD.2.symm.trans hSymEq, hcCur'⟩
-            unfold Heap.readBuf
-            rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg1, hgSt, hAl2, hAlSt, Alloc.read, hD2]
-            exact hC2 _ hNotW
-          · have hNotInD : info.allocId ∉ dstBuf0.allocId?.toList := by
-              cases hbkD : dstBuf0.backing with
-              | none | const _ => simp [BufferVal.allocId?, BufBacking.allocId?, hbkD]
-              | alloc id' =>
-                simp only [BufferVal.allocId?, BufBacking.allocId?, hbkD, Option.toList_some, List.mem_singleton]
-                intro hEq; subst hEq; exact hDstId hbkD
-            have hg1 := hSO' info.allocId aSt hNotInD hgSt
-            unfold Heap.readBuf
-            rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg1, hgSt]
+      obtain ⟨hFullDims, hFullCM, _⟩ := hLP.2.2.2.2.2.2.1
+      have hFoldFullEq : ∀ x : Coord, foldCoord info.allocDims (info.fullBuf.toAllocCoord x) = foldCoord info.allocDims x := by
+        intro x
+        apply foldCoord_congr
+        intro d hd
+        have hdB : d < info.fullBuf.rank := by unfold BufferVal.rank; rw [hFullDims]; exact hd
+        exact toAllocCoord_identity_getD (by rw [hLP.2.2.2.1]; exact hFullCM) x hdB
+      have hWritten : ∀ c : Coord, info.fullBuf.ContainsCoord c →
+          o.buffer = b.sym → info.curBuf.ContainsCoord c →
+          st'.heap.readBuf info.fullBuf c = mb.data c := by
+        intro c hcFull hoB hcCur
+        rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkDst; subst dstBuf0
+        obtain ⟨hBkEq, _, hMapEq⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 c hcCur
+        rw [← readBuf_view_eq st'.heap hcCur (hBkEq.trans hLP.2.2.2.2.1.symm) hcFull hMapEq]
+        exact hOutMatch mb (hoB.symm ▸ hmb) c hcCur
+      have hUntouched : ∀ c : Coord, info.fullBuf.ContainsCoord c →
+          (o.buffer = b.sym → ∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) →
+          st'.heap.readBuf info.fullBuf c = st.heap.readBuf info.fullBuf c := by
+        intro c hcFull hDisj
+        by_cases hDstId : dstBuf0.backing = .alloc info.allocId
+        · obtain ⟨a₁, hg1, hD2, _, _, hAl2, hC2⟩ := hAllocUpd info.allocId aSt hDstId hgSt
+          have hNotW : ¬ CellInWrittenRegion [dstBuf0] info.allocId aSt.dims (foldCoord aSt.dims (info.fullBuf.toAllocCoord c)) := by
+            rintro ⟨bW, hbW, _, _, cW, hcW, hFoldW⟩
+            simp only [List.mem_singleton] at hbW; subst bW
+            rcases hDstProps with ⟨_, ob0D, _, hob0D, _, _, hContPD, _⟩ | ⟨bD, infoD, hfbD, _, hLvD, rfl⟩
+            · obtain ⟨hBkEqD, _, _⟩ := hContPD cW hcW
+              exact (hInv.live_alloc_disj_ext hfb hLv).2 ob0D (List.mem_of_getElem? hob0D) (hBkEqD.symm.trans hDstId)
+            · have hbMD := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbD
+              have hLPD := hInv.hLiveProps bD infoD (hbMD.2 ▸ hfbD) hLvD
+              have hBkEq := (hLPD.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW).1
+              rw [hBkEq, BufBacking.alloc.injEq] at hDstId
+              have hSymEq : bD.sym = b.sym := by
+                by_contra hne; exact hInv.hLiveDisj bD.sym b.sym infoD info hne hLvD hLv hDstId
+              rw [hSymEq, hLv, Option.some.injEq] at hLvD; subst infoD
+              obtain ⟨_, _, hMapEqW⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
+              rw [hMapEqW, hDSt, hFoldFullEq cW, hFoldFullEq c] at hFoldW
+              exact hDisj (hbMD.2.symm.trans hSymEq) cW hcW hFoldW.symm
+          unfold Heap.readBuf
+          rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg1, hgSt, hAl2, hAlSt, Alloc.read, hD2]
+          exact hC2 _ hNotW
+        · have hNotInD : info.allocId ∉ dstBuf0.allocId?.toList := by
+            cases hbkD : dstBuf0.backing with
+            | none | const _ => simp [BufferVal.allocId?, BufBacking.allocId?, hbkD]
+            | alloc id' =>
+              simp only [BufferVal.allocId?, BufBacking.allocId?, hbkD, Option.toList_some, List.mem_singleton]
+              intro hEq; subst hEq; exact hDstId hbkD
+          have hg1 := hSO' info.allocId aSt hNotInD hgSt
+          unfold Heap.readBuf
+          rw [(containsCoord_iff info.fullBuf c).mpr hcFull, hLP.2.2.2.2.1]
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hg1, hgSt]
       constructor
-      · intro c hcFull
+      · intro hStFolds c hcFull
+        have hFullInj := hInv.live_fullBuf_inj_of_storeAt_folds hfb hLv hStFolds
         by_cases hW : o.buffer = b.sym ∧ info.curBuf.ContainsCoord c
-        · exact Or.inr ((hCellCases c hcFull).1 hW)
-        · rw [(hCellCases c hcFull).2 hW]; exact hValOld c hcFull
+        · exact Or.inr (hWritten c hcFull hW.1 hW.2)
+        · rw [hUntouched c hcFull (fun hoB cW hcW hFold => by
+            obtain ⟨_, hcFullW, _⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 cW hcW
+            have hEqC := hFullInj cW c hcFullW hcFull (by rw [hFoldFullEq cW, hFoldFullEq c]; exact hFold.symm)
+            have hcCur' : info.curBuf.ContainsCoord c :=
+              (ContainsCoord_congr info.curBuf (fun d hd => hEqC d (by rw [hLP.2.2.2.1, ← hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; exact hd))).mp hcW
+            exact hW ⟨hoB, hcCur'⟩)]
+          exact hValOld hStFolds c hcFull
       · intro c hcFull hDone'
-        rcases hDone' with hOld | ⟨hoB, hcE⟩
-        · by_cases hW : o.buffer = b.sym ∧ info.curBuf.ContainsCoord c
-          · exact (hCellCases c hcFull).1 hW
-          · rw [(hCellCases c hcFull).2 hW]; exact hDoneOld c hcFull hOld
+        rcases hDone' with ⟨hOld, hSlotDisj⟩ | ⟨hoB, hcE⟩
+        · rw [hUntouched c hcFull (fun hoB => hSlotDisj b info hfb rfl hLv hoB)]
+          exact hDoneOld c hcFull hOld
         · have hcCur : info.curBuf.ContainsCoord c := by
             rw [hoB, hLP.2.2.2.2.2.2.2.2.2.2.1, Option.some.injEq] at hLkDst; subst dstBuf0; exact (hDstDom c).mpr hcE
-          exact (hCellCases c hcFull).1 ⟨hoB, hcCur⟩
+          exact hWritten c hcFull hoB hcCur
   · -- `FuncPostDone`
-    refine ⟨fun _ _ h => Or.inl h, fun o' ho' => ?_⟩
+    refine ⟨⟨fun v c hNone hD => Or.inl ⟨hD, fun b info _ hv hLv => by rw [← hv, hNone] at hLv; cases hLv⟩,
+      fun b info _ _ hNoProd c hD => Or.inl ⟨hD, fun b' info' _ hEq _ hoB => by
+        have hProd : ctx.spec.findProducer? b.sym = some sf.orig :=
+          (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hfMem, o, by simp [ho], hoB.trans hEq.symm⟩
+        exact absurd (hComp.symm ▸ LoopNest.Ancestor.refl r) (hNoProd sf.orig hProd)⟩,
+      fun b info hfb hLv c hD hDisj => Or.inl ⟨hD, fun b' info' _ hEq hLv' _ => by
+        rw [← hEq, hLv, Option.some.injEq] at hLv'; subst info'; exact hDisj⟩⟩,
+      fun v c hNotOut hD => Or.inl ⟨hD, fun _ _ _ hv _ hoB =>
+        absurd (hoB.trans hv.symm) (hNotOut o (by simp [ho]))⟩,
+      fun o' ho' => ?_⟩
     rw [ho, List.mem_singleton] at ho'; subst o'
     exact ⟨obR, eobR, hObR, hEvObR, fun c hc => Or.inr ⟨rfl, hc⟩⟩
 
@@ -10380,10 +12360,10 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
     {copyOp : Option CopyOpId} {isPadded : Bool} (hk : sf.orig.kind = .copy copyOp isPadded)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig)
-    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st')) :
+    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st')) :
     ∃ done' : DonePred,
       SimInv ctx r env live done' st' ∧
-      FuncPostDone ctx r env sf.orig done done' ∧
+      FuncPostDone ctx r live env sf.orig done done' ∧
       st.heap.allocs.length ≤ st'.heap.allocs.length := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
@@ -10413,7 +12393,7 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
       | true =>
         obtain ⟨srcInp, padInp, sb, hInpsEq, _, _⟩ :=
           ((ctx.ha.sanFuncs_props sf hsf).2.2.2.2 copyOp true hk).2.1 rfl
-        have hEmitEq : emitFunc ctx.ap sf = emitCopyEdge ctx.ap copyOp o srcInp (some padInp.orig.buffer) := by
+        have hEmitEq : emitFunc ctx.fp sf = emitCopyEdge ctx.fp copyOp o srcInp (some padInp.orig.buffer) := by
           unfold emitFunc; simp [hk, hOuts, hInpsEq]
         rw [hEmitEq] at hEval
         obtain ⟨_, _, _, hLen', hSO', hAllocUpd, hCellPost⟩ :=
@@ -10446,14 +12426,14 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
                   | nil =>
                     simp only [hMBs, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.some.injEq] at hMB0 hMB1
                     subst m0; subst m1
-                    apply hInv.afterCopyUpdate hsf hOuts hLkDst hObR hEvObR hDstDom hDstProps ⟨hLen', hSO', hAllocUpd⟩
+                    apply hInv.afterCopyUpdate hsf hOuts hComp hLkDst hObR hEvObR hDstDom hDstProps ⟨hLen', hSO', hAllocUpd⟩
                     intro outMB hOutMB c hc0
                     rw [hOutMB0, Option.some.injEq] at hOutMB; subst outMB
                     have hP := hCellPost srcMB (some padMB) (hEq0.symm ▸ hSrcVM) ⟨padMB, hEq1.symm ▸ hPadVM, rfl⟩ c hc0
                     rw [hOutData0 c, hInO, hMBs]
                     simpa [evalCopyFuncAt, hEq0, hEq1] using hP
       | false =>
-        have hEmitEq : emitFunc ctx.ap sf = Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge ctx.ap copyOp o sinp none) := by
+        have hEmitEq : emitFunc ctx.fp sf = Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge ctx.fp copyOp o sinp none) := by
           unfold emitFunc; simp [hk, hOuts]
         rw [hEmitEq, evalStmt_mkBlock_iff] at hEval
         -- Induct over prefix/suffix split `sf.inputs = pref ++ suff`!
@@ -10483,7 +12463,7 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
                    | .error _ => false) = true ∧
                   edgeInputCropImplied o dstBuf0.rank sinp.toFuncInput = true) →
                 accPref.isSome = true)) →
-            EvalStmts ctx.rtEnv env curSt (suff.map fun sinp => emitCopyEdge ctx.ap copyOp o sinp none) (.ok st') →
+            EvalStmts ctx.rtEnv env curSt (suff.map fun sinp => emitCopyEdge ctx.fp copyOp o sinp none) (.ok st') →
             (st'.heap.allocs.length = st.heap.allocs.length ∧
              Heap.SameOutside (dstBuf0.allocId?.toList) st.heap st'.heap ∧
              ∀ dstId a₀, dstBuf0.backing = .alloc dstId → st.heap.get? dstId = some a₀ →
@@ -10564,7 +12544,7 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
                   rw [hEvNow] at hIsSome; simp at hIsSome
         obtain ⟨hFrAll, hAccAll⟩ := hFold [] sf.inputs st rfl hTrivFrame
           (fun c _ => ⟨fun _ h => by simp at h, fun _ => rfl, fun _ ⟨_, hM, _⟩ => by simp at hM⟩) hEval
-        apply hInv.afterCopyUpdate hsf hOuts hLkDst hObR hEvObR hDstDom hDstProps hFrAll
+        apply hInv.afterCopyUpdate hsf hOuts hComp hLkDst hObR hEvObR hDstDom hDstProps hFrAll
         intro outMB hOutMB c hc0
         rw [hOutMB0, Option.some.injEq] at hOutMB; subst outMB
         obtain ⟨hSome, hNone, hCov⟩ := hAccAll c hc0
@@ -10582,13 +12562,26 @@ theorem emitCopy_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
               classifyExtOutputCopy_cover_edge hInv hsf hk hOuts hj hob0 (hContP c hc0).2.1
             have hIsS := hCov (List.mem_of_getElem? hj) ⟨sinp, hSinpMem, hSl', hOC', hRk ▸ hImp'⟩
             rw [hVal] at hIsS; simp at hIsS
-          · -- Internal buffer: `st'.heap.readBuf = st.heap.readBuf`, and `SimInv` guarantees `none ∨ outMB0.data c = none`!
+          · -- Internal buffer: `st'.heap.readBuf = st.heap.readBuf`; unpadded-copy producers are never dynamically folded,
+            -- so `SimInv` slot 22 `.1` applies and guarantees `none ∨ outMB0.data c = none`!
             rw [hNone hVal]
             have hbMD := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbD
             have hLPD := hInv.hLiveProps bD infoD (hbMD.2 ▸ hfbD) hLvD
             obtain ⟨hBkEq, hcFull, hMapEq⟩ := hLPD.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 c hc0
             rw [readBuf_view_eq st.heap hc0 (hBkEq.trans hLPD.2.2.2.2.1.symm) hcFull hMapEq]
-            rcases (hLPD.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 outMB0 (hbMD.2 ▸ hOutMB0)).1 c hcFull with hN | hEq
+            have hStFolds : ∀ d fi, ctx.fp.dimFoldAt bD.sym d = some fi → fi.loopRef = ctx.ap.resolved.storeAt bD.sym := by
+              intro d fi hDF
+              obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid bD hbMD.1
+              have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+                unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+                cases h0 : bf.foldFactors[d]? with
+                | none => simp [h0] at hDF
+                | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+              by_contra hNe
+              have hProdD : ctx.spec.findProducer? bD.sym = some sf.orig :=
+                (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hfMem, o, by simp [hOuts], hbMD.2.symm⟩
+              exact ((hFoldsV d fi hGetFi).2.2.2.2.1 hNe).2.2.2 sf.orig copyOp hProdD hk
+            rcases (hLPD.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 outMB0 (hbMD.2 ▸ hOutMB0)).1 hStFolds c hcFull with hN | hEq
             · exact hN
             · rw [hEq, hDataEq, hVal]
 
@@ -10602,7 +12595,7 @@ theorem emitCopy_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
     {copyOp : Option CopyOpId} {isPadded : Bool} (hk : sf.orig.kind = .copy copyOp isPadded)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig) :
-    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st') := by
+    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st') := by
   have hv := ctx.ha.resolved_valid
   have hfMem := (ctx.ha.sanFuncs_props sf hsf).1
   have hOutLen := (hv.copy_struct sf.orig hfMem copyOp isPadded hk).1
@@ -10627,7 +12620,7 @@ theorem emitCopy_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       | true =>
         obtain ⟨srcInp, padInp, _, hInpsEq, _, _⟩ :=
           ((ctx.ha.sanFuncs_props sf hsf).2.2.2.2 copyOp true hk).2.1 rfl
-        have hEmitEq : emitFunc ctx.ap sf = emitCopyEdge ctx.ap copyOp o srcInp (some padInp.orig.buffer) := by
+        have hEmitEq : emitFunc ctx.fp sf = emitCopyEdge ctx.fp copyOp o srcInp (some padInp.orig.buffer) := by
           unfold emitFunc; simp [hk, hOuts, hInpsEq]
         rw [hEmitEq]
         exact emitCopyEdge_step_complete cctx hInv hLiveComp hsf hk hOuts hComp hPre (by simp [hInpsEq])
@@ -10635,7 +12628,7 @@ theorem emitCopy_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
           hLkDst hObR hEvObR hDstDom hDstProps
           ⟨rfl, Heap.sameOutside_refl _ _, fun _ a₀ _ hg => ⟨a₀, hg, rfl⟩⟩
       | false =>
-        have hEmitEq : emitFunc ctx.ap sf = Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge ctx.ap copyOp o sinp none) := by
+        have hEmitEq : emitFunc ctx.fp sf = Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge ctx.fp copyOp o sinp none) := by
           unfold emitFunc; simp [hk, hOuts]
         rw [hEmitEq]
         suffices ∀ (suff : List SanitizedFuncInput) (curSt : RuntimeState),
@@ -10647,7 +12640,7 @@ theorem emitCopy_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
                ∃ a_c, curSt.heap.get? dstId = some a_c ∧
                  a_c.dims = a₀.dims ∧ a_c.elemSize = a₀.elemSize ∧ a_c.storage = a₀.storage ∧ a_c.alive = a₀.alive ∧
                  ∀ key, ¬ CellInWrittenRegion [dstBuf0] dstId a₀.dims key → a_c.cells key = a₀.cells key) →
-            ∃ st', EvalStmts ctx.rtEnv env curSt (suff.map fun sinp => emitCopyEdge ctx.ap copyOp o sinp none) (.ok st') by
+            ∃ st', EvalStmts ctx.rtEnv env curSt (suff.map fun sinp => emitCopyEdge ctx.fp copyOp o sinp none) (.ok st') by
           obtain ⟨st', hStmts⟩ := this sf.inputs st (fun _ h => h) hTrivFrame
           exact ⟨st', evalStmt_mkBlock_iff.mpr hStmts⟩
         intro suff
@@ -10675,10 +12668,10 @@ theorem emitFunc_sound {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
     {sf : SanitizedFunc} (hsf : sf ∈ ctx.ap.sanFuncs)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig)
-    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st')) :
+    (hEval : EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st')) :
     ∃ done' : DonePred,
       SimInv ctx r env live done' st' ∧
-      FuncPostDone ctx r env sf.orig done done' ∧
+      FuncPostDone ctx r live env sf.orig done done' ∧
       st.heap.allocs.length ≤ st'.heap.allocs.length := by
   cases hk : sf.orig.kind with
   | call opId scalars attrs =>
@@ -10695,7 +12688,7 @@ theorem emitFunc_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
     {sf : SanitizedFunc} (hsf : sf ∈ ctx.ap.sanFuncs)
     (hComp : ctx.ap.resolved.computeAt sf.orig.id = r)
     (hPre : PreFuncInputsDone ctx r env done sf.orig) :
-    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.ap sf) (.ok st') := by
+    ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (emitFunc ctx.fp sf) (.ok st') := by
   cases hk : sf.orig.kind with
   | call opId scalars attrs =>
     exact emitCall_complete cctx hInv hLiveComp hsf hk hComp hPre
@@ -10827,6 +12820,73 @@ theorem liveBeforeScope_of_parent {ctx : SimCtx} {r : LoopRef} {env : Env} {live
       rw [hStEq] at hLe
       exact absurd hParLt (Nat.not_lt.mpr hLe)
 
+/-- Every box returned by `scopeDoneBoundsAt fp r b.sym` is `BoxSafe (OkVarAtFoldScope fp r)`. -/
+theorem scopeDoneBoundsAt_safe {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr : r < spec.loops.size)
+    {b : BufferExpr} (hb : b ∈ spec.buffers) {ob : BoxExpr}
+    (hOb : scopeDoneBoundsAt fp r b.sym = some ob) :
+    BoxSafe (OkVarAtFoldScope fp r) ob := by
+  obtain ⟨rawB, curB, hRaw, hCur, _, _, hRawSafe, hCurSafe, _⟩ := hf.bounds_complete r hr b hb
+  unfold scopeDoneBoundsAt at hOb
+  cases hSl : fp.slideInfoOf b.sym with
+  | none => rw [hSl, hRaw, Option.some.injEq] at hOb; subst ob; exact hRawSafe
+  | some si =>
+    rw [hSl] at hOb; dsimp only at hOb
+    split at hOb
+    · rw [hCur, Option.some.injEq] at hOb; subst ob; exact hCurSafe
+    · rw [hRaw, Option.some.injEq] at hOb; subst ob; exact hRawSafe
+
+/-- Lift `rawBoundsAt r` to any ancestor `anc` of `r` for ANY non-input buffer `b` (consumed or unconsumed). -/
+theorem rawBounds_to_anc_any {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {fnEnv : PureExprEnv} {curEnv : Env}
+    {b : BufferExpr} (hb : b ∈ spec.buffers) (hni : b.sym ∉ spec.inputs)
+    {r anc : LoopRef} (hr : r < spec.loops.size) (hAnc : spec.loops.Ancestor anc r)
+    (hAncLV : AncLoopEnvOk spec fp fnEnv r curEnv)
+    {rawBox : BoxExpr} {eRaw : List (Option Int × Option Int)}
+    (hRaw : fp.rawBoundsAt r b.sym = some rawBox)
+    (hEvRaw : evalPureBox fnEnv curEnv rawBox = .ok eRaw) :
+    ∃ ancBox eAnc, fp.rawBoundsAt anc b.sym = some ancBox ∧
+      evalPureBox fnEnv curEnv ancBox = .ok eAnc ∧
+      ∀ c : Coord, MathBuf.CoordInOptBox eRaw c → MathBuf.CoordInOptBox eAnc c := by
+  by_cases hLive : b.sym ∈ spec.outputs ∨ b.constant.isSome = true ∨
+      ∃ g ∈ spec.funcs, ∃ inp ∈ g.inputs, inp.buffer = b.sym
+  · exact rawBounds_to_anc hf hb hni hr hAnc hLive rawBox eRaw hRaw hEvRaw
+  · push Not at hLive
+    obtain ⟨hno, hNotConst, hUncon⟩ := hLive
+    have hnc : b.constant.isNone = true := by
+      cases hcb : b.constant with | none => rfl | some _ => simp [hcb] at hNotConst
+    have hv := hf.base_valid.resolved_valid
+    have hEvAll := scopeBounds_unconsumed_eval hf hb hni hno hnc hUncon hr hAncLV
+    suffices ∀ s, spec.loops.Ancestor anc s → spec.loops.Ancestor s r →
+        ∀ boxS eS, fp.rawBoundsAt s b.sym = some boxS → evalPureBox fnEnv curEnv boxS = .ok eS →
+        ∃ ancBox eAnc, fp.rawBoundsAt anc b.sym = some ancBox ∧
+          evalPureBox fnEnv curEnv ancBox = .ok eAnc ∧
+          ∀ c : Coord, MathBuf.CoordInOptBox eS c → MathBuf.CoordInOptBox eAnc c from
+      this r hAnc (LoopNest.Ancestor.refl r) rawBox eRaw hRaw hEvRaw
+    intro s
+    induction s using Nat.strong_induction_on with
+    | ind s ih =>
+      intro hAncS hSR boxS eS hBoxS hEvS
+      by_cases hEq : anc = s
+      · subst s; exact ⟨boxS, eS, hBoxS, hEvS, fun _ hc => hc⟩
+      · obtain ⟨hs0, hAncPar⟩ := LoopNest.Ancestor_parentOf_of_ne hEq hAncS
+        have hs1 : 1 ≤ s := Nat.pos_of_ne_zero hs0
+        have hsLt : s < spec.loops.size := LoopNest.Ancestor_lt_size hv.tree_wf hr hSR
+        have hParLtS : spec.loops.parentOf s < s := LoopNest.parentOf_lt hv.tree_wf hs0 hsLt
+        have hParLt : spec.loops.parentOf s < spec.loops.size := Nat.lt_trans hParLtS hsLt
+        have hParAncR : spec.loops.Ancestor (spec.loops.parentOf s) r :=
+          LoopNest.Ancestor.trans (LoopNest.Ancestor.step hs0 (LoopNest.Ancestor.refl _)) hSR
+        obtain ⟨sfi, sa, hSfi, hSa, _⟩ := hf.scopeFolds_complete s hs1 hsLt
+        obtain ⟨parRaw, parCur, hParRaw, hParCur, _⟩ := hf.bounds_complete (spec.loops.parentOf s) hParLt b hb
+        obtain ⟨rawS', curS, hRawS', hCurS, _⟩ := hf.bounds_complete s hsLt b hb
+        rw [hBoxS, Option.some.injEq] at hRawS'; subst rawS'
+        obtain ⟨⟨ePar, hEvPar⟩, _⟩ := hEvAll (spec.loops.parentOf s) hParAncR parRaw parCur hParRaw hParCur
+        have hCov := ((hf.bounds_rel_parent s hs1 hsLt sa sfi hSa hSfi b hb parRaw parCur boxS curS
+          hParRaw hParCur hBoxS hCurS).1 hni fnEnv curEnv).1 eS ePar hEvS hEvPar
+        obtain ⟨ancBox, eAnc, hAncB, hEvAnc, hSubAnc⟩ :=
+          ih (spec.loops.parentOf s) hParLtS hAncPar hParAncR parRaw ePar hParRaw hEvPar
+        exact ⟨ancBox, eAnc, hAncB, hEvAnc, fun c hc => hSubAnc c (hCov c hc)⟩
+
 /-- Ancestor-and-prefix completion invariant at scope `r` after executing `doneItems`. -/
 def ScopePreDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred)
     (doneItems : List ScopeItem) : Prop :=
@@ -10835,7 +12895,7 @@ def ScopePreDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred)
     it₁ ∈ doneItems →
     ∀ o ∈ f₁.outputs,
       (it₁ = .directFunc f₁.id ∨ ∃ c, it₁ = .childLoop c ∧ EscapesScope ctx c o.buffer) →
-      ∃ ob eob, ctx.ap.scopeBoundsAt r o.buffer = some ob ∧
+      ∃ ob eob, scopeDoneBoundsAt ctx.fp r o.buffer = some ob ∧
         evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
         ∀ x : Coord, MathBuf.CoordInOptBox eob x → done o.buffer x) ∧
   (∀ a, a < ctx.spec.loops.size → a ≠ r → ctx.spec.loops.Ancestor a r →
@@ -10846,66 +12906,393 @@ def ScopePreDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred)
       idxOf? (ctx.ap.resolved.scopeItems a) (.childLoop c_r) = some idx₂ ∧ idx₁ < idx₂) →
     ∀ o ∈ f₁.outputs,
       (it₁ = .directFunc f₁.id ∨ ∃ c₁, it₁ = .childLoop c₁ ∧ EscapesScope ctx c₁ o.buffer) →
-      ∃ ob eob, ctx.ap.scopeBoundsAt a o.buffer = some ob ∧
+      ∃ ob eob, scopeDoneBoundsAt ctx.fp a o.buffer = some ob ∧
         evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
         ∀ x : Coord, MathBuf.CoordInOptBox eob x → done o.buffer x)
 
-/-- Escaping-output postcondition after completing scope `r` (`makeLoop ap fuel r`). -/
-def ScopePostDone (ctx : SimCtx) (r : LoopRef) (env : Env) (done done' : DonePred) : Prop :=
-  (∀ v c, done v c → done' v c) ∧
-  ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
+/-- Sliding-window carry invariant at scope `r` after executing prefix `doneItems` of `scopeItems r`:
+    when `r ≥ 1`, guarantees `lbLo ≤ i` and that every buffer `b` slid at `r` whose producer's
+    scope item at `r` is not yet in `doneItems` already satisfies `done b.sym c` throughout
+    `rawB` evaluated at the previous iteration `i - stepVal` (whenever `lbLo < i`). -/
+def SlideCarryInv (ctx : SimCtx) (r : LoopRef) (env : Env) (done : DonePred)
+    (doneItems : List ScopeItem) : Prop :=
+  1 ≤ r →
+  ∀ sa sfi lbLo lbHi stepVal i,
+    ctx.ap.findScope? r = some sa →
+    ctx.fp.findScopeFold? r = some sfi →
+    evalPureInterval ctx.opEnv.exprFns env sfi.loopBounds = .ok (some lbLo, some lbHi) →
+    evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal →
+    0 < stepVal →
+    env sa.loopVar = some (.int i) →
+    lbLo ≤ i ∧
+    (lbLo < i →
+      ∀ b ∈ ctx.spec.buffers, ∀ si,
+        ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+        (∀ prod it, ctx.spec.findProducer? b.sym = some prod →
+          scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some it →
+          it ∉ doneItems) →
+        ∀ rawB eRawPrev,
+          ctx.fp.rawBoundsAt r b.sym = some rawB →
+          evalPureBox ctx.opEnv.exprFns (env.set sa.loopVar (.int (i - stepVal))) rawB = .ok eRawPrev →
+          ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → done b.sym c)
+
+/-- Escaping-output and slid-raw postcondition after completing scope `r` (`body1`). -/
+def ScopePostDone (ctx : SimCtx) (r : LoopRef) (live : LiveMap) (env : Env) (done done' : DonePred) : Prop :=
+  DonePreserved ctx r live done done' ∧
+  (∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
     ∀ o ∈ f.outputs,
       EscapesScope ctx r o.buffer →
-      ∃ ob eob, ctx.ap.scopeBoundsAt r o.buffer = some ob ∧
+      ∃ ob eob, ctx.fp.curBoundsAt r o.buffer = some ob ∧
         evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
-        ∀ x : Coord, MathBuf.CoordInOptBox eob x → done' o.buffer x
+        ∀ x : Coord, MathBuf.CoordInOptBox eob x → done' o.buffer x) ∧
+  (∀ b ∈ ctx.spec.buffers, ∀ si, ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+    ∃ rawB eRaw, ctx.fp.rawBoundsAt r b.sym = some rawB ∧
+      evalPureBox ctx.opEnv.exprFns env rawB = .ok eRaw ∧
+      ∀ x : Coord, MathBuf.CoordInOptBox eRaw x → done' b.sym x)
 
 /-- Postcondition after completing child loop `c` (`parentOf c = r`) observed at parent scope `r`. -/
-def ChildLoopPostDone (ctx : SimCtx) (r c : LoopRef) (env : Env) (done done' : DonePred) : Prop :=
-  (∀ v x, done v x → done' v x) ∧
+def ChildLoopPostDone (ctx : SimCtx) (r c : LoopRef) (live : LiveMap) (env : Env) (done done' : DonePred) : Prop :=
+  DonePreserved ctx c live done done' ∧
   ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt f.id) →
     ∀ o ∈ f.outputs,
       EscapesScope ctx c o.buffer →
-      ∃ ob eob, ctx.ap.scopeBoundsAt r o.buffer = some ob ∧
+      ∃ ob eob, ctx.fp.curBoundsAt r o.buffer = some ob ∧
         evalPureBox ctx.opEnv.exprFns env ob = .ok eob ∧
         ∀ x : Coord, MathBuf.CoordInOptBox eob x → done' o.buffer x
-
-theorem ScopePreDone.mono_done {ctx : SimCtx} {r : LoopRef} {env : Env}
-    {done done' : DonePred} {items : List ScopeItem}
-    (hMono : ∀ v c, done v c → done' v c)
-    (hPre : ScopePreDone ctx r env done items) :
-    ScopePreDone ctx r env done' items :=
-  ⟨fun f hf hA it hit hM o ho hE =>
-    let ⟨ob, eob, h1, h2, h3⟩ := hPre.1 f hf hA it hit hM o ho hE
-    ⟨ob, eob, h1, h2, fun x hx => hMono _ _ (h3 x hx)⟩,
-   fun a ha hne hAr c_r hcr f hf hAf it hit hIdx o ho hE =>
-    let ⟨ob, eob, h1, h2, h3⟩ := hPre.2 a ha hne hAr c_r hcr f hf hAf it hit hIdx o ho hE
-    ⟨ob, eob, h1, h2, fun x hx => hMono _ _ (h3 x hx)⟩⟩
 
 theorem ScopePreDone.env_congr {ctx : SimCtx} {r : LoopRef} {env env' : Env}
     {done : DonePred} {items : List ScopeItem}
     (hr : r < ctx.spec.loops.size)
-    (hAg : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env' v = env v)
+    (hAg : ∀ v, OkVarAtFoldScope ctx.fp r v → env' v = env v)
     (hPre : ScopePreDone ctx r env done items) :
     ScopePreDone ctx r env' done items := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   constructor
   · intro f hf hA it hit hM o ho hE
     obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.1 f hf hA it hit hM o ho hE
     obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
     have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-    obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r hr bo hboMem.1
-    rw [hboMem.2, hOb, Option.some.injEq] at hOb'; subst ob'
-    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAg).trans hEv, hD⟩
+    have hSafe := scopeDoneBoundsAt_safe ctx.hf hr hboMem.1 (hboMem.2 ▸ hOb)
+    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAg).trans hEv, hD⟩
   · intro a ha hne hAr c_r hcr f hf hAf it hit hIdx o ho hE
     obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.2 a ha hne hAr c_r hcr f hf hAf it hit hIdx o ho hE
     obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
     have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-    obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete a ha bo hboMem.1
-    rw [hboMem.2, hOb, Option.some.injEq] at hOb'; subst ob'
-    have hAgA : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → env' v = env v :=
-      fun v hvA => hAg v (okVarAtScope_mono hAr hvA)
-    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAgA).trans hEv, hD⟩
+    have hSafe := scopeDoneBoundsAt_safe ctx.hf ha hboMem.1 (hboMem.2 ▸ hOb)
+    have hAgA : ∀ v, OkVarAtFoldScope ctx.fp a v → env' v = env v :=
+      fun v hvA => hAg v (okVarAtFoldScope_mono hSpec hAr hvA)
+    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAgA).trans hEv, hD⟩
+
+theorem SlideCarryInv.env_congr {ctx : SimCtx} {r : LoopRef} {env env' : Env}
+    {done : DonePred} {items : List ScopeItem}
+    (hr : r < ctx.spec.loops.size)
+    (hAg : ∀ v, OkVarAtFoldScope ctx.fp r v → env' v = env v)
+    (hSlide : SlideCarryInv ctx r env done items) :
+    SlideCarryInv ctx r env' done items := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  intro hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+  have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size :=
+    Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hr) hr
+  have hParAncR : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) r :=
+    LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)
+  obtain ⟨sa', _, hSa', _, _, hLvEq, hStSafe, _⟩ := ctx.ha.scopes_complete r hr1 hr
+  rw [hSa, Option.some.injEq] at hSa'; subst sa'
+  obtain ⟨sfi', _, hSfi', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete r hr1 hr
+  rw [hSfi, Option.some.injEq] at hSfi'; subst sfi'
+  have hAgPar : ∀ v, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) v → env' v = env v :=
+    fun v hvP => hAg v (okVarAtFoldScope_mono hSpec hParAncR hvP)
+  have hAg0 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env' v = env v :=
+    fun v hv0 => hAg v (okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hr) ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0))
+  have hEvLB0 : evalPureInterval ctx.opEnv.exprFns env sfi.loopBounds = .ok (some lbLo, some lbHi) :=
+    (evalPureInterval_agreeOn_foldScope hLBSafe hAgPar).symm.trans hEvLB
+  have hEvStp0 : evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal :=
+    (evalPureInt_agreeOn_scope hStSafe hAg0).symm.trans hEvStp
+  have hOkLV : OkVarAtFoldScope ctx.fp r sa.loopVar :=
+    Or.inl (hSpec.symm ▸ hLvEq ▸ okVarAtScope_loopVar hv ctx.ha.san_wf ctx.ha.san_init hr1 hr)
+  have hLV0 : env sa.loopVar = some (.int i) := (hAg sa.loopVar hOkLV).symm.trans hLV
+  obtain ⟨hLe, hCarry⟩ := hSlide hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB0 hEvStp0 hPos hLV0
+  refine ⟨hLe, fun hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw hEvPrev c hc => ?_⟩
+  obtain ⟨rawB', _, hRaw', _, _, _, hRawSafe, _, _⟩ := ctx.hf.bounds_complete r hr b hb
+  rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+  have hAgPrev : ∀ v, OkVarAtFoldScope ctx.fp r v →
+      (env'.set sa.loopVar (.int (i - stepVal))) v = (env.set sa.loopVar (.int (i - stepVal))) v := by
+    intro v hvR
+    by_cases hEq : v = sa.loopVar
+    · subst v; simp [Env.set]
+    · rw [Env.set_ne env' _ hEq, Env.set_ne env _ hEq]; exact hAg v hvR
+  exact hCarry hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw
+    ((evalPureBox_agreeOn_foldScope hRawSafe hAgPrev).symm.trans hEvPrev) c hc
+
+theorem SlideCarryInv.reset_owned_nil {ctx : SimCtx} {r : LoopRef} {env : Env}
+    {done : DonePred} (hr : r < ctx.spec.loops.size)
+    (hSlide : SlideCarryInv ctx r env done [])
+    {b0 : BufferExpr} (hStEq : ctx.ap.resolved.storeAt b0.sym = r) :
+    SlideCarryInv ctx r env (fun v c => if v = b0.sym then False else done v c) [] := by
+  have hv := ctx.ha.resolved_valid
+  intro hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+  obtain ⟨hLe, hCarry⟩ := hSlide hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+  refine ⟨hLe, fun hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw hEvPrev c hc => ?_⟩
+  have hNe : b.sym ≠ b0.sym := by
+    intro hEq
+    obtain ⟨bf, hFindBf, _, _, _, _, _, hSlV⟩ := ctx.hf.bufFolds_valid b hb
+    have hBfSl : bf.slideInfo? = some si := by
+      unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+    have hStAncPar := (hSlV si hBfSl).2.2.1
+    rw [hSiR, hEq, hStEq] at hStAncPar
+    have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hr
+    have hLePar := LoopNest.Ancestor_le hv.tree_wf (Nat.lt_trans hParLt hr) hStAncPar
+    exact Nat.not_le.mpr hParLt hLePar
+  simp only [hNe, ↓reduceIte]
+  exact hCarry hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw hEvPrev c hc
+
+/-- Core sliding-window soundness step: if buffer `b` is slid at scope `r` (`si.loopRef = r`),
+    its producer just established `done'` on `curBoundsAt r b.sym`, `SlideCarryInv` held for `b`
+    prior to running the producer, and `DonePreserved` Clause 3 preserves physical ring-buffer slots
+    disjoint from `info.curBuf`, then `done'` holds on ALL of `rawBoundsAt r b.sym`! -/
+theorem slide_raw_done_of_cur_and_carry {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
+    {done done' : DonePred} {st : RuntimeState}
+    (hInv : SimInv ctx r env live done st)
+    {b : BufferExpr} {info : LiveBufInfo} {si : SlideInfo}
+    (hb : b ∈ ctx.spec.buffers) (hfb : ctx.spec.findBuffer? b.sym = some b)
+    (hInt : IsInternalBuf ctx.spec b)
+    (hLv : live b.sym = some info)
+    (hSl : ctx.fp.slideInfoOf b.sym = some si) (hSiR : si.loopRef = r)
+    {curB : BoxExpr} {eCur : List (Option Int × Option Int)}
+    (hCurB : ctx.fp.curBoundsAt r b.sym = some curB)
+    (hEvCur : evalPureBox ctx.opEnv.exprFns env curB = .ok eCur)
+    (hCurDone : ∀ c : Coord, MathBuf.CoordInOptBox eCur c → done' b.sym c)
+    (hSlotPres : ∀ c, done b.sym c →
+      (∀ cW, info.curBuf.ContainsCoord cW → foldCoord info.allocDims c ≠ foldCoord info.allocDims cW) →
+      done' b.sym c)
+    (hCarry : ∀ sa sfi lbLo lbHi stepVal i,
+      ctx.ap.findScope? r = some sa → ctx.fp.findScopeFold? r = some sfi →
+      evalPureInterval ctx.opEnv.exprFns env sfi.loopBounds = .ok (some lbLo, some lbHi) →
+      evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal → 0 < stepVal →
+      env sa.loopVar = some (.int i) →
+      lbLo ≤ i ∧
+      (lbLo < i → ∀ rawB eRawPrev, ctx.fp.rawBoundsAt r b.sym = some rawB →
+        evalPureBox ctx.opEnv.exprFns (env.set sa.loopVar (.int (i - stepVal))) rawB = .ok eRawPrev →
+        ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → done b.sym c)) :
+    ∃ rawB eRaw, ctx.fp.rawBoundsAt r b.sym = some rawB ∧
+      evalPureBox ctx.opEnv.exprFns env rawB = .ok eRaw ∧
+      ∀ c : Coord, MathBuf.CoordInOptBox eRaw c → done' b.sym c := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, hSlV⟩ := ctx.hf.bufFolds_valid b hb
+  have hBfSl : bf.slideInfo? = some si := by
+    unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+  obtain ⟨hr1, hrLt, _, hProdSl, hSiDimLt, _, hSlBounds⟩ := hSlV si hBfSl
+  rw [hSiR] at hr1 hrLt
+  obtain ⟨sfi, sa, hSfi, hSa, _⟩ := ctx.hf.scopeFolds_complete r hr1 hrLt
+  obtain ⟨sa', _, hSa', _, _, hLvEq, _, _⟩ := ctx.ha.scopes_complete r hr1 hrLt
+  rw [hSa, Option.some.injEq] at hSa'; subst sa'
+  obtain ⟨⟨i, hLV'⟩, hStpAll, hSfiAll⟩ := hInv.hAncLV r hr1 (LoopNest.Ancestor.refl r)
+  have hLV : env sa.loopVar = some (.int i) := hLvEq.symm ▸ hLV'
+  obtain ⟨stepVal, hEvStp, hStepPos⟩ := hStpAll sa hSa
+  obtain ⟨lbLo, lbHi, hEvLB, hBindOMV⟩ := hSfiAll sfi hSfi
+  obtain ⟨hLbLe, hCarryPrev⟩ := hCarry sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hStepPos hLV
+  obtain ⟨rawB, curB', hRawB, hCurB', hRawLen, hCurLen, hRawSafe, hCurSafe, hBndR⟩ :=
+    ctx.hf.bounds_complete r hrLt b hb
+  rw [hCurB, Option.some.injEq] at hCurB'; subst curB'
+  obtain ⟨hOther, rawD, curD, hRawD, hCurD, hSlideSem⟩ :=
+    hSlBounds sa sfi rawB curB (hSiR.symm ▸ hSa) (hSiR.symm ▸ hSfi) (hSiR.symm ▸ hRawB) (hSiR.symm ▸ hCurB)
+  have hParAncR : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) r :=
+    LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)
+  have hFIntPar : FoldIntEnv ctx.fp (ctx.spec.loops.parentOf si.loopRef) env :=
+    hSiR.symm ▸ foldIntEnv_of_anc hSpec hParAncR hInv.foldIntEnv
+  obtain ⟨hSemAll, hSemMono, hSemBase, hSemStep⟩ :=
+    hSlideSem ctx.opEnv.exprFns env stepVal lbLo lbHi hFIntPar hEvStp hStepPos hEvLB
+  -- Pointwise equality: `envAt x` (from `hSlideSem` with `parEnv := env`) agrees with `env.set sa.loopVar (.int x)`!
+  let envAt : Int → Env := fun x =>
+    match sfi.origMinVar? with
+    | some mv => (env.set mv (.int lbLo)).set sa.loopVar (.int x)
+    | none => env.set sa.loopVar (.int x)
+  have hEnvAtEq : ∀ x w, envAt x w = (env.set sa.loopVar (.int x)) w := by
+    intro x w; dsimp only [envAt]
+    cases hM : sfi.origMinVar? with
+    | none => rfl
+    | some mv =>
+      dsimp only
+      by_cases hEqLV : w = sa.loopVar
+      · subst w; simp [Env.set]
+      · rw [Env.set_ne _ _ hEqLV, Env.set_ne _ _ hEqLV]
+        by_cases hEqM : w = mv
+        · subst w; simp [Env.set, hBindOMV mv hM]
+        · exact Env.set_ne env _ hEqM
+  have hEnvAtI : ∀ w, envAt i w = env w := by
+    intro w; rw [hEnvAtEq i w]
+    by_cases hEq : w = sa.loopVar
+    · subst w; simp [Env.set, hLV]
+    · exact Env.set_ne env _ hEq
+  -- Evaluate `rawD` and `curD` at `i` (using `hSemAll i` and `hEnvAtI`).
+  obtain ⟨rLo, rHi, sLo, hEvRawDI', hEvCurDI', hRLoLeSLo⟩ := hSemAll i
+  have hEvRawDI : evalPureInterval ctx.opEnv.exprFns env rawD = .ok (some rLo, some rHi) := by
+    rw [← evalPureInterval_agreeOn_all (intervalSafe_true_of_foldScope (hRawSafe rawD (List.mem_of_getElem? hRawD))) hEnvAtI]; exact hEvRawDI'
+  have hEvCurDI : evalPureInterval ctx.opEnv.exprFns env curD = .ok (some sLo, some rHi) := by
+    rw [← evalPureInterval_agreeOn_all (intervalSafe_true_of_foldScope (hCurSafe curD (List.mem_of_getElem? hCurD))) hEnvAtI]; exact hEvCurDI'
+  -- Build `eRaw := eCur.set si.dim (some rLo, some rHi)` and prove `evalPureBox env rawB = .ok eRaw`!
+  obtain ⟨hLenECur, hMapECur⟩ := evalPureBox_getElem?_ok hEvCur
+  have hSiDimECur : si.dim < eCur.length := by omega
+  have hECurDim : eCur[si.dim]? = some (some sLo, some rHi) := by
+    obtain ⟨oi, hGet, hEv⟩ := hMapECur si.dim curD hCurD
+    rw [hEvCurDI, Except.ok.injEq] at hEv; subst oi; exact hGet
+  have hEvalSetBox : ∀ (e2 : Env) (vLo vHi : Int),
+      (∀ d', d' ≠ si.dim → ∀ iv, rawB[d']? = some iv → evalPureInterval ctx.opEnv.exprFns e2 iv = evalPureInterval ctx.opEnv.exprFns env iv) →
+      evalPureInterval ctx.opEnv.exprFns e2 rawD = .ok (some vLo, some vHi) →
+      evalPureBox ctx.opEnv.exprFns e2 rawB = .ok (eCur.set si.dim (some vLo, some vHi)) := by
+    intro e2 vLo vHi hAgOther hEvD2
+    obtain ⟨eNew, hEvNew⟩ : ∃ eNew, evalPureBox ctx.opEnv.exprFns e2 rawB = .ok eNew := by
+      apply evalPureBox_of_getElem?_ok
+      intro d iv hd
+      by_cases hdd : d = si.dim
+      · subst d; rw [hRawD, Option.some.injEq] at hd; subst iv; exact ⟨_, hEvD2⟩
+      · rw [hAgOther d hdd iv hd]
+        obtain ⟨oi, _, hEv⟩ := hMapECur d iv (hOther d hdd iv hd).2
+        exact ⟨oi, hEv⟩
+    obtain ⟨hLenNew, hMapNew⟩ := evalPureBox_getElem?_ok hEvNew
+    have hEq : eNew = eCur.set si.dim (some vLo, some vHi) := by
+      apply List.ext_getElem (by simp [hLenNew, hRawLen, hLenECur, hCurLen])
+      intro d hd1 hd2
+      have hdR : d < rawB.length := by omega
+      by_cases hdd : d = si.dim
+      · subst d
+        obtain ⟨oi, hoi, hEv⟩ := hMapNew si.dim rawD hRawD
+        rw [hEvD2, Except.ok.injEq] at hEv; subst oi
+        rw [List.getElem_set_self]
+        exact Option.some.inj (by rw [← List.getElem?_eq_getElem hd1, hoi])
+      · obtain ⟨oi1, hoi1, hEv1⟩ := hMapNew d rawB[d] (List.getElem?_eq_getElem hdR)
+        rw [hAgOther d hdd rawB[d] (List.getElem?_eq_getElem hdR)] at hEv1
+        obtain ⟨oi2, hoi2, hEv2⟩ := hMapECur d rawB[d] (hOther d hdd rawB[d] (List.getElem?_eq_getElem hdR)).2
+        rw [hEv1, Except.ok.injEq] at hEv2; subst oi2
+        rw [List.getElem_set_ne (Ne.symm hdd)]
+        have h1 : eNew[d] = oi1 := Option.some.inj (by rw [← List.getElem?_eq_getElem hd1, hoi1])
+        have h2 : eCur[d]'(by omega) = oi1 := Option.some.inj (by rw [← List.getElem?_eq_getElem (by omega), hoi2])
+        rw [h1, h2]
+    rw [hEq] at hEvNew; exact hEvNew
+  set eRaw := eCur.set si.dim (some rLo, some rHi)
+  have hEvRaw : evalPureBox ctx.opEnv.exprFns env rawB = .ok eRaw :=
+    hEvalSetBox env rLo rHi (fun _ _ _ _ => rfl) hEvRawDI
+  refine ⟨rawB, eRaw, hRawB, hEvRaw, fun c hcRaw => ?_⟩
+  have hcRawDim := hcRaw si.dim (some rLo) (some rHi) (List.getElem?_set_self hSiDimECur)
+  have hCRLo : rLo ≤ c.getD si.dim 0 := hcRawDim.1 rLo rfl
+  have hCRHi : c.getD si.dim 0 ≤ rHi := hcRawDim.2 rHi rfl
+  by_cases hInCurDim : sLo ≤ c.getD si.dim 0
+  · -- `c` lies inside `eCur`, which was just computed!
+    apply hCurDone c
+    intro d lo? hi? hd
+    by_cases hdd : d = si.dim
+    · subst d
+      rw [hECurDim, Option.some.injEq, Prod.mk.injEq] at hd
+      rcases hd with ⟨rfl, rfl⟩
+      exact ⟨fun _ h => by cases h; exact hInCurDim, fun _ h => by cases h; exact hCRHi⟩
+    · exact hcRaw d lo? hi? (by rw [List.getElem?_set_ne (Ne.symm hdd)]; exact hd)
+  · -- `c.getD si.dim 0 < sLo`: strictly earlier in the sliding window, so carried from `i - stepVal`!
+    have hCLtSLo : c.getD si.dim 0 < sLo := by omega
+    have hLbLt : lbLo < i := by
+      by_contra hNotLt
+      have hEq : i = lbLo := by omega
+      subst hEq
+      have hBase := hSemBase rLo rHi sLo hEvRawDI' hEvCurDI'
+      omega
+    obtain ⟨pLo, pHi, _, hEvPrevD', _, _⟩ := hSemAll (i - stepVal)
+    have hMonoD := hSemMono (i - stepVal) i pLo pHi rLo rHi (by omega) hEvPrevD' hEvRawDI'
+    have hStepD := hSemStep i pLo pHi rLo rHi sLo hLbLt hEvPrevD' hEvRawDI' hEvCurDI'
+    have hEvPrevD : evalPureInterval ctx.opEnv.exprFns (env.set sa.loopVar (.int (i - stepVal))) rawD = .ok (some pLo, some pHi) := by
+      rw [← evalPureInterval_agreeOn_all (intervalSafe_true_of_foldScope (hRawSafe rawD (List.mem_of_getElem? hRawD))) (hEnvAtEq (i - stepVal))]
+      exact hEvPrevD'
+    set eRawPrev := eCur.set si.dim (some pLo, some pHi)
+    have hEvRawPrev : evalPureBox ctx.opEnv.exprFns (env.set sa.loopVar (.int (i - stepVal))) rawB = .ok eRawPrev := by
+      apply hEvalSetBox (env.set sa.loopVar (.int (i - stepVal))) pLo pHi _ hEvPrevD
+      intro d' hne' iv hiv
+      have hNotM := (hOther d' hne' iv hiv).1
+      have hIvSafe := intervalSafe_true_of_foldScope (hRawSafe iv (List.mem_of_getElem? hiv))
+      have hNotM' : (iv.min.map (exprMentionsVar sa.loopVar)).getD false = false ∧
+                    (iv.max.map (exprMentionsVar sa.loopVar)).getD false = false := by
+        simpa [intervalMentionsVar, Bool.or_eq_false_iff] using hNotM
+      exact evalPureInterval_agreeOn (fnEnv := ctx.opEnv.exprFns)
+        ⟨fun e he => ⟨(hIvSafe.1 e he).1, (hIvSafe.1 e he).2.1, fun w hwm =>
+            Env.set_ne env _ (fun hEq => by subst w; rw [he] at hNotM'; simp [hwm] at hNotM')⟩,
+         fun e he => ⟨(hIvSafe.2 e he).1, (hIvSafe.2 e he).2.1, fun w hwm =>
+            Env.set_ne env _ (fun hEq => by subst w; rw [he] at hNotM'; simp [hwm] at hNotM')⟩⟩
+    have hcPrev : MathBuf.CoordInOptBox eRawPrev c := by
+      intro d lo? hi? hd
+      by_cases hdd : d = si.dim
+      · subst d
+        rw [List.getElem?_set_self hSiDimECur, Option.some.injEq, Prod.mk.injEq] at hd
+        rcases hd with ⟨rfl, rfl⟩
+        exact ⟨fun _ h => by cases h; omega, fun _ h => by cases h; omega⟩
+      · rw [List.getElem?_set_ne (Ne.symm hdd)] at hd
+        exact hcRaw d lo? hi? (by rw [List.getElem?_set_ne (Ne.symm hdd)]; exact hd)
+    have hDoneOld : done b.sym c := hCarryPrev hLbLt rawB eRawPrev hRawB hEvRawPrev c hcPrev
+    -- Show `c`'s ring-buffer slot is disjoint from every `cW ∈ info.curBuf` via `foldCoord_eq_imp_coord_eq_of_window`!
+    apply hSlotPres c hDoneOld
+    intro cW hcW hFoldEq
+    have hLP := hInv.hLiveProps b info hfb hLv
+    obtain ⟨hFullDims, _, hAllocProps⟩ := hLP.2.2.2.2.2.2.1
+    have hAllocLen : info.allocDims.length = b.dims.length := by rw [← hFullDims]; exact hLP.2.2.2.1
+    have hProdEx : ∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) := by
+      cases hP : ctx.spec.findProducer? b.sym with
+      | none => have := hInt.2.2.2.2; simp [hP] at this
+      | some prod => exact ⟨prod, rfl, hSiR ▸ (hProdSl prod hP).1⟩
+    obtain ⟨curB2, eCur2, hCur2, hEvCur2, hCurIff, _⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hProdEx
+    rw [hCurB, Option.some.injEq] at hCur2; subst curB2
+    rw [hEvCur, Except.ok.injEq] at hEvCur2; subst eCur2
+    have hcWCur : MathBuf.CoordInOptBox eCur cW := (hCurIff cW).mp hcW
+    have hcWRaw : MathBuf.CoordInOptBox eRaw cW := by
+      intro d lo? hi? hd
+      by_cases hdd : d = si.dim
+      · subst d
+        rw [List.getElem?_set_self hSiDimECur, Option.some.injEq, Prod.mk.injEq] at hd
+        rcases hd with ⟨rfl, rfl⟩
+        have hWDim := hcWCur si.dim (some sLo) (some rHi) hECurDim
+        exact ⟨fun _ h => by cases h; have := hWDim.1 sLo rfl; omega, fun _ h => by cases h; exact hWDim.2 rHi rfl⟩
+      · rw [List.getElem?_set_ne (Ne.symm hdd)] at hd
+        exact hcWCur d lo? hi? hd
+    have hCoordEq := foldCoord_eq_imp_coord_eq_of_window (allocDims := info.allocDims)
+      (fun dv hdv => by
+        obtain ⟨d, hd, rfl⟩ := List.getElem_of_mem hdv
+        rw [(hAllocProps d info.allocDims[d] (List.getElem?_eq_getElem hd)).1]; omega)
+      (fun d dv hdv hFldPos => by
+        have hFldEq := (hAllocProps d dv hdv).2
+        cases hDF : ctx.fp.dimFoldAt b.sym d with
+        | none => rw [hFldEq, hDF] at hFldPos; simp [DimVal.unfolded] at hFldPos
+        | some fi =>
+          have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+            unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+            cases h0 : bf.foldFactors[d]? with
+            | none => simp [h0] at hDF
+            | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+          have hFV := hFoldsV d fi hGetFi
+          have hFiAncR : ctx.spec.loops.Ancestor fi.loopRef r := hSiR ▸ hFV.2.2.2.2.2.1 si hBfSl
+          obtain ⟨ancRaw, eAncRaw, hAncRaw, hEvAncRaw, hSubAnc⟩ :=
+            rawBounds_to_anc_any ctx.hf hb hInt.2.1 hrLt hFiAncR hInv.hAncLV hRawB hEvRaw
+          have hFiLt := LoopNest.Ancestor_lt_size hv.tree_wf hrLt hFiAncR
+          obtain ⟨ancRaw', _, hAncRaw', _, hAncLen, _, _, _, hAncBnd⟩ := ctx.hf.bounds_complete fi.loopRef hFiLt b hb
+          rw [hAncRaw, Option.some.injEq] at hAncRaw'; subst ancRaw'
+          have hdLt : d < ancRaw.length := by
+            have := (List.getElem?_eq_some_iff.mp hdv).1; omega
+          obtain ⟨oiA, hGetA, hEvA⟩ := (evalPureBox_getElem?_ok hEvAncRaw).2 d ancRaw[d] (List.getElem?_eq_getElem hdLt)
+          have hBndIv := List.all_eq_true.mp (hAncBnd hInt.2.1).1 ancRaw[d] (List.getElem_mem hdLt)
+          simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hBndIv
+          rcases hBndIv with ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩
+          rcases oiA with ⟨lo?, hi?⟩
+          obtain ⟨hLo, hHi⟩ := (evalPureInterval_iff ..).mp hEvA
+          rw [hL] at hLo; rw [hH] at hHi
+          cases lo? with | none => simp [OptEndpointEval] at hLo | some loA =>
+          cases hi? with | none => simp [OptEndpointEval] at hHi | some hiA =>
+          have hWidth := hFV.2.2.2.2.2.2 ancRaw hAncRaw ctx.opEnv.exprFns env eAncRaw
+            (foldIntEnv_of_anc hSpec hFiAncR hInv.foldIntEnv)
+            (fun sa' h1 hSa' => let ⟨s, hs, _⟩ := (hInv.hAncLV fi.loopRef h1 hFiAncR).2.1 sa' hSa'; ⟨s, hs⟩)
+            hEvAncRaw loA hiA hGetA
+          have hc1A := hSubAnc c hcRaw d (some loA) (some hiA) hGetA
+          have hc2A := hSubAnc cW hcWRaw d (some loA) (some hiA) hGetA
+          rw [hFldEq, hDF]
+          exact ⟨loA, hiA, hc1A.1 loA rfl, hc1A.2 hiA rfl, hc2A.1 loA rfl, hc2A.2 hiA rfl, hWidth⟩)
+      hFoldEq si.dim (by omega)
+    have hWLo := (hcWCur si.dim (some sLo) (some rHi) hECurDim).1 sLo rfl
+    omega
 
 theorem ScopePreDone.reset_owned_nil {ctx : SimCtx} {r : LoopRef} {env : Env}
     {done : DonePred} (hr : r < ctx.spec.loops.size)
@@ -11016,6 +13403,10 @@ theorem ScopePreDone.to_preFuncInputsDone {ctx : SimCtx} {r : LoopRef} {env : En
       · rw [hCompF] at hc2a
         have hcEq : c1 = c2 := LoopNest.directChildOf_unique hv.tree_wf hr hc10 hc1p hAncC1F hc20 hc2p hc2a
         exact hItNe (by rw [hIt2Eq, hcEq])
+  have hDoneRawEq : scopeDoneBoundsAt ctx.fp a inBuf.sym = ctx.fp.rawBoundsAt a inBuf.sym :=
+    scopeDoneBoundsAt_eq_raw_of_not_strict ctx.hf haLt fun si hSl ⟨hNe, hAncSi⟩ =>
+      not_slid_strict_anc_of_consumer ctx.hf hInBufMem.1 hProd hf ⟨inp, hinp, hInBufMem.2.symm⟩
+        haLt haP (hCompF.symm ▸ haR) si hSl ⟨hNe, hAncSi⟩
   by_cases haEqR : a = r
   · subst haEqR
     have hit2Eq : it2 = .directFunc f.id := by
@@ -11033,23 +13424,26 @@ theorem ScopePreDone.to_preFuncInputsDone {ctx : SimCtx} {r : LoopRef} {env : En
       rw [hSplit, List.getElem?_append_left (by omega)] at hGet1
       exact List.mem_of_getElem? hGet1
     obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.1 prod hProdMem haP it1 hit1 hIt1InDone o ho hEscOrDir
-    exact ⟨a, ob, eob, LoopNest.Ancestor.refl a, haP, hoEq ▸ hOb, hEv, fun c hc => hoEq ▸ hD c hc⟩
+    rw [hoEq, hDoneRawEq] at hOb
+    exact ⟨a, ob, eob, LoopNest.Ancestor.refl a, haP, hOb, hEv, fun c hc => hoEq ▸ hD c hc⟩
   · rcases hIt2Cases with ⟨hEq2, _⟩ | ⟨_, c_r, hcr, rfl, _⟩
     · exact absurd (hCompF.symm.trans hEq2).symm haEqR
     · rw [hCompF] at hcr
       obtain ⟨ob, eob, hOb, hEv, hD⟩ :=
         hPre.2 a haLt haEqR haR c_r hcr prod hProdMem haP it1 hit1 ⟨idx1, idx2, hIdx1, hIdx2, hIdxLt⟩ o ho hEscOrDir
-      exact ⟨a, ob, eob, haR, haP, hoEq ▸ hOb, hEv, fun c hc => hoEq ▸ hD c hc⟩
+      rw [hoEq, hDoneRawEq] at hOb
+      exact ⟨a, ob, eob, haR, haP, hOb, hEv, fun c hc => hoEq ▸ hD c hc⟩
 
 theorem ScopePreDone.to_childLoop {ctx : SimCtx} {r c : LoopRef} {env env_c : Env}
     {done : DonePred} {doneItems rest : List ScopeItem}
     (hr : r < ctx.spec.loops.size) (hc1 : 1 ≤ c) (hcLt : c < ctx.spec.loops.size)
     (hPar : ctx.spec.loops.parentOf c = r)
     (hSplit : ctx.ap.resolved.scopeItems r = doneItems ++ .childLoop c :: rest)
-    (hAg : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env_c v = env v)
+    (hAg : ∀ v, OkVarAtFoldScope ctx.fp r v → env_c v = env v)
     (hPre : ScopePreDone ctx r env done doneItems) :
     ScopePreDone ctx c env_c done [] := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   refine ⟨fun _ _ _ _ _ hM => by simp at hM, ?_⟩
   intro a ha hne hAc c_c hcc f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
   have hAr : ctx.spec.loops.Ancestor a r := hPar ▸ (LoopNest.Ancestor_parentOf_of_ne hne hAc).2
@@ -11072,9 +13466,8 @@ theorem ScopePreDone.to_childLoop {ctx : SimCtx} {r c : LoopRef} {env env_c : En
     obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.1 f₁ hf₁ hAf₁ it₁ hit₁ hIt1InDone o ho hE
     obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
     have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-    obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete a ha bo hboMem.1
-    rw [hboMem.2, hOb, Option.some.injEq] at hOb'; subst ob'
-    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAg).trans hEv, hD⟩
+    have hSafe := scopeDoneBoundsAt_safe ctx.hf ha hboMem.1 (hboMem.2 ▸ hOb)
+    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAg).trans hEv, hD⟩
   · obtain ⟨c_r, hcr, hcr0, _, hcrP, hcrAncR⟩ := LoopNest.directChildOf_exists hv.tree_wf hr haEqR hAr
     have hcrAncC : ctx.spec.loops.Ancestor c_r c :=
       LoopNest.Ancestor.step (Nat.ne_of_gt hc1) (hPar.symm ▸ hcrAncR)
@@ -11083,89 +13476,422 @@ theorem ScopePreDone.to_childLoop {ctx : SimCtx} {r c : LoopRef} {env env_c : En
     obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.2 a ha haEqR hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
     obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
     have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-    obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete a ha bo hboMem.1
-    rw [hboMem.2, hOb, Option.some.injEq] at hOb'; subst ob'
-    have hAgA : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → env_c v = env v :=
-      fun v hvA => hAg v (okVarAtScope_mono hAr hvA)
-    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAgA).trans hEv, hD⟩
+    have hSafe := scopeDoneBoundsAt_safe ctx.hf ha hboMem.1 (hboMem.2 ▸ hOb)
+    have hAgA : ∀ v, OkVarAtFoldScope ctx.fp a v → env_c v = env v :=
+      fun v hvA => hAg v (okVarAtFoldScope_mono hSpec hAr hvA)
+    exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAgA).trans hEv, hD⟩
 
-theorem ScopePreDone.step_directFunc {ctx : SimCtx} {r : LoopRef} {env : Env}
-    {done done' : DonePred} {doneItems : List ScopeItem} {f : Func}
+theorem ScopePreDone.step_directFunc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveMap}
+    {done done' : DonePred} {st : RuntimeState} {doneItems rest : List ScopeItem} {f : Func}
+    (hInv : SimInv ctx r env live done st)
+    (hLC : LiveComplete ctx r live)
     (hf : f ∈ ctx.spec.funcs)
+    (hSplit : ctx.ap.resolved.scopeItems r = doneItems ++ .directFunc f.id :: rest)
     (hPre : ScopePreDone ctx r env done doneItems)
-    (hPost : FuncPostDone ctx r env f done done') :
-    ScopePreDone ctx r env done' (doneItems ++ [.directFunc f.id]) := by
+    (hSlide : SlideCarryInv ctx r env done doneItems)
+    (hPost : FuncPostDone ctx r live env f done done') :
+    ScopePreDone ctx r env done' (doneItems ++ [.directFunc f.id]) ∧
+    SlideCarryInv ctx r env done' (doneItems ++ [.directFunc f.id]) := by
   have hv := ctx.ha.resolved_valid
-  have hPre' := hPre.mono_done hPost.1
-  refine ⟨fun f₁ hf₁ hAf₁ it₁ hit₁ hMem o ho hE => ?_, hPre'.2⟩
-  simp only [List.mem_append, List.mem_singleton] at hMem
-  rcases hMem with hOld | rfl
-  · exact hPre'.1 f₁ hf₁ hAf₁ it₁ hit₁ hOld o ho hE
-  · have hEqId : f₁.id = f.id := by
-      unfold scopeItemOf at hit₁
-      split at hit₁
-      · simp only [Option.some.injEq, ScopeItem.directFunc.injEq] at hit₁; exact hit₁
-      · cases hdc : ctx.spec.loops.directChildOf r (ctx.ap.resolved.computeAt f₁.id) <;> simp [hdc] at hit₁
-    have hEqF : f₁ = f := Option.some.inj
-      (((findFunc?_eq_some_iff hv.func_ids_nodup).mpr ⟨hf₁, hEqId⟩).symm.trans
-       ((findFunc?_eq_some_iff hv.func_ids_nodup).mpr ⟨hf, rfl⟩))
-    subst f₁
-    exact hPost.2 o ho
+  have hNd := hv.scopeItems_nodup r hInv.hr
+  have hFNotInDone : ScopeItem.directFunc f.id ∉ doneItems := by
+    rw [hSplit, List.nodup_append] at hNd
+    exact fun hm => hNd.2.2 (.directFunc f.id) hm (.directFunc f.id) List.mem_cons_self rfl
+  have hCompF : ctx.ap.resolved.computeAt f.id = r :=
+    (hv.scopeItems_directFunc_iff r hInv.hr f hf).mp (by rw [hSplit]; simp)
+  have hNotOutOfNe : ∀ f₁ ∈ ctx.spec.funcs, f₁ ≠ f → ∀ o₁ ∈ f₁.outputs, ∀ o ∈ f.outputs, o.buffer ≠ o₁.buffer := by
+    intro f₁ hf₁ hne o₁ ho₁ o ho hEq
+    have hP1 : ctx.spec.findProducer? o₁.buffer = some f₁ :=
+      (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf₁, o₁, ho₁, rfl⟩
+    have hP2 : ctx.spec.findProducer? o₁.buffer = some f :=
+      (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, hEq⟩
+    exact hne (Option.some.inj (hP1.symm.trans hP2))
+  constructor
+  · refine ⟨fun f₁ hf₁ hAf₁ it₁ hit₁ hMem o ho hE => ?_, ?_⟩
+    · simp only [List.mem_append, List.mem_singleton] at hMem
+      rcases hMem with hOld | rfl
+      · obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.1 f₁ hf₁ hAf₁ it₁ hit₁ hOld o ho hE
+        have hf₁Ne : f₁ ≠ f := by
+          intro hEq; subst f₁
+          have hItEq : it₁ = .directFunc f.id := by
+            unfold scopeItemOf at hit₁; rw [hCompF, beq_self_eq_true] at hit₁
+            simp only [↓reduceIte, Option.some.injEq] at hit₁; exact hit₁.symm
+          exact hFNotInDone (hItEq ▸ hOld)
+        exact ⟨ob, eob, hOb, hEv, fun x hx => hPost.2.1 o.buffer x (hNotOutOfNe f₁ hf₁ hf₁Ne o ho) (hD x hx)⟩
+      · have hEqId : f₁.id = f.id := by
+          unfold scopeItemOf at hit₁
+          split at hit₁
+          · simp only [Option.some.injEq, ScopeItem.directFunc.injEq] at hit₁; exact hit₁
+          · cases hdc : ctx.spec.loops.directChildOf r (ctx.ap.resolved.computeAt f₁.id) <;> simp [hdc] at hit₁
+        have hEqF : f₁ = f := Option.some.inj
+          (((findFunc?_eq_some_iff hv.func_ids_nodup).mpr ⟨hf₁, hEqId⟩).symm.trans
+           ((findFunc?_eq_some_iff hv.func_ids_nodup).mpr ⟨hf, rfl⟩))
+        subst f₁
+        obtain ⟨curB, eCur, hCurB, hEvCur, hCurD⟩ := hPost.2.2 o ho
+        obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
+        have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+        by_cases hSlHere : ∃ si, ctx.fp.slideInfoOf o.buffer = some si ∧ si.loopRef = r
+        · obtain ⟨si, hSl, hSiR⟩ := hSlHere
+          obtain ⟨bf, hFindBf, _, _, hExtNoSl, _, _, hSlV⟩ := ctx.hf.bufFolds_valid bo hboM.1
+          have hBfSl : bf.slideInfo? = some si := by
+            unfold FoldedPipeline.slideInfoOf at hSl; rw [← hboM.2, hFindBf] at hSl; exact hSl
+          have hNotExt : ¬ (bo.sym ∈ ctx.spec.inputs ∨ bo.sym ∈ ctx.spec.outputs ∨ bo.constant.isSome = true) := fun h => by
+            have := (hExtNoSl h).2; rw [hBfSl] at this; cases this
+          push Not at hNotExt
+          have hConstN : bo.constant.isNone = true := by
+            cases hcb : bo.constant with | none => rfl | some _ => simp [hcb] at hNotExt
+          have hProdO : ctx.spec.findProducer? bo.sym = some f :=
+            (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, hboM.2.symm⟩
+          have hInt : IsInternalBuf ctx.spec bo := ⟨hboM.1, hNotExt.1, hNotExt.2.1, hConstN, by simp [hProdO]⟩
+          have hStAncR : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt bo.sym) r :=
+            LoopNest.Ancestor.trans
+              (hv.storeAt_internal_valid bo hboM.1 hNotExt.1 hNotExt.2.1 hConstN f hProdO).2.1
+              (hCompF ▸ (hv.func_scopes_valid f hf).2.2)
+          have hLvSome := hLC bo hInt hStAncR
+          cases hLv : live bo.sym with
+          | none => simp [hLv] at hLvSome
+          | some info =>
+            have hHr1 : 1 ≤ r := hSiR ▸ (hSlV si hBfSl).1
+            obtain ⟨rawB, eRaw, hRawB, hEvRaw, hRawD⟩ :=
+              slide_raw_done_of_cur_and_carry hInv hboM.1 (hboM.2 ▸ hfbo) hInt hLv (hboM.2 ▸ hSl) hSiR
+                (hboM.2 ▸ hCurB) hEvCur (fun c hc => hboM.2 ▸ hCurD c hc)
+                (fun c hcD hDisj => hPost.1.2.2 bo info (hboM.2 ▸ hfbo) hLv c hcD hDisj)
+                (fun sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV => by
+                  obtain ⟨hLe, hC⟩ := hSlide hHr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+                  refine ⟨hLe, fun hLt rawB eRawPrev hRaw hEvPrev c hc => hC hLt bo hboM.1 si (hboM.2 ▸ hSl) hSiR
+                    (fun prod it hPr hit => by
+                      rw [hProdO, Option.some.injEq] at hPr; subst prod
+                      have hitEq : it = .directFunc f.id := by
+                        unfold scopeItemOf at hit; rw [hCompF, beq_self_eq_true] at hit
+                        simp only [↓reduceIte, Option.some.injEq] at hit; exact hit.symm
+                      subst it; exact hFNotInDone) rawB eRawPrev hRaw hEvPrev c hc⟩)
+            have hDoneEq : scopeDoneBoundsAt ctx.fp r o.buffer = ctx.fp.rawBoundsAt r o.buffer :=
+              scopeDoneBoundsAt_eq_raw_of_not_strict ctx.hf hInv.hr fun si' hSl' ⟨hNe, _⟩ => by
+                rw [hSl, Option.some.injEq] at hSl'; subst si'; exact hNe hSiR
+            exact ⟨rawB, eRaw, hDoneEq.trans (hboM.2.symm ▸ hRawB), hEvRaw, fun x hx => hboM.2.symm ▸ hRawD x hx⟩
+        · push Not at hSlHere
+          have hDoneEq : scopeDoneBoundsAt ctx.fp r o.buffer = ctx.fp.curBoundsAt r o.buffer :=
+            hboM.2 ▸ scopeDoneBoundsAt_eq_cur_of_not_slid_here ctx.hf hInv.hr hboM.1 (fun si hSl => hSlHere si (hboM.2 ▸ hSl))
+          exact ⟨curB, eCur, hDoneEq.trans hCurB, hEvCur, hCurD⟩
+    · intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+      obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+      have hf₁Ne : f₁ ≠ f := by
+        intro hEq; subst f₁
+        obtain ⟨hcr0, _, hcrP, hcrAncR⟩ := LoopNest.directChildOf_spec hv.tree_wf hInv.hr hcr
+        have hCompNeA : ctx.ap.resolved.computeAt f.id ≠ a := by
+          rw [hCompF]; exact Ne.symm hne
+        have hItEq : it₁ = .childLoop c_r := by
+          unfold scopeItemOf at hit₁
+          rw [beq_false_of_ne hCompNeA] at hit₁
+          simp only [Bool.false_eq_true, ↓reduceIte, hCompF, hcr, Option.map_some, Option.some.injEq] at hit₁
+          exact hit₁.symm
+        subst it₁
+        obtain ⟨i1, i2, h1, h2, hlt⟩ := hIdx
+        rw [h1, Option.some.injEq] at h2; omega
+      exact ⟨ob, eob, hOb, hEv, fun x hx => hPost.2.1 o.buffer x (hNotOutOfNe f₁ hf₁ hf₁Ne o ho) (hD x hx)⟩
+  · -- Preserve `SlideCarryInv` for `doneItems ++ [.directFunc f.id]`.
+    intro hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+    obtain ⟨hLe, hCarry⟩ := hSlide hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+    refine ⟨hLe, fun hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw hEvPrev c hc => ?_⟩
+    have hNotInOld : ∀ prod it, ctx.spec.findProducer? b.sym = some prod →
+        scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some it → it ∉ doneItems :=
+      fun prod it hPr hit hm => hNotIn prod it hPr hit (List.mem_append_left _ hm)
+    have hD := hCarry hLt b hb si hSl hSiR hNotInOld rawB eRawPrev hRaw hEvPrev c hc
+    apply hPost.2.1 b.sym c _ hD
+    intro o ho hEq
+    have hProdF : ctx.spec.findProducer? b.sym = some f :=
+      (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, hEq⟩
+    have hitF : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt f.id) f.id = some (.directFunc f.id) := by
+      simp [scopeItemOf, hCompF]
+    exact hNotIn f (.directFunc f.id) hProdF hitF (by simp)
 
-theorem ScopePreDone.step_childLoop {ctx : SimCtx} {r c : LoopRef} {env : Env}
-    {done done' : DonePred} {doneItems : List ScopeItem}
+theorem ScopePreDone.step_childLoop {ctx : SimCtx} {r c : LoopRef} {env : Env} {live : LiveMap}
+    {done done' : DonePred} {st : RuntimeState} {doneItems rest : List ScopeItem}
+    (hInv : SimInv ctx r env live done st)
+    (hLC : LiveComplete ctx r live)
+    (hc1 : 1 ≤ c) (hcLt : c < ctx.spec.loops.size) (hPar : ctx.spec.loops.parentOf c = r)
+    (hSplit : ctx.ap.resolved.scopeItems r = doneItems ++ .childLoop c :: rest)
     (hPre : ScopePreDone ctx r env done doneItems)
-    (hPost : ChildLoopPostDone ctx r c env done done') :
-    ScopePreDone ctx r env done' (doneItems ++ [.childLoop c]) := by
+    (hSlide : SlideCarryInv ctx r env done doneItems)
+    (hPost : ChildLoopPostDone ctx r c live env done done') :
+    ScopePreDone ctx r env done' (doneItems ++ [.childLoop c]) ∧
+    SlideCarryInv ctx r env done' (doneItems ++ [.childLoop c]) := by
   have hv := ctx.ha.resolved_valid
-  have hPre' := hPre.mono_done hPost.1
-  refine ⟨fun f₁ hf₁ hAf₁ it₁ hit₁ hMem o ho hE => ?_, hPre'.2⟩
-  simp only [List.mem_append, List.mem_singleton] at hMem
-  rcases hMem with hOld | rfl
-  · exact hPre'.1 f₁ hf₁ hAf₁ it₁ hit₁ hOld o ho hE
-  · have hcAncF : ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt f₁.id) := by
-      unfold scopeItemOf at hit₁
-      split at hit₁
-      · simp at hit₁
-      · cases hdc : ctx.spec.loops.directChildOf r (ctx.ap.resolved.computeAt f₁.id) with
-        | none => simp [hdc] at hit₁
-        | some c' =>
-          simp only [hdc, Option.map_some, Option.some.injEq, ScopeItem.childLoop.injEq] at hit₁
+  have hNd := hv.scopeItems_nodup r hInv.hr
+  have hCNotInDone : ScopeItem.childLoop c ∉ doneItems := by
+    rw [hSplit, List.nodup_append] at hNd
+    exact fun hm => hNd.2.2 (.childLoop c) hm (.childLoop c) List.mem_cons_self rfl
+  have hPresNotInC : ∀ (v : Var), (∀ prod, ctx.spec.findProducer? v = some prod →
+      ¬ ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt prod.id)) →
+      ∀ x, done v x → done' v x := by
+    intro v hNoProd x hx
+    cases hLv : live v with
+    | none => exact hPost.1.1 v x hLv hx
+    | some info =>
+      obtain ⟨b, hfb, _, _⟩ := hInv.hLiveSound v info hLv
+      have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+      exact hbM.2 ▸ hPost.1.2.1 b info (hbM.2 ▸ hfb) (hbM.2.symm ▸ hLv) (hbM.2.symm ▸ hNoProd) x (hbM.2.symm ▸ hx)
+  constructor
+  · refine ⟨fun f₁ hf₁ hAf₁ it₁ hit₁ hMem o ho hE => ?_, ?_⟩
+    · simp only [List.mem_append, List.mem_singleton] at hMem
+      rcases hMem with hOld | rfl
+      · obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.1 f₁ hf₁ hAf₁ it₁ hit₁ hOld o ho hE
+        have hProdO : ctx.spec.findProducer? o.buffer = some f₁ :=
+          (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf₁, o, ho, rfl⟩
+        have hNotAncC : ¬ ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt f₁.id) := by
+          intro hAncC
+          have hCompLt := (hv.func_scopes_valid f₁ hf₁).2.1
+          have hCompNeR : ctx.ap.resolved.computeAt f₁.id ≠ r := by
+            intro hEqR
+            have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hc1) hcLt
+            have hLe := LoopNest.Ancestor_le hv.tree_wf hInv.hr (hEqR ▸ hAncC)
+            rw [hPar] at hParLt; exact Nat.not_le.mpr hParLt hLe
+          obtain ⟨c', hc', hc'0, _, hc'P, hc'A⟩ := LoopNest.directChildOf_exists hv.tree_wf hCompLt (Ne.symm hCompNeR) hAf₁
+          have hcEq : c' = c := LoopNest.directChildOf_unique hv.tree_wf hCompLt hc'0 hc'P hc'A (Nat.ne_of_gt hc1) hPar hAncC
           subst c'
-          exact (LoopNest.directChildOf_spec hv.tree_wf (hv.func_scopes_valid f₁ hf₁).2.1 hdc).2.2.2
-    rcases hE with hDir | ⟨c', hEqC, hEsc⟩
-    · cases hDir
-    · cases hEqC
-      exact hPost.2 f₁ hf₁ hcAncF o ho hEsc
+          have hItEq : it₁ = .childLoop c := by
+            unfold scopeItemOf at hit₁; rw [beq_false_of_ne hCompNeR] at hit₁
+            simp only [Bool.false_eq_true, ↓reduceIte, hc', Option.map_some, Option.some.injEq] at hit₁; exact hit₁.symm
+          exact hCNotInDone (hItEq ▸ hOld)
+        exact ⟨ob, eob, hOb, hEv, fun x hx =>
+          hPresNotInC o.buffer (fun prod hP => by rw [hProdO, Option.some.injEq] at hP; subst prod; exact hNotAncC) x (hD x hx)⟩
+      · have hcAncF : ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt f₁.id) := by
+          unfold scopeItemOf at hit₁
+          split at hit₁
+          · simp at hit₁
+          · cases hdc : ctx.spec.loops.directChildOf r (ctx.ap.resolved.computeAt f₁.id) with
+            | none => simp [hdc] at hit₁
+            | some c' =>
+              simp only [hdc, Option.map_some, Option.some.injEq, ScopeItem.childLoop.injEq] at hit₁
+              subst c'
+              exact (LoopNest.directChildOf_spec hv.tree_wf (hv.func_scopes_valid f₁ hf₁).2.1 hdc).2.2.2
+        rcases hE with hDir | ⟨c', hEqC, hEsc⟩
+        · cases hDir
+        · cases hEqC
+          obtain ⟨curB, eCur, hCurB, hEvCur, hCurD⟩ := hPost.2 f₁ hf₁ hcAncF o ho hEsc
+          obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
+          have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+          by_cases hSlHere : ∃ si, ctx.fp.slideInfoOf o.buffer = some si ∧ si.loopRef = r
+          · obtain ⟨si, hSl, hSiR⟩ := hSlHere
+            obtain ⟨bf, hFindBf, _, _, hExtNoSl, _, _, hSlV⟩ := ctx.hf.bufFolds_valid bo hboM.1
+            have hBfSl : bf.slideInfo? = some si := by
+              unfold FoldedPipeline.slideInfoOf at hSl; rw [← hboM.2, hFindBf] at hSl; exact hSl
+            have hNotExt : ¬ (bo.sym ∈ ctx.spec.inputs ∨ bo.sym ∈ ctx.spec.outputs ∨ bo.constant.isSome = true) := fun h => by
+              have := (hExtNoSl h).2; rw [hBfSl] at this; cases this
+            push Not at hNotExt
+            have hConstN : bo.constant.isNone = true := by
+              cases hcb : bo.constant with | none => rfl | some _ => simp [hcb] at hNotExt
+            have hProdO : ctx.spec.findProducer? bo.sym = some f₁ :=
+              (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf₁, o, ho, hboM.2.symm⟩
+            have hInt : IsInternalBuf ctx.spec bo := ⟨hboM.1, hNotExt.1, hNotExt.2.1, hConstN, by simp [hProdO]⟩
+            have hStAncR : ctx.spec.loops.Ancestor (ctx.ap.resolved.storeAt bo.sym) r := by
+              have hHr1 : 1 ≤ r := hSiR ▸ (hSlV si hBfSl).1
+              have hStAncPar := hSiR ▸ (hSlV si hBfSl).2.2.1
+              exact LoopNest.Ancestor.trans hStAncPar (LoopNest.Ancestor.step (Nat.ne_of_gt hHr1) (LoopNest.Ancestor.refl _))
+            have hLvSome := hLC bo hInt hStAncR
+            cases hLv : live bo.sym with
+            | none => simp [hLv] at hLvSome
+            | some info =>
+              have hHr1 : 1 ≤ r := hSiR ▸ (hSlV si hBfSl).1
+              obtain ⟨rawB, eRaw, hRawB, hEvRaw, hRawD⟩ :=
+                slide_raw_done_of_cur_and_carry hInv hboM.1 (hboM.2 ▸ hfbo) hInt hLv (hboM.2 ▸ hSl) hSiR
+                  (hboM.2 ▸ hCurB) hEvCur (fun x hx => hboM.2 ▸ hCurD x hx)
+                  (fun x hxD hDisj => hPost.1.2.2 bo info (hboM.2 ▸ hfbo) hLv x hxD hDisj)
+                  (fun sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV => by
+                    obtain ⟨hLe, hC⟩ := hSlide hHr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+                    refine ⟨hLe, fun hLt rawB eRawPrev hRaw hEvPrev x hx => hC hLt bo hboM.1 si (hboM.2 ▸ hSl) hSiR
+                      (fun prod it hPr hit => by
+                        rw [hProdO, Option.some.injEq] at hPr; subst prod
+                        rw [hit₁, Option.some.injEq] at hit; subst it; exact hCNotInDone)
+                      rawB eRawPrev hRaw hEvPrev x hx⟩)
+              have hDoneEq : scopeDoneBoundsAt ctx.fp r o.buffer = ctx.fp.rawBoundsAt r o.buffer :=
+                scopeDoneBoundsAt_eq_raw_of_not_strict ctx.hf hInv.hr fun si' hSl' ⟨hNe, _⟩ => by
+                  rw [hSl, Option.some.injEq] at hSl'; subst si'; exact hNe hSiR
+              exact ⟨rawB, eRaw, hDoneEq.trans (hboM.2.symm ▸ hRawB), hEvRaw, fun x hx => hboM.2.symm ▸ hRawD x hx⟩
+          · push Not at hSlHere
+            have hDoneEq : scopeDoneBoundsAt ctx.fp r o.buffer = ctx.fp.curBoundsAt r o.buffer :=
+              hboM.2 ▸ scopeDoneBoundsAt_eq_cur_of_not_slid_here ctx.hf hInv.hr hboM.1 (fun si hSl => hSlHere si (hboM.2 ▸ hSl))
+            exact ⟨curB, eCur, hDoneEq.trans hCurB, hEvCur, hCurD⟩
+    · intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+      obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+      have hProdO : ctx.spec.findProducer? o.buffer = some f₁ :=
+        (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf₁, o, ho, rfl⟩
+      have hNotAncC : ¬ ctx.spec.loops.Ancestor c (ctx.ap.resolved.computeAt f₁.id) := by
+        intro hAncC
+        have hAncR : ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f₁.id) :=
+          LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hc1) (hPar.symm ▸ LoopNest.Ancestor.refl _)) hAncC
+        obtain ⟨hcr0, _, hcrP, hcrAncR⟩ := LoopNest.directChildOf_spec hv.tree_wf hInv.hr hcr
+        have hCompLt := (hv.func_scopes_valid f₁ hf₁).2.1
+        have hCompNeA : ctx.ap.resolved.computeAt f₁.id ≠ a := by
+          intro hEqA
+          have hLe1 := LoopNest.Ancestor_le hv.tree_wf ha (hEqA ▸ hAncR)
+          have hLe2 := LoopNest.Ancestor_le hv.tree_wf hInv.hr hAr
+          exact hne (Nat.le_antisymm hLe2 hLe1)
+        obtain ⟨c₁, hc1', hc10, _, hc1P, hc1A⟩ := LoopNest.directChildOf_exists hv.tree_wf hCompLt (Ne.symm hCompNeA) hAf₁
+        have hcEq : c₁ = c_r :=
+          LoopNest.directChildOf_unique hv.tree_wf hCompLt hc10 hc1P hc1A hcr0 hcrP (LoopNest.Ancestor.trans hcrAncR hAncR)
+        subst c₁
+        have hItEq : it₁ = .childLoop c_r := by
+          unfold scopeItemOf at hit₁; rw [beq_false_of_ne hCompNeA] at hit₁
+          simp only [Bool.false_eq_true, ↓reduceIte, hc1', Option.map_some, Option.some.injEq] at hit₁; exact hit₁.symm
+        subst it₁
+        obtain ⟨i1, i2, h1, h2, hlt⟩ := hIdx
+        rw [h1, Option.some.injEq] at h2; omega
+      exact ⟨ob, eob, hOb, hEv, fun x hx =>
+        hPresNotInC o.buffer (fun prod hP => by rw [hProdO, Option.some.injEq] at hP; subst prod; exact hNotAncC) x (hD x hx)⟩
+  · -- Preserve `SlideCarryInv` for `doneItems ++ [.childLoop c]`.
+    intro hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+    obtain ⟨hLe, hCarry⟩ := hSlide hr1 sa sfi lbLo lbHi stepVal i hSa hSfi hEvLB hEvStp hPos hLV
+    refine ⟨hLe, fun hLt b hb si hSl hSiR hNotIn rawB eRawPrev hRaw hEvPrev x hx => ?_⟩
+    have hNotInOld : ∀ prod it, ctx.spec.findProducer? b.sym = some prod →
+        scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some it → it ∉ doneItems :=
+      fun prod it hPr hit hm => hNotIn prod it hPr hit (List.mem_append_left _ hm)
+    have hD := hCarry hLt b hb si hSl hSiR hNotInOld rawB eRawPrev hRaw hEvPrev x hx
+    apply hPresNotInC b.sym _ x hD
+    intro prod hPr hAncC
+    have hProdMem := ((findProducer?_some_iff hv.all_out_bufs_nodup).mp hPr).1
+    have hCompLt := (hv.func_scopes_valid prod hProdMem).2.1
+    have hCompNeR : ctx.ap.resolved.computeAt prod.id ≠ r := by
+      intro hEqR
+      have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hc1) hcLt
+      have hLeC := LoopNest.Ancestor_le hv.tree_wf hInv.hr (hEqR ▸ hAncC)
+      rw [hPar] at hParLt; exact Nat.not_le.mpr hParLt hLeC
+    have hAncR : ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt prod.id) :=
+      LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hc1) (hPar.symm ▸ LoopNest.Ancestor.refl _)) hAncC
+    obtain ⟨c', hc', hc'0, _, hc'P, hc'A⟩ := LoopNest.directChildOf_exists hv.tree_wf hCompLt (Ne.symm hCompNeR) hAncR
+    have hcEq : c' = c := LoopNest.directChildOf_unique hv.tree_wf hCompLt hc'0 hc'P hc'A (Nat.ne_of_gt hc1) hPar hAncC
+    subst c'
+    have hitC : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some (.childLoop c) := by
+      simp [scopeItemOf, beq_false_of_ne hCompNeR, hc']
+    exact hNotIn prod (.childLoop c) hPr hitC (by simp)
 
-theorem ScopePreDone.to_scopePostDone {ctx : SimCtx} {r : LoopRef} {env : Env}
+theorem ScopePreDone.to_scopePostDone {ctx : SimCtx} {r : LoopRef} {live : LiveMap} {env : Env}
     {done done' : DonePred}
     (hr : r < ctx.spec.loops.size)
-    (hMono : ∀ v c, done v c → done' v c)
+    (hPres : DonePreserved ctx r live done done')
     (hAll : ScopePreDone ctx r env done' (ctx.ap.resolved.scopeItems r)) :
-    ScopePostDone ctx r env done done' := by
+    ScopePostDone ctx r live env done done' := by
   have hv := ctx.ha.resolved_valid
-  refine ⟨hMono, fun f hf hAf o ho hEsc => ?_⟩
-  by_cases hEq : ctx.ap.resolved.computeAt f.id = r
-  · have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt f.id) f.id = some (.directFunc f.id) := by
-      simp [scopeItemOf, hEq]
-    have hMem : ScopeItem.directFunc f.id ∈ ctx.ap.resolved.scopeItems r :=
-      (hv.scopeItems_directFunc_iff r hr f hf).mpr hEq
-    exact hAll.1 f hf hAf (.directFunc f.id) hit hMem o ho (Or.inl rfl)
-  · obtain ⟨c, hc, hc0, hcLt, hcp, hca⟩ :=
-      LoopNest.directChildOf_exists hv.tree_wf (hv.func_scopes_valid f hf).2.1 (Ne.symm hEq) hAf
-    have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt f.id) f.id = some (.childLoop c) := by
-      simp [scopeItemOf, beq_false_of_ne hEq, hc]
-    have hMem : ScopeItem.childLoop c ∈ ctx.ap.resolved.scopeItems r :=
-      (hv.scopeItems_childLoop_iff r hr c (Nat.pos_of_ne_zero hc0) hcLt).mpr hcp
-    have hEscC : EscapesScope ctx c o.buffer := by
-      rcases hEsc with hOut | ⟨g, hg, hCons, hNotAncR⟩
-      · exact Or.inl hOut
-      · refine Or.inr ⟨g, hg, hCons, fun hAncC => hNotAncR ?_⟩
-        exact LoopNest.Ancestor.trans (LoopNest.Ancestor.step hc0 (hcp.symm ▸ LoopNest.Ancestor.refl r)) hAncC
-    exact hAll.1 f hf hAf (.childLoop c) hit hMem o ho (Or.inr ⟨c, rfl, hEscC⟩)
+  refine ⟨hPres, fun f hf hAf o ho hEsc => ?_, fun b hb si hSl hSiR => ?_⟩
+  · -- Escaping output: not slid at `r`, so `scopeDoneBoundsAt r = curBoundsAt r`!
+    obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
+    have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+    have hNotSlidR : ∀ si, ctx.fp.slideInfoOf bo.sym = some si → si.loopRef ≠ r := by
+      intro si hSl hSiR
+      obtain ⟨bf, hFindBf, _, _, _, _, _, hSlV⟩ := ctx.hf.bufFolds_valid bo hboM.1
+      have hBfSl : bf.slideInfo? = some si := by
+        unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+      have hHr1 : 1 ≤ r := hSiR ▸ (hSlV si hBfSl).1
+      have hNoCrop := hSiR ▸ (hSlV si hBfSl).2.2.2.2.2.1
+      obtain ⟨_, d, hdCrop⟩ := hv.escaping_tiled r hHr1 hr f hf hAf o ho hEsc
+      exact hNoCrop d (hboM.2.symm ▸ hdCrop)
+    have hDoneEq : scopeDoneBoundsAt ctx.fp r o.buffer = ctx.fp.curBoundsAt r o.buffer :=
+      hboM.2 ▸ scopeDoneBoundsAt_eq_cur_of_not_slid_here ctx.hf hr hboM.1 hNotSlidR
+    by_cases hEq : ctx.ap.resolved.computeAt f.id = r
+    · have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt f.id) f.id = some (.directFunc f.id) := by
+        simp [scopeItemOf, hEq]
+      have hMem : ScopeItem.directFunc f.id ∈ ctx.ap.resolved.scopeItems r :=
+        (hv.scopeItems_directFunc_iff r hr f hf).mpr hEq
+      obtain ⟨ob, eob, hOb, hEv, hD⟩ := hAll.1 f hf hAf (.directFunc f.id) hit hMem o ho (Or.inl rfl)
+      exact ⟨ob, eob, hDoneEq ▸ hOb, hEv, hD⟩
+    · obtain ⟨c, hc, hc0, hcLt, hcp, hca⟩ :=
+        LoopNest.directChildOf_exists hv.tree_wf (hv.func_scopes_valid f hf).2.1 (Ne.symm hEq) hAf
+      have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt f.id) f.id = some (.childLoop c) := by
+        simp [scopeItemOf, beq_false_of_ne hEq, hc]
+      have hMem : ScopeItem.childLoop c ∈ ctx.ap.resolved.scopeItems r :=
+        (hv.scopeItems_childLoop_iff r hr c (Nat.pos_of_ne_zero hc0) hcLt).mpr hcp
+      have hEscC : EscapesScope ctx c o.buffer := by
+        rcases hEsc with hOut | ⟨g, hg, hCons, hNotAncR⟩
+        · exact Or.inl hOut
+        · refine Or.inr ⟨g, hg, hCons, fun hAncC => hNotAncR ?_⟩
+          exact LoopNest.Ancestor.trans (LoopNest.Ancestor.step hc0 (hcp.symm ▸ LoopNest.Ancestor.refl r)) hAncC
+      obtain ⟨ob, eob, hOb, hEv, hD⟩ := hAll.1 f hf hAf (.childLoop c) hit hMem o ho (Or.inr ⟨c, rfl, hEscC⟩)
+      exact ⟨ob, eob, hDoneEq ▸ hOb, hEv, hD⟩
+  · -- Buffer `b` slid at `r`: `scopeDoneBoundsAt r b.sym = rawBoundsAt r b.sym`!
+    obtain ⟨bf, hFindBf, _, _, _, hNoProd, _, hSlV⟩ := ctx.hf.bufFolds_valid b hb
+    have hBfSl : bf.slideInfo? = some si := by
+      unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+    cases hProd : ctx.spec.findProducer? b.sym with
+    | none => have := hNoProd (by simp [hProd]); rw [hBfSl] at this; cases this
+    | some prod =>
+      obtain ⟨hProdMem, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
+      obtain ⟨hAncP, hCasesP⟩ := (hSlV si hBfSl).2.2.2.1 prod hProd
+      rw [hSiR] at hAncP hCasesP
+      have hDoneEq : scopeDoneBoundsAt ctx.fp r b.sym = ctx.fp.rawBoundsAt r b.sym :=
+        scopeDoneBoundsAt_eq_raw_of_not_strict ctx.hf hr fun si' hSl' ⟨hNe, _⟩ => by
+          rw [hSl, Option.some.injEq] at hSl'; subst si'; exact hNe hSiR
+      rcases hCasesP with hCompR | ⟨c, hDc, g, hg, hConsG, hNotAncG⟩
+      · have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some (.directFunc prod.id) := by
+          simp [scopeItemOf, hCompR]
+        have hMem : ScopeItem.directFunc prod.id ∈ ctx.ap.resolved.scopeItems r :=
+          (hv.scopeItems_directFunc_iff r hr prod hProdMem).mpr hCompR
+        obtain ⟨ob, eob, hOb, hEv, hD⟩ := hAll.1 prod hProdMem hAncP (.directFunc prod.id) hit hMem o ho (Or.inl rfl)
+        rw [hoEq, hDoneEq] at hOb
+        exact ⟨ob, eob, hOb, hEv, fun x hx => hoEq ▸ hD x hx⟩
+      · obtain ⟨hc0, hcLt, hcp, _⟩ := LoopNest.directChildOf_spec hv.tree_wf (hv.func_scopes_valid prod hProdMem).2.1 hDc
+        have hCompNeR : ctx.ap.resolved.computeAt prod.id ≠ r := by
+          intro hEqR
+          have hParLt := LoopNest.parentOf_lt hv.tree_wf hc0 hcLt
+          have hLe := LoopNest.Ancestor_le hv.tree_wf hr (hEqR ▸ (LoopNest.directChildOf_spec hv.tree_wf (hv.func_scopes_valid prod hProdMem).2.1 hDc).2.2.2)
+          rw [hcp] at hParLt; exact Nat.not_le.mpr hParLt hLe
+        have hit : scopeItemOf ctx.spec.loops r (ctx.ap.resolved.computeAt prod.id) prod.id = some (.childLoop c) := by
+          simp [scopeItemOf, beq_false_of_ne hCompNeR, hDc]
+        have hMem : ScopeItem.childLoop c ∈ ctx.ap.resolved.scopeItems r :=
+          (hv.scopeItems_childLoop_iff r hr c (Nat.pos_of_ne_zero hc0) hcLt).mpr hcp
+        have hEscC : EscapesScope ctx c o.buffer := Or.inr ⟨g, hg, hoEq.symm ▸ hConsG, hNotAncG⟩
+        obtain ⟨ob, eob, hOb, hEv, hD⟩ := hAll.1 prod hProdMem hAncP (.childLoop c) hit hMem o ho (Or.inr ⟨c, rfl, hEscC⟩)
+        rw [hoEq, hDoneEq] at hOb
+        exact ⟨ob, eob, hOb, hEv, fun x hx => hoEq ▸ hD x hx⟩
 
 /-! #### Section 5b: `emitBufferDecl` & `scopeOwnedNodes` Soundness and Completeness -/
+
+/-- Helper: `DonePreserved ctx r live done done'` preserves `ScopePreDone ctx r env done []`
+    (since every ancestor-scope item preceding `r` produces a buffer whose producer is NOT inside `r`). -/
+theorem ScopePreDone.preserve_done_nil {ctx : SimCtx} {r : LoopRef} {live : LiveMap}
+    {env : Env} {done done' : DonePred}
+    (hr : r < ctx.spec.loops.size)
+    (hLiveSound : ∀ v info, live v = some info → ∃ b, ctx.spec.findBuffer? v = some b)
+    (hPres : DonePreserved ctx r live done done')
+    (hPre : ScopePreDone ctx r env done []) :
+    ScopePreDone ctx r env done' [] := by
+  have hv := ctx.ha.resolved_valid
+  refine ⟨fun _ _ _ _ _ hMem => by simp at hMem, ?_⟩
+  intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+  obtain ⟨ob, eob, hOb, hEv, hD⟩ := hPre.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+  refine ⟨ob, eob, hOb, hEv, fun x hx => ?_⟩
+  have hOld := hD x hx
+  cases hLv : live o.buffer with
+  | none => exact hPres.1 o.buffer x hLv hOld
+  | some info =>
+    obtain ⟨b, hfb⟩ := hLiveSound o.buffer info hLv
+    have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
+    have hProdF₁ : ctx.spec.findProducer? o.buffer = some f₁ :=
+      (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf₁, o, ho, rfl⟩
+    have hNotAncR : ¬ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f₁.id) := by
+      intro hAncRF₁
+      have hCompLt := (hv.func_scopes_valid f₁ hf₁).2.1
+      obtain ⟨hcr0, _, hcrP, hAncCrR⟩ := LoopNest.directChildOf_spec hv.tree_wf hr hcr
+      have hAncCrF₁ : ctx.spec.loops.Ancestor c_r (ctx.ap.resolved.computeAt f₁.id) :=
+        LoopNest.Ancestor.trans hAncCrR hAncRF₁
+      have hCompNeA : ctx.ap.resolved.computeAt f₁.id ≠ a := by
+        intro hEqA
+        have hLe1 := LoopNest.Ancestor_le hv.tree_wf hr hAr
+        have hLe2 := LoopNest.Ancestor_le hv.tree_wf ha (hEqA ▸ hAncRF₁)
+        exact hne (Nat.le_antisymm hLe1 hLe2)
+      obtain ⟨c', hc', hc'0, _, hc'P, hc'A⟩ := LoopNest.directChildOf_exists hv.tree_wf hCompLt (Ne.symm hCompNeA) hAf₁
+      have hcEq : c' = c_r := LoopNest.directChildOf_unique hv.tree_wf hCompLt hc'0 hc'P hc'A hcr0 hcrP hAncCrF₁
+      have hDcF₁ : ctx.spec.loops.directChildOf a (ctx.ap.resolved.computeAt f₁.id) = some c_r := hcEq ▸ hc'
+      have hitEq : it₁ = .childLoop c_r := by
+        simp only [scopeItemOf, beq_false_of_ne hCompNeA, Bool.false_eq_true, ↓reduceIte, hDcF₁, Option.map_some, Option.some.injEq] at hit₁
+        exact hit₁.symm
+      obtain ⟨idx₁, idx₂, h1, h2, hlt⟩ := hIdx
+      rw [hitEq, h2, Option.some.injEq] at h1
+      omega
+    have hNoProd : ∀ prod, ctx.spec.findProducer? b.sym = some prod →
+        ¬ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt prod.id) := by
+      intro prod hP
+      rw [hbM.2, hProdF₁, Option.some.injEq] at hP; subst prod; exact hNotAncR
+    exact hbM.2 ▸ hPres.2.1 b info (hbM.2 ▸ hfb) (hbM.2.symm ▸ hLv) hNoProd x (hbM.2.symm ▸ hOld)
 
 /-- Helper: `Heap.freeIfAlive` preserves `allocs.length` and every allocation `id' ≠ id`. -/
 theorem Heap.freeIfAlive_props (h : Heap) (id : AllocId) :
@@ -11185,30 +13911,32 @@ theorem Heap.freeIfAlive_props (h : Heap) (id : AllocId) :
 /-- Helper: `BufferVal.clone` is the identity on `BufferVal`. -/
 theorem BufferVal.clone_eq (b : BufferVal) : b.clone = b := rfl
 
-/-- Helper: variables touched by `emitBufferDecl n` (`n.sym` and `n.uncroppedSym`) are never in
-    `OkVarAtScope ... r` and never collide with external/hoisted/other-live bindings. -/
+/-- Helper: variables touched by `emitBufferDecl fp n` (`n.sym` and `n.uncroppedSym`) are never in
+    `OkVarAtFoldScope ctx.fp r` and never collide with external/hoisted/origMinVar/other-live bindings. -/
 theorem emitBufferDecl_vars_fresh {ctx : SimCtx} {r : LoopRef} {n : BufferNode}
+    (hr : r < ctx.spec.loops.size)
     (hn : n ∈ ctx.ap.nodes) :
-    (∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → v ≠ n.sym) ∧
-    (∀ u, n.uncroppedSym = some u → ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → v ≠ u) ∧
+    (∀ v, OkVarAtFoldScope ctx.fp r v → v ≠ n.sym) ∧
+    (∀ u, n.uncroppedSym = some u → ∀ v, OkVarAtFoldScope ctx.fp r v → v ≠ u) ∧
     (∀ a, 1 ≤ a → a < ctx.spec.loops.size → ctx.ap.resolved.loopVar a ≠ n.sym) ∧
     (∀ u, n.uncroppedSym = some u → ∀ a, 1 ≤ a → a < ctx.spec.loops.size → ctx.ap.resolved.loopVar a ≠ u) ∧
     (∀ p ∈ ctx.ap.hoistedScalars, p.1 ≠ n.sym) ∧
     (∀ u, n.uncroppedSym = some u → ∀ p ∈ ctx.ap.hoistedScalars, p.1 ≠ u) ∧
     (∀ b ∈ ctx.spec.buffers, b.sym ≠ n.sym → ∀ u, n.uncroppedSym = some u → b.sym ≠ u) ∧
-    (∀ u, n.uncroppedSym = some u → u ≠ n.sym) := by
+    (∀ u, n.uncroppedSym = some u → u ≠ n.sym) ∧
+    (∀ sfi ∈ ctx.fp.scopeFolds, ∀ mv, sfi.origMinVar? = some mv →
+      mv ≠ n.sym ∧ ∀ u, n.uncroppedSym = some u → mv ≠ u) := by
   have hv := ctx.ha.resolved_valid
   obtain ⟨hbMem, hbSym, _⟩ := mem_nodes_spec_buf ctx.ha hn
   have hSymLt := mem_buffers_sym_lt_nextVarId hv hbMem
   have hSanInit := ctx.ha.san_init
   have hSanLe := ctx.ha.san_wf.init_le
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro v hvOk hEq
-    exact hvOk.2.1 (hEq ▸ List.mem_map.mpr ⟨n.expr, hbMem, hbSym⟩)
-  · intro u hu v hvOk hEq
-    have hGe := (ctx.ha.uncropped_disjoint_hoisted n hn u hu).1
-    have hLt := hvOk.1
-    rw [hEq] at hLt; omega
+  have hSanNext := ctx.ha.san_next_le
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro v hvOk
+    exact hbSym ▸ buf_ne_of_okVarAtFoldScope ctx.hf hr hbMem hvOk
+  · intro u hu v hvOk
+    exact uncropped_ne_of_okVarAtFoldScope ctx.hf hr hn hu hvOk
   · intro a ha1 haLt hEq
     have hFr := resolved_loopVars_fresh hv ha1 haLt
     have h1 := hSymLt.1; rw [hbSym, ← hEq] at h1; omega
@@ -11228,6 +13956,11 @@ theorem emitBufferDecl_vars_fresh {ctx : SimCtx} {r : LoopRef} {n : BufferNode}
   · intro u hu hEq
     have hGe := (ctx.ha.uncropped_disjoint_hoisted n hn u hu).1
     have h2 := hSymLt.2; rw [hbSym, ← hEq] at h2; omega
+  · intro sfi hsfi mv hmv
+    have hMvGe := (ctx.hf.origMinVars_range sfi hsfi mv hmv).1
+    refine ⟨fun hEq => by have h2 := hSymLt.2; dsimp only [SimCtx.ap] at *; rw [hbSym, ← hEq] at h2; omega, fun u hu hEq => ?_⟩
+    have hULt := (ctx.ha.uncropped_disjoint_hoisted n hn u hu).2.1
+    dsimp only [SimCtx.ap] at *; rw [← hEq] at hULt; omega
 
 /-- Helper: extending `SimInv` with a freshly allocated internal buffer `n` at scope `r`
     (with `done` reset to `False` on `n.sym`). -/
@@ -11238,10 +13971,15 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
     (hInt : IsInternalBuf ctx.spec n.expr)
     (hStEq : ctx.ap.resolved.storeAt n.sym = r)
     (_hLiveNone : live n.sym = none)
-    {elemSize : Int} {rawDims : List DimVal} {eAllocBox : List (Option Int × Option Int)}
-    (hAllD : ∀ d ∈ rawDims, d.stride = 1 ∧ d.foldFactor = DimVal.unfolded)
-    (hEvAlloc : evalPureBox ctx.opEnv.exprFns env n.allocBounds = .ok eAllocBox)
+    {elemSize : Int} {rawDims : List DimVal}
+    {allocBox : BoxExpr} {eAllocBox : List (Option Int × Option Int)}
+    (hAllD : ∀ (d : Nat) (dv : DimVal), rawDims[d]? = some dv →
+      dv.stride = 1 ∧ dv.foldFactor = ((ctx.fp.dimFoldAt n.sym d).map (·.factor)).getD DimVal.unfolded)
+    (hAllocBox : ctx.fp.rawBoundsAt r n.sym = some allocBox)
+    (hEvAlloc : evalPureBox ctx.opEnv.exprFns env allocBox = .ok eAllocBox)
     (hLenRaw : rawDims.length = n.expr.dims.length)
+    (hDimEq : ∀ (d : Nat) (dv : DimVal) (oi : Option Int × Option Int),
+      rawDims[d]? = some dv → eAllocBox[d]? = some oi → oi = (some dv.min, some dv.max))
     (hContIff : ∀ c : Coord,
       (∀ (i : Nat) (d : DimVal), rawDims[i]? = some d → d.Contains (c.getD i 0)) ↔
       MathBuf.CoordInOptBox eAllocBox c) :
@@ -11257,14 +13995,15 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
     id.id = st.heap.allocs.length ∧
     hAlloc.allocs.length = st.heap.allocs.length + 1 ∧
     SimInv ctx r env1 live1 done1 { st with heap := hAlloc } ∧
-    (∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env1 v = env v) := by
+    (∀ v, OkVarAtFoldScope ctx.fp r v → env1 v = env v) := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   obtain ⟨hbMem, hbSym, hfn⟩ := mem_nodes_spec_buf ctx.ha hn
-  obtain ⟨n', hfn', _, _, _, _, _, hStNode, hAllocEq, _, _, _, hUncIsSome⟩ := ctx.ha.nodes_complete n.expr hbMem
+  obtain ⟨n', hfn', _, _, _, _, _, hStNode, _, _, _, _, hUncIsSome⟩ := ctx.ha.nodes_complete n.expr hbMem
   rw [hbSym, hfn, Option.some.injEq] at hfn'; subst n'
   have hStNodeR : n.storeAt = r := hStNode.trans (hbSym ▸ hStEq)
-  obtain ⟨hNotOkS, hNotOkU, hNotLVS, hNotLVU, hNotHoistS, hNotHoistU, hNotBufU, hUncNeS⟩ :=
-    emitBufferDecl_vars_fresh (r := r) hn
+  obtain ⟨hNotOkS, hNotOkU, hNotLVS, hNotLVU, hNotHoistS, hNotHoistU, hNotBufU, hUncNeS, hNotOMV⟩ :=
+    emitBufferDecl_vars_fresh hInv.hr hn
   -- Unpack `st.heap.alloc rawDims elemSize n.expr.storage`.
   dsimp only [Heap.alloc]
   set id : AllocId := ⟨st.heap.allocs.length⟩
@@ -11286,28 +14025,36 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
     cases hu : n.uncroppedSym with
     | none => exact Env.set_ne env _ hns
     | some u => simp only [Env.set, beq_false_of_ne (hnu u hu), beq_false_of_ne hns, Bool.false_eq_true, ↓reduceIte]
-  have hAgR : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env1 v = env v :=
+  have hAgR : ∀ v, OkVarAtFoldScope ctx.fp r v → env1 v = env v :=
     fun v hvOk => hEnvPres v (hNotOkS v hvOk) (fun u hu => hNotOkU u hu v hvOk)
+  have hAg0Eq : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env1 v = env v :=
+    fun v hv0 => hAgR v (okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hInv.hr)
+      ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0))
   have hAg0' : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env1 v = ctx.sanEnv v :=
-    fun v hv0 => (hAgR v (okVarAtScope_mono (LoopNest.Ancestor_zero_of_lt hv.tree_wf hInv.hr) hv0)).trans (hInv.hAg0 v hv0)
+    fun v hv0 => (hAg0Eq v hv0).trans (hInv.hAg0 v hv0)
   have hGetOld : ∀ id' : AllocId, id'.id < st.heap.allocs.length → hAlloc.get? id' = st.heap.get? id' := by
     intro id' hlt; simp [hAlloc, Heap.get?, List.getElem?_append_left hlt]
   have hGetSelf : hAlloc.get? id = some (Alloc.empty rawDims elemSize n.expr.storage) := by
     simp [hAlloc, id, Heap.get?]
-  have hBufNb : NonBroadcast buf := fun d hd => by rw [(hAllD d hd).1]; omega
-  have hBufNsa : NonSelfAliased buf := fun d hd => by
-    rw [(hAllD d hd).2]; exact Or.inr (Or.inl (by decide : DimVal.unfolded ≤ 0))
+  have hBufNb : NonBroadcast buf := by
+    intro dv hdv
+    obtain ⟨d, hd, hgd⟩ := List.getElem_of_mem hdv
+    have hStr := (hAllD d dv (by rw [List.getElem?_eq_getElem hd, hgd])).1
+    omega
   have hBufCM : CoordMapInRange buf := coordMapInRange_identity rawDims (.alloc id) elemSize
-  have hBufInj : InjectiveStorage buf rawDims :=
-    injectiveStorage_identity_unfolded rawDims (.alloc id) elemSize
-      (fun d hd => by rw [(hAllD d hd).1]; omega)
-      (fun d hd => by rw [(hAllD d hd).2]; decide)
   have hBufDom : ∀ c : Coord, buf.ContainsCoord c ↔ MathBuf.CoordInOptBox eAllocBox c := hContIff
-  have hEvAlloc1 : evalPureBox ctx.opEnv.exprFns env1 n.allocBounds = .ok eAllocBox := by
-    obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r hInv.hr n.expr hbMem
-    rw [← hStNodeR, hAllocEq, Option.some.injEq] at hbox'; subst box'
-    exact (evalPureBox_agreeOn_scope hSafe hAgR).trans hEvAlloc
-  have hAllocLen : hAlloc.allocs.length = st.heap.allocs.length + 1 := by simp [hAlloc]
+  have hDimBnd : DimBoundedByBox buf eAllocBox := by
+    intro d dv lo? hi? hdv hoi
+    have hEq := hDimEq d dv (lo?, hi?) hdv hoi
+    rcases Prod.mk.inj hEq with ⟨rfl, rfl⟩
+    exact ⟨fun lo hlo => by simp at hlo; subst hlo; exact le_refl _,
+           fun hi hhi => by simp at hhi; subst hhi; exact le_refl _⟩
+  obtain ⟨allocBox', _, hAllocBox', _, hAllocLen, _, hAllocSafe, _, _⟩ :=
+    ctx.hf.bounds_complete r hInv.hr n.expr hbMem
+  rw [hbSym, hAllocBox, Option.some.injEq] at hAllocBox'; subst allocBox'
+  have hEvAlloc1 : evalPureBox ctx.opEnv.exprFns env1 allocBox = .ok eAllocBox :=
+    (evalPureBox_agreeOn_foldScope hAllocSafe hAgR).trans hEvAlloc
+  have hAllocLenHeap : hAlloc.allocs.length = st.heap.allocs.length + 1 := by simp [hAlloc]
   have hReadOld : ∀ b' : BufferVal, (∀ id', b'.backing = .alloc id' → id'.id < st.heap.allocs.length) →
       ∀ c, hAlloc.readBuf b' c = st.heap.readBuf b' c := by
     intro b' hlt c
@@ -11317,10 +14064,10 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
     · cases hbk : b'.backing with
       | none | const _ => rfl
       | alloc id' => dsimp only; rw [hGetOld id' (hlt id' hbk)]
-  refine ⟨rfl, hAllocLen, ?_, hAgR⟩
+  refine ⟨rfl, hAllocLenHeap, ?_, hAgR⟩
   refine
     { hr := hInv.hr
-      hHeapLen := by dsimp only; rw [hAllocLen]; have := hInv.hHeapLen; omega
+      hHeapLen := by dsimp only; rw [hAllocLenHeap]; have := hInv.hHeapLen; omega
       hFrame := ?_
       hAg0 := hAg0'
       hAncLV := ?_
@@ -11343,14 +14090,24 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
   · -- `hAncLV`
     intro a ha1 haAnc
     have haLt := LoopNest.Ancestor_lt_size hv.tree_wf hInv.hr haAnc
-    obtain ⟨⟨v, hvE⟩, hStp⟩ := hInv.hAncLV a ha1 haAnc
-    refine ⟨⟨v, (hEnvPres _ (hNotLVS a ha1 haLt) (fun u hu => hNotLVU u hu a ha1 haLt)).trans hvE⟩, fun sa hFind => ?_⟩
-    obtain ⟨sa', _, hFind', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
-    rw [hFind, Option.some.injEq] at hFind'; subst sa'
-    obtain ⟨stp, hEvStp⟩ := hStp sa hFind
-    have hAg0Eq : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → env1 w = env w :=
-      fun w hw0 => hAgR w (okVarAtScope_mono (LoopNest.Ancestor_zero_of_lt hv.tree_wf hInv.hr) hw0)
-    exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe hAg0Eq).trans hEvStp⟩
+    obtain ⟨⟨v, hvE⟩, hStp, hSfi⟩ := hInv.hAncLV a ha1 haAnc
+    refine ⟨⟨v, (hEnvPres _ (hNotLVS a ha1 haLt) (fun u hu => hNotLVU u hu a ha1 haLt)).trans hvE⟩,
+      fun sa hFind => ?_, fun sfi hFind => ?_⟩
+    · obtain ⟨sa', _, hFind', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
+      rw [hFind, Option.some.injEq] at hFind'; subst sa'
+      obtain ⟨stp, hEvStp, hPos⟩ := hStp sa hFind
+      exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe hAg0Eq).trans hEvStp, hPos⟩
+    · obtain ⟨sfi', _, hFind', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete a ha1 haLt
+      rw [hFind, Option.some.injEq] at hFind'; subst sfi'
+      obtain ⟨lo, hi, hEvLB, hBind⟩ := hSfi sfi hFind
+      have hParAnc : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf a) r :=
+        LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt ha1) (LoopNest.Ancestor.refl _)) haAnc
+      have hAgParA : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf a) w → env1 w = env w :=
+        fun w hw => hAgR w (okVarAtFoldScope_mono hSpec hParAnc hw)
+      have hSfiMem := (findScopeFold?_getElem? ctx.hf ha1 haLt hFind).2
+      refine ⟨lo, hi, (evalPureInterval_agreeOn_foldScope hLBSafe hAgParA).trans hEvLB, fun mv hOmv => ?_⟩
+      obtain ⟨hneS, hneU⟩ := hNotOMV sfi hSfiMem mv hOmv
+      exact (hEnvPres mv hneS hneU).trans (hBind mv hOmv)
   · -- `hHoist`
     intro p hp
     obtain ⟨val, hEv, hP⟩ := hInv.hHoist p hp
@@ -11382,9 +14139,9 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
     refine ⟨curOb, by simpa [Env.lookupBuf, hEq] using hLk, hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, ?_, ?_⟩
     · intro hEx
       obtain ⟨curBox, eCurBox, hCur, hEv, hIff⟩ := hDom hEx
-      obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r hInv.hr bo hboMem.1
+      obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete r hInv.hr bo hboMem.1
       rw [hboMem.2, hCur, Option.some.injEq] at hbox'; subst box'
-      exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_scope hSafe hAgR).trans hEv, hIff⟩
+      exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgR).trans hEv, hIff⟩
     · intro mb hmb c hcOb0 hD1
       have hD0 : done v c := by simpa [done1, hNe] using hD1
       have hLtOb0 : ∀ id', ob0.backing = .alloc id' → id'.id < st.heap.allocs.length := by
@@ -11432,15 +14189,63 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
           cases hu : n.uncroppedSym with
           | none => simp [hu] at hUncIsSome
           | some u => exact hLkUnc n u hfn hu
-      refine ⟨hInv.hHeapLen, by dsimp only [info, id]; rw [hAllocLen]; omega,
+      obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, hSlV⟩ := ctx.hf.bufFolds_valid n.expr hbMem
+      -- Slot 20: every fold active at an ancestor of `r` has `fi.loopRef = r`, bounded by `hFoldsV`!
+      have hSlot20 : ∀ (d : Nat) (dv : DimVal) (fi : DimFoldInfo),
+          rawDims[d]? = some dv → ctx.fp.dimFoldAt n.expr.sym d = some fi →
+          ctx.spec.loops.Ancestor fi.loopRef r → dv.extent ≤ fi.factor := by
+        intro d dv fi hdv hDF hAncFi
+        have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+          unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+          cases h0 : bf.foldFactors[d]? with
+          | none => simp [h0] at hDF
+          | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+        have hFV := hFoldsV d fi hGetFi
+        have hRAncFi : ctx.spec.loops.Ancestor r fi.loopRef := by
+          rw [← hStEq, ← hbSym]; exact hFV.2.2.1
+        have hFiEqR : fi.loopRef = r :=
+          Nat.le_antisymm (LoopNest.Ancestor_le hv.tree_wf hInv.hr hAncFi)
+            (LoopNest.Ancestor_le hv.tree_wf hFV.2.1 hRAncFi)
+        have hdRaw : d < rawDims.length := (List.getElem?_eq_some_iff.mp hdv).1
+        have hdE : d < eAllocBox.length := by
+          have := (evalPureBox_getElem?_ok hEvAlloc).1; omega
+        have hGetE : eAllocBox[d]? = some (some dv.min, some dv.max) := by
+          rw [List.getElem?_eq_getElem hdE]
+          exact congrArg some (hDimEq d dv eAllocBox[d] hdv (List.getElem?_eq_getElem hdE))
+        have hExtLe := hFV.2.2.2.2.2.2 allocBox (by rw [hFiEqR, hbSym]; exact hAllocBox)
+          ctx.opEnv.exprFns env eAllocBox (hFiEqR ▸ hInv.foldIntEnv)
+          (fun sa h1 hSa => by
+            rw [hFiEqR] at h1 hSa
+            obtain ⟨stp, hEvS, _⟩ := (hInv.hAncLV r h1 (LoopNest.Ancestor.refl r)).2.1 sa hSa
+            exact ⟨stp, hEvS⟩)
+          hEvAlloc dv.min dv.max hGetE
+        have hPos := hFV.1
+        unfold DimVal.extent; split <;> omega
+      -- Slot 21: `n.expr` cannot be slid at any ancestor of `r` since `storeAt n.sym = r`,
+      -- so `curBoundsAt r n.expr.sym = rawBoundsAt r n.expr.sym = some allocBox`!
+      have hCurEqRaw : ctx.fp.curBoundsAt r n.expr.sym = some allocBox := by
+        rw [fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc ctx.hf hInv.hr hbMem]
+        · exact hbSym.symm ▸ hAllocBox
+        · intro si hSl hAncSi
+          have hBfSl : bf.slideInfo? = some si := by
+            unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+          obtain ⟨hSi1, hSiLt, hStAncPar, _⟩ := hSlV si hBfSl
+          rw [hbSym, hStEq] at hStAncPar
+          have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hSi1) hSiLt
+          have hLe1 := LoopNest.Ancestor_le hv.tree_wf (Nat.lt_trans hParLt hSiLt) hStAncPar
+          have hLe2 := LoopNest.Ancestor_le hv.tree_wf hInv.hr hAncSi
+          exact Nat.not_le.mpr hParLt (Nat.le_trans hLe2 hLe1)
+      refine ⟨hInv.hHeapLen, by dsimp only [info, id]; rw [hAllocLenHeap]; omega,
         ⟨Alloc.empty rawDims elemSize n.expr.storage, hGetSelf, rfl, rfl, rfl, rfl⟩,
-        hLenRaw, rfl, hBufNb, hBufNsa, hBufCM, hBufInj,
-        ⟨n.allocBounds, eAllocBox, hStNode ▸ hAllocEq, hEvAlloc1, hBufDom⟩,
+        hLenRaw, rfl, hBufNb,
+        ⟨rfl, by dsimp only [info, buf]; rw [hLenRaw], hbSym.symm ▸ hAllD⟩,
+        hBufCM, by dsimp only [info, buf]; rw [hLenRaw],
+        ⟨allocBox, eAllocBox, by rw [hbSym, hStEq]; exact hAllocBox, hEvAlloc1, hBufDom, hDimBnd⟩,
         hbSym.symm ▸ hLkSym, hbSym.symm ▸ hLkIn,
         fun n'' u hfn'' hu => hLkUnc n'' u (hbSym ▸ hfn'') hu,
-        hLenRaw, Or.inl rfl, fun c hc => ⟨rfl, hc, rfl⟩, hBufNb, hBufNsa, hBufCM, hBufInj,
-        fun _ => ⟨n.allocBounds, eAllocBox, by rw [← hStNodeR]; exact hAllocEq, hEvAlloc1, hBufDom⟩,
-        fun mb _ => ⟨fun c hc => Or.inl ?_, fun c _ hD => by simp [done1, hbSym] at hD⟩⟩
+        hLenRaw, Or.inl rfl, fun c hc => ⟨rfl, hc, rfl⟩, hBufNb, hbSym.symm ▸ hAllD, hBufCM, hSlot20,
+        fun _ => ⟨allocBox, eAllocBox, hCurEqRaw, hEvAlloc1, hBufDom, hDimBnd⟩,
+        fun mb _ => ⟨fun _ c hc => Or.inl ?_, fun c _ hD => by simp [done1, hbSym] at hD⟩⟩
       unfold Heap.readBuf
       rw [(containsCoord_iff buf c).mpr hc]
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, info, buf, hGetSelf]
@@ -11461,12 +14266,10 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
           have hSanInit := ctx.ha.san_init
           have hSanLe := ctx.ha.san_wf.init_le
           rw [hbSym, ← heq] at h2; omega, fun u hu heq => ?_⟩
-        -- `n'' ≠ n` (since `n''.sym = b.sym ≠ n.sym`) contradicts `ha.uncropped_ids_nodup`!
         have hnNe : n'' ≠ n := fun h => hEq (hn''Sym ▸ congrArg BufferNode.sym h)
         obtain ⟨i, hi, hgi⟩ := List.getElem_of_mem hn''Mem
         obtain ⟨j, hj, hgj⟩ := List.getElem_of_mem hn
         have hij : i ≠ j := fun h => by subst h; exact hnNe (hgi.symm.trans hgj)
-        -- Both `n''` and `n` appear in `ap.nodes` with `uncroppedSym = some u`.
         have hAuxNd : ∀ (l : List BufferNode), (l.filterMap (·.uncroppedSym)).Nodup →
             ∀ (a1 a2 : BufferNode), a1 ∈ l → a2 ∈ l → a1.uncroppedSym = some u → a2.uncroppedSym = some u →
             ∀ (i1 i2 : Nat), l[i1]? = some a1 → l[i2]? = some a2 → i1 = i2 := by
@@ -11516,18 +14319,19 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
               obtain ⟨hne1, hne2⟩ := hUncNe nB uB hfnB huB
               have hEqU := hEnvPres uB hne1 hne2
               simpa [huB, Env.lookupBuf, hEqU] using hOld
-      obtain ⟨allocBox, eAllocB, hAlBox, hEvAlB, hAlIff⟩ := hLP.2.2.2.2.2.2.2.2.2.1
+      obtain ⟨allocBoxB, eAllocB, hAlBox, hEvAlB, hAlIff, hAlDim⟩ := hLP.2.2.2.2.2.2.2.2.2.1
       obtain ⟨_, _, _, hStAncB⟩ := hInv.hLiveSound b.sym info' hLv1
       have hStLtB := LoopNest.Ancestor_lt_size hv.tree_wf hInv.hr hStAncB
-      have hEvAlB1 : evalPureBox ctx.opEnv.exprFns env1 allocBox = .ok eAllocB := by
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete (ctx.ap.resolved.storeAt b.sym) hStLtB b hbM.1
+      have hEvAlB1 : evalPureBox ctx.opEnv.exprFns env1 allocBoxB = .ok eAllocB := by
+        obtain ⟨box', _, hbox', _, _, _, hSafe, _, _⟩ :=
+          ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLtB b hbM.1
         rw [hAlBox, Option.some.injEq] at hbox'; subst box'
-        exact (evalPureBox_agreeOn_scope hSafe (fun v hvA => hAgR v (okVarAtScope_mono hStAncB hvA))).trans hEvAlB
+        exact (evalPureBox_agreeOn_foldScope hSafe (fun v hvA => hAgR v (okVarAtFoldScope_mono hSpec hStAncB hvA))).trans hEvAlB
       have hReadFull : ∀ c, hAlloc.readBuf info'.fullBuf c = st.heap.readBuf info'.fullBuf c :=
         hReadOld info'.fullBuf (fun id' hbk => by rw [hLP.2.2.2.2.1, BufBacking.alloc.injEq] at hbk; subst id'; exact hLtOld)
-      refine ⟨hLP.1, by rw [hAllocLen]; omega, ⟨aSt, (hGetOld info'.allocId hLtOld).trans hgSt, hAl, hDm, hEl, hSg⟩,
+      refine ⟨hLP.1, by rw [hAllocLenHeap]; omega, ⟨aSt, (hGetOld info'.allocId hLtOld).trans hgSt, hAl, hDm, hEl, hSg⟩,
         hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1, hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.1,
-        ⟨allocBox, eAllocB, hAlBox, hEvAlB1, hAlIff⟩,
+        ⟨allocBoxB, eAllocB, hAlBox, hEvAlB1, hAlIff, hAlDim⟩,
         by simpa [Env.lookupBuf, hEnvB] using hLP.2.2.2.2.2.2.2.2.2.2.1,
         hLkIn1,
         fun n'' u' hfn'' hu' => by
@@ -11538,13 +14342,13 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
         hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
         hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, ?_, ?_⟩
       · intro hEx
-        obtain ⟨curBox, eCurBox, hCur, hEv, hIff⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hEx
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r hInv.hr b hbM.1
+        obtain ⟨curBox, eCurBox, hCur, hEv, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hEx
+        obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete r hInv.hr b hbM.1
         rw [hCur, Option.some.injEq] at hbox'; subst box'
-        exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_scope hSafe hAgR).trans hEv, hIff⟩
+        exact ⟨curBox, eCurBox, hCur, (evalPureBox_agreeOn_foldScope hSafe hAgR).trans hEv, hIff, hDim⟩
       · intro mb hmb
         obtain ⟨hV, hD⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 mb hmb
-        exact ⟨fun c hc => by rw [hReadFull c]; exact hV c hc,
+        exact ⟨fun hStF c hc => by rw [hReadFull c]; exact hV hStF c hc,
                fun c hc hd1 => by rw [hReadFull c]; exact hD c hc (by simpa [done1, hEq] using hd1)⟩
   · -- `hLiveDisj`
     intro v₁ v₂ i₁ i₂ hne h1 h2
@@ -11568,7 +14372,7 @@ theorem SimInv.afterAlloc {ctx : SimCtx} {r : LoopRef} {env : Env} {live : LiveM
       · simp only [beq_false_of_ne hv2, Bool.false_eq_true, ↓reduceIte] at h2
         exact hInv.hLiveDisj v₁ v₂ i₁ i₂ hne h1 h2
 
-/-- Helper: restoring `SimInv` after exiting `emitBufferDecl n` (freeing `id` and dropping `n.sym`
+/-- Helper: restoring `SimInv` after exiting `emitBufferDecl fp n` (freeing `id` and dropping `n.sym`
     from `live1` back to `live`, restoring `done` on `n.sym`). -/
 theorem SimInv.afterFree {ctx : SimCtx} {r : LoopRef} {env env1 : Env} {live : LiveMap}
     {done done_out : DonePred} {st st_out : RuntimeState}
@@ -11661,7 +14465,7 @@ theorem SimInv.afterFree {ctx : SimCtx} {r : LoopRef} {env env1 : Env} {live : L
       hLP0.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP0.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, ?_⟩
     intro mb hmb
     obtain ⟨hV, hD⟩ := hLPOut.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 mb hmb
-    exact ⟨fun c hc => by rw [hReadFull c]; exact hV c hc,
+    exact ⟨fun hStF c hc => by rw [hReadFull c]; exact hV hStF c hc,
            fun c hc hde => by rw [hReadFull c]; exact hD c hc (by simpa [done_exit, hNe] using hde)⟩
 
 /-- Helper: every `n ∈ scopeOwnedNodes ap r` is an internal buffer stored at `r` whose symbol
@@ -11700,7 +14504,7 @@ theorem mem_scopeOwnedNodes_props {ctx : SimCtx} {r : LoopRef} {n : BufferNode}
         exact hNotAncR hAnc
   exact ⟨hnMem, hInt, hbSym, hStEq', hNotEsc⟩
 
-/-- **Soundness of `(scopeOwnedNodes ap r).foldr emitBufferDecl body`** (CPS-style over any `nodes`). -/
+/-- **Soundness of `(scopeOwnedNodes ap r).foldr (emitBufferDecl fp) body`** (CPS-style over any `nodes`). -/
 theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
     ∀ (nodes : List BufferNode) {env : Env} {live : LiveMap} {done : DonePred} {st st' : RuntimeState},
       (∀ n ∈ nodes, n ∈ scopeOwnedNodes ctx.ap r) →
@@ -11708,10 +14512,12 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
       (∀ n ∈ nodes, live n.sym = none) →
       SimInv ctx r env live done st →
       ScopePreDone ctx r env done [] →
+      SlideCarryInv ctx r env done [] →
       (∀ env_f live_f done_in st_in st_out,
         SimInv ctx r env_f live_f done_in st_in →
         ScopePreDone ctx r env_f done_in [] →
-        (∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env_f v = env v) →
+        SlideCarryInv ctx r env_f done_in [] →
+        (∀ v, OkVarAtFoldScope ctx.fp r v → env_f v = env v) →
         (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) →
         (∀ n ∈ nodes, (live_f n.sym).isSome = true) →
         (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) →
@@ -11719,30 +14525,44 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
         EvalStmt ctx.rtEnv env_f st_in body (.ok st_out) →
         ∃ done_out,
           SimInv ctx r env_f live_f done_out st_out ∧
-          ScopePostDone ctx r env_f done_in done_out ∧
+          ScopePostDone ctx r live_f env_f done_in done_out ∧
           st_in.heap.allocs.length ≤ st_out.heap.allocs.length) →
-      EvalStmt ctx.rtEnv env st (nodes.foldr emitBufferDecl body) (.ok st') →
+      EvalStmt ctx.rtEnv env st (nodes.foldr (emitBufferDecl ctx.fp) body) (.ok st') →
       ∃ done',
         SimInv ctx r env live done' st' ∧
-        ScopePostDone ctx r env done done' ∧
+        ScopePostDone ctx r live env done done' ∧
         st.heap.allocs.length ≤ st'.heap.allocs.length
-  | [], env, live, done, st, st', _, _, _, hInv, hPre, hBody, hEv =>
-    hBody env live done st st' hInv hPre (fun _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h)
+  | [], env, live, done, st, st', _, _, _, hInv, hPre, hSlide, hBody, hEv =>
+    hBody env live done st st' hInv hPre hSlide (fun _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h)
       (fun _ _ _ => Iff.rfl) (Nat.le_refl _) hEv
-  | n :: rest, env, live, done, st, st', hSub, hNd, hNone, hInv, hPre, hBody, hEv => by
+  | n :: rest, env, live, done, st, st', hSub, hNd, hNone, hInv, hPre, hSlide, hBody, hEv => by
     have hv := ctx.ha.resolved_valid
     obtain ⟨hnNotInR, hNdR⟩ := List.nodup_cons.mp hNd
     obtain ⟨hnMem, hInt, hbSym, hStEq, hNotEsc⟩ :=
       mem_scopeOwnedNodes_props hInv.hr (hSub n List.mem_cons_self)
-    obtain ⟨n', hfn', _, _, _, _, _, hStNode, hAllocEq, hElemSafe, _, _, _⟩ :=
+    obtain ⟨n', hfn', _, _, _, _, _, hStNode, _, hElemSafe, _, _, _⟩ :=
       ctx.ha.nodes_complete n.expr hInt.1
     have hfn : ctx.ap.findNode? n.sym = some n := (findNode?_eq_some_iff ctx.ha.nodes_nodup).mpr ⟨hnMem, rfl⟩
     rw [hbSym, hfn, Option.some.injEq] at hfn'; subst n'
     have hStNodeR : n.storeAt = r := hStNode.trans (hbSym ▸ hStEq)
-    obtain ⟨box', hbox', _, hAllocSafe, hAllocBnd⟩ := ctx.ha.scopeBounds_complete r hInv.hr n.expr hInt.1
-    rw [← hStNodeR, hAllocEq, Option.some.injEq] at hbox'; subst box'
-    -- Peel `.allocate` from `emitBufferDecl n ...`.
-    simp only [List.foldr_cons, emitBufferDecl] at hEv
+    obtain ⟨allocBox, _, hAllocBox', _, hAllocLenB, _, hAllocSafe, _, hAllocBnd⟩ :=
+      ctx.hf.bounds_complete r hInv.hr n.expr hInt.1
+    have hAllocBox : ctx.fp.rawBoundsAt r n.sym = some allocBox := hbSym ▸ hAllocBox'
+    have hFoldPos : ∀ (d : Nat) (k : Int), (ctx.fp.dimFoldAt n.sym d).map (·.factor) = some k → 0 < k := by
+      intro d k hk
+      obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid n.expr hInt.1
+      cases hDF : ctx.fp.dimFoldAt n.sym d with
+      | none => simp [hDF] at hk
+      | some fi =>
+        simp only [hDF, Option.map_some, Option.some.injEq] at hk; subst k
+        have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+          unfold FoldedPipeline.dimFoldAt at hDF; rw [← hbSym, hFindBf] at hDF; simp only [Option.bind_some] at hDF
+          cases h0 : bf.foldFactors[d]? with
+          | none => simp [h0] at hDF
+          | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+        exact (hFoldsV d fi hGetFi).1
+    -- Peel `.allocate` from `emitBufferDecl ctx.fp n ...`.
+    simp only [List.foldr_cons, emitBufferDecl, hStNodeR, hAllocBox, Option.getD_some] at hEv
     generalize hOutEq : EvalOutcome.ok st' = outFinal at hEv
     cases hEv with
     | allocate_fail _ _ _ => simp at hOutEq
@@ -11755,12 +14575,22 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
         have hElemPure := (hElemSafe hInt.2.1 hInt.2.2.1).1
         have hSt1Eq : st₁ = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hElemPure).mp hEvEl).2
         subst st₁
-        obtain ⟨hst2, hDrop, _, hAllD, eAllocBox, hEvAlloc, hLenRaw, hContIff⟩ :=
-          evalDimExprs_alloc_props (boxSafe_true_of_scope hAllocSafe) (hAllocBnd hInt.2.1) hEvDims
+        have hDimsExprEq :
+            (allocBox.zipIdx.map fun (iv, d) =>
+              { bounds := iv, stride := none, foldFactor := (ctx.fp.dimFoldAt n.sym d).map (fun (fi : DimFoldInfo) => Expr.const fi.factor) : DimExpr }) =
+            (allocBox.zipIdx.map fun (iv, d) =>
+              { bounds := iv, stride := none, foldFactor := ((ctx.fp.dimFoldAt n.sym d).map (fun (fi : DimFoldInfo) => fi.factor)).map Expr.const : DimExpr }) := by
+          apply List.map_congr_left
+          intro ⟨iv, d⟩ _
+          dsimp only
+          cases ctx.fp.dimFoldAt n.sym d <;> simp
+        rw [hDimsExprEq] at hEvDims
+        obtain ⟨hst2, hDrop, _, hAllD, eAllocBox, hEvAlloc, hLenRaw, hDimEq, hContIff⟩ :=
+          evalDimExprs_alloc_props (boxSafe_true_of_foldScope hAllocSafe) (hAllocBnd hInt.2.1).1 hFoldPos hEvDims
         subst st₂
         rw [hDrop] at hAllocEqS
-        -- Unpack `st.heap.alloc rawDims elemSize n.expr.storage = (id, buf, hAlloc)`.
-        have hAllocDef := hInv.afterAlloc (elemSize := elemSize) hnMem hInt hStEq (hNone n List.mem_cons_self) hAllD (ctx.hRef.exprFns_eq ▸ hEvAlloc) (by omega) hContIff
+        have hAllocDef := hInv.afterAlloc (elemSize := elemSize) hnMem hInt hStEq
+          (hNone n List.mem_cons_self) hAllD hAllocBox (ctx.hRef.exprFns_eq ▸ hEvAlloc) (by omega) hDimEq hContIff
         unfold Heap.alloc at hAllocEqS
         simp only [Prod.mk.injEq] at hAllocEqS
         rcases hAllocEqS with ⟨rfl, rfl, rfl⟩
@@ -11780,7 +14610,7 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
         set live1 : LiveMap := fun v => if v == n.sym then some info else live v
         set done1 : DonePred := fun v c => if v = n.sym then False else done v c
         -- Peel optional `.cloneBuffer`.
-        have hEvRest : EvalStmt ctx.rtEnv env1 { st with heap := hAlloc } (rest.foldr emitBufferDecl body) (.ok st_out) := by
+        have hEvRest : EvalStmt ctx.rtEnv env1 { st with heap := hAlloc } (rest.foldr (emitBufferDecl ctx.fp) body) (.ok st_out) := by
           cases hu : n.uncroppedSym with
           | none =>
             simp only [hu] at hWithClone
@@ -11796,15 +14626,19 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
           have hRst := hPre.reset_owned_nil hInv.hr hInt (hbSym ▸ hStEq)
           rw [hbSym] at hRst
           exact hRst.env_congr hInv.hr hAgR
+        have hSlide1 : SlideCarryInv ctx r env1 done1 [] := by
+          have hRst := hSlide.reset_owned_nil hInv.hr (hbSym ▸ hStEq)
+          rw [hbSym] at hRst
+          exact hRst.env_congr hInv.hr hAgR
         have hNone1 : ∀ m ∈ rest, live1 m.sym = none := by
           intro m hm
           have hne : m.sym ≠ n.sym := fun heq => hnNotInR (List.mem_map.mpr ⟨m, hm, heq⟩)
           simp only [live1, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
           exact hNone m (List.mem_cons_of_mem _ hm)
         obtain ⟨done_out, hInvOut, hPostOut, hLenOut⟩ :=
-          scopeOwnedNodes_sound rest (fun m hm => hSub m (List.mem_cons_of_mem _ hm)) hNdR hNone1 hInv1 hPre1
-            (fun env_f live_f done_in st_in st_o hInvF hPreF hAgF hLvOut hLvIn hDoneIn hLenIn hEvB =>
-              hBody env_f live_f done_in st_in st_o hInvF hPreF
+          scopeOwnedNodes_sound rest (fun m hm => hSub m (List.mem_cons_of_mem _ hm)) hNdR hNone1 hInv1 hPre1 hSlide1
+            (fun env_f live_f done_in st_in st_o hInvF hPreF hSlideF hAgF hLvOut hLvIn hDoneIn hLenIn hEvB =>
+              hBody env_f live_f done_in st_in st_o hInvF hPreF hSlideF
                 (fun v hvOk => (hAgF v hvOk).trans (hAgR v hvOk))
                 (fun v hvNot => by
                   simp only [List.map_cons, List.mem_cons, not_or] at hvNot
@@ -11824,28 +14658,66 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} :
         obtain ⟨hInvExit, hLenExit⟩ :=
           hInv.afterFree hInt hbSym (hNone n List.mem_cons_self) hIdEq hLenOut' hInvOut
         refine ⟨fun v c => if v = n.sym then done v c else done_out v c, hInvExit, ?_, hLenExit⟩
-        -- Build `ScopePostDone ctx r env done done_exit` from `hPostOut`!
-        refine ⟨fun v c hd => ?_, fun f hf hAf o ho hEsc => ?_⟩
-        · by_cases hEq : v = n.sym
+        -- Build `ScopePostDone ctx r live env done done_exit` from `hPostOut`!
+        refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_⟩
+        · -- `DonePreserved` Clause 1: `live v = none`
+          intro v c hLvNone hd
+          by_cases hEq : v = n.sym
           · subst v; simp [hd]
-          · simp only [hEq, ↓reduceIte]; exact hPostOut.1 v c (by simp [done1, hEq, hd])
-        · have hNeO : o.buffer ≠ n.sym := fun hEq => hNotEsc (hEq ▸ hEsc)
-          obtain ⟨ob, eob, hOb, hEvOb, hDOut⟩ := hPostOut.2 f hf hAf o ho hEsc
+          · simp only [hEq, ↓reduceIte]
+            have hLv1None : live1 v = none := by simp [live1, hEq, hLvNone]
+            exact hPostOut.1.1 v c hLv1None (by simp [done1, hEq, hd])
+        · -- `DonePreserved` Clause 2: `live b.sym = some info0`, producer outside `r`
+          intro b info0 hfb hLv0 hNoProd c hd
+          have hNe : b.sym ≠ n.sym := fun hEq => by
+            have := hNone n List.mem_cons_self; rw [hEq, this] at hLv0; simp at hLv0
+          simp only [hNe, ↓reduceIte]
+          have hLv1Some : live1 b.sym = some info0 := by simp [live1, hNe, hLv0]
+          exact hPostOut.1.2.1 b info0 hfb hLv1Some hNoProd c (by simp [done1, hNe, hd])
+        · -- `DonePreserved` Clause 3: `live b.sym = some info0`, slot disjoint from `info0.curBuf`
+          intro b info0 hfb hLv0 c hd hDisj
+          have hNe : b.sym ≠ n.sym := fun hEq => by
+            have := hNone n List.mem_cons_self; rw [hEq, this] at hLv0; simp at hLv0
+          simp only [hNe, ↓reduceIte]
+          have hLv1Some : live1 b.sym = some info0 := by simp [live1, hNe, hLv0]
+          exact hPostOut.1.2.2 b info0 hfb hLv1Some c (by simp [done1, hNe, hd]) hDisj
+        · -- Escaping outputs at `curBoundsAt r`
+          intro f hf hAf o ho hEsc
+          have hNeO : o.buffer ≠ n.sym := fun hEq => hNotEsc (hEq ▸ hEsc)
+          obtain ⟨ob, eob, hOb, hEvOb, hDOut⟩ := hPostOut.2.1 f hf hAf o ho hEsc
           obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
           have hboMem := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-          obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r hInv.hr bo hboMem.1
+          obtain ⟨_, ob', _, hOb', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete r hInv.hr bo hboMem.1
           rw [hboMem.2, hOb, Option.some.injEq] at hOb'; subst ob'
           have hEvEnv : evalPureBox ctx.opEnv.exprFns env ob = .ok eob := by
-            rw [← evalPureBox_agreeOn_scope hSafe hAgR]; exact hEvOb
+            rw [← evalPureBox_agreeOn_foldScope hSafe hAgR]; exact hEvOb
           exact ⟨ob, eob, hOb, hEvEnv, fun x hx => by simp [hNeO, hDOut x hx]⟩
+        · -- Slid buffers at `r` (`rawBoundsAt r`)
+          intro b hb si hSl hSiR
+          have hNeB : b.sym ≠ n.sym := by
+            intro hEq
+            obtain ⟨bf, hFindBf, _, _, _, _, _, hSlV⟩ := ctx.hf.bufFolds_valid b hb
+            have hBfSl : bf.slideInfo? = some si := by
+              unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+            obtain ⟨hSi1, hSiLt, hStAncPar, _⟩ := hSlV si hBfSl
+            rw [hSiR, hEq, hStEq] at hStAncPar
+            have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt (hSiR ▸ hSi1)) hInv.hr
+            have hLePar := LoopNest.Ancestor_le hv.tree_wf (Nat.lt_trans hParLt hInv.hr) hStAncPar
+            exact Nat.not_le.mpr hParLt hLePar
+          obtain ⟨rawB, eRaw, hRaw, hEvRaw, hDOut⟩ := hPostOut.2.2 b hb si hSl hSiR
+          obtain ⟨rawB', _, hRaw', _, _, _, hSafe, _, _⟩ := ctx.hf.bounds_complete r hInv.hr b hb
+          rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+          have hEvEnv : evalPureBox ctx.opEnv.exprFns env rawB = .ok eRaw := by
+            rw [← evalPureBox_agreeOn_foldScope hSafe hAgR]; exact hEvRaw
+          exact ⟨rawB, eRaw, hRaw, hEvEnv, fun x hx => by simp [hNeB, hDOut x hx]⟩
 
-/-- Helper: in `CompleteCtx`, any bounded analyzed box at scope `r` evaluates cleanly under `env`
+/-- Helper: in `CompleteCtx`, any bounded Stage 3a `rawBoundsAt r b.sym` evaluates cleanly under `env`
     when `SimInv ctx r env live done st` holds. -/
-theorem CompleteCtx.evalScopeBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
+theorem CompleteCtx.evalRawBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
     {r : LoopRef} {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState}
     (hInv : SimInv ctx r env live done st)
     {b : BufferExpr} (hb : b ∈ ctx.spec.buffers) (hnc : b.constant.isNone = true)
-    {box : BoxExpr} (hbox : ctx.ap.scopeBoundsAt r b.sym = some box) :
+    {box : BoxExpr} (hbox : ctx.fp.rawBoundsAt r b.sym = some box) :
     ∃ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox := by
   have hv := ctx.ha.resolved_valid
   have hExtOutBufs : ∀ v ∈ ctx.spec.outputs, ∃ ob, ctx.rootEnv.lookupBuf v = some ob := by
@@ -11860,12 +14732,14 @@ theorem CompleteCtx.evalScopeBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
     rw [loopNest_get?_eq ha1] at hget
     obtain ⟨⟨s, hs, _⟩, _⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hget)
     exact ⟨s, hs⟩
-  have hMono := (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).2.2.2 hSteps
-  have hSub := hMono.1 r hInv.hr env hInv.hAg0 (fun a ha1 haAnc => (hInv.hAncLV a ha1 haAnc).1)
-    b hb hnc box hbox
+  have hRSub : ∀ b' ∈ ctx.spec.buffers, b'.constant.isNone = true →
+      ∀ bx, getBoxAssoc ctx.ap.rootBounds b'.sym = some bx → BoxDimSub ctx.opEnv.exprFns ctx.sanEnv bx (cctx.reqBox b'.sym) :=
+    (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).1
+  have hMono := slideAndFold_mono_reqBox ctx.ha ctx.hSan hRSub cctx.hReq hSteps cctx.hSlide
+  have hSub := (hMono.1 r hInv.hr env hInv.hAg0 hInv.foldIntEnv b hb hnc).1 box hbox
   apply evalPureBox_of_getElem?_ok
   intro d iv hd
-  obtain ⟨box', hbox', hLenBox, _, _⟩ := ctx.ha.scopeBounds_complete r hInv.hr b hb
+  obtain ⟨box', _, hbox', hLenBox, _⟩ := ctx.hf.bounds_complete r hInv.hr b hb
   rw [hbox, Option.some.injEq] at hbox'; subst box'
   have hdLt : d < (cctx.reqBox b.sym).length := by
     have h1 := (List.getElem?_eq_some_iff.mp hd).1
@@ -11874,7 +14748,7 @@ theorem CompleteCtx.evalScopeBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
   obtain ⟨oi, hEv, _⟩ := hSub.2 d iv (cctx.reqBox b.sym)[d] hd (List.getElem?_eq_getElem hdLt)
   exact ⟨oi, hEv⟩
 
-/-- **Completeness / Progress of `(scopeOwnedNodes ap r).foldr emitBufferDecl body`** (CPS-style). -/
+/-- **Completeness / Progress of `(scopeOwnedNodes ap r).foldr (emitBufferDecl fp) body`** (CPS-style). -/
 theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : LoopRef} {body : Stmt} :
     ∀ (nodes : List BufferNode) {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState},
       (∀ n ∈ nodes, n ∈ scopeOwnedNodes ctx.ap r) →
@@ -11882,31 +14756,47 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
       (∀ n ∈ nodes, live n.sym = none) →
       SimInv ctx r env live done st →
       ScopePreDone ctx r env done [] →
+      SlideCarryInv ctx r env done [] →
       (∀ env_f live_f done_in st_in,
         SimInv ctx r env_f live_f done_in st_in →
         ScopePreDone ctx r env_f done_in [] →
-        (∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v → env_f v = env v) →
+        SlideCarryInv ctx r env_f done_in [] →
+        (∀ v, OkVarAtFoldScope ctx.fp r v → env_f v = env v) →
         (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) →
         (∀ n ∈ nodes, (live_f n.sym).isSome = true) →
         (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) →
         st.heap.allocs.length ≤ st_in.heap.allocs.length →
         ∃ st_out, EvalStmt ctx.rtEnv env_f st_in body (.ok st_out)) →
-      ∃ st', EvalStmt ctx.rtEnv env st (nodes.foldr emitBufferDecl body) (.ok st')
-  | [], env, live, done, st, _, _, _, hInv, hPre, hBody =>
-    hBody env live done st hInv hPre (fun _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h)
+      ∃ st', EvalStmt ctx.rtEnv env st (nodes.foldr (emitBufferDecl ctx.fp) body) (.ok st')
+  | [], env, live, done, st, _, _, _, hInv, hPre, hSlide, hBody =>
+    hBody env live done st hInv hPre hSlide (fun _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h)
       (fun _ _ _ => Iff.rfl) (Nat.le_refl _)
-  | n :: rest, env, live, done, st, hSub, hNd, hNone, hInv, hPre, hBody => by
+  | n :: rest, env, live, done, st, hSub, hNd, hNone, hInv, hPre, hSlide, hBody => by
     have hv := ctx.ha.resolved_valid
     obtain ⟨hnNotInR, hNdR⟩ := List.nodup_cons.mp hNd
     obtain ⟨hnMem, hInt, hbSym, hStEq, _⟩ :=
       mem_scopeOwnedNodes_props hInv.hr (hSub n List.mem_cons_self)
-    obtain ⟨n', hfn', _, _, _, _, _, hStNode, hAllocEq, hElemSafe, hElemEq, _, _⟩ :=
+    obtain ⟨n', hfn', _, _, _, _, _, hStNode, _, hElemSafe, hElemEq, _, _⟩ :=
       ctx.ha.nodes_complete n.expr hInt.1
     have hfn : ctx.ap.findNode? n.sym = some n := (findNode?_eq_some_iff ctx.ha.nodes_nodup).mpr ⟨hnMem, rfl⟩
     rw [hbSym, hfn, Option.some.injEq] at hfn'; subst n'
     have hStNodeR : n.storeAt = r := hStNode.trans (hbSym ▸ hStEq)
-    obtain ⟨box', hbox', hAllocLenB, hAllocSafe, hAllocBnd⟩ := ctx.ha.scopeBounds_complete r hInv.hr n.expr hInt.1
-    rw [← hStNodeR, hAllocEq, Option.some.injEq] at hbox'; subst box'
+    obtain ⟨allocBox, _, hAllocBox', _, hAllocLenB, _, hAllocSafe, _, hAllocBnd⟩ :=
+      ctx.hf.bounds_complete r hInv.hr n.expr hInt.1
+    have hAllocBox : ctx.fp.rawBoundsAt r n.sym = some allocBox := hbSym ▸ hAllocBox'
+    have hFoldPos : ∀ (d : Nat) (k : Int), (ctx.fp.dimFoldAt n.sym d).map (·.factor) = some k → 0 < k := by
+      intro d k hk
+      obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid n.expr hInt.1
+      cases hDF : ctx.fp.dimFoldAt n.sym d with
+      | none => simp [hDF] at hk
+      | some fi =>
+        simp only [hDF, Option.map_some, Option.some.injEq] at hk; subst k
+        have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+          unfold FoldedPipeline.dimFoldAt at hDF; rw [← hbSym, hFindBf] at hDF; simp only [Option.bind_some] at hDF
+          cases h0 : bf.foldFactors[d]? with
+          | none => simp [h0] at hDF
+          | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+        exact (hFoldsV d fi hGetFi).1
     -- Evaluate `n.elemSize ≥ 0` in `env`.
     obtain ⟨elemSize, hElRoot, hElNonneg⟩ := cctx.hIntElemSz n.expr hInt.1 hInt.2.1 hInt.2.2.1 hInt.2.2.2.1
     have hElEnv : evalPureInt ctx.opEnv.exprFns env n.elemSize = .ok elemSize := by
@@ -11915,16 +14805,16 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
     have hEvEl : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) env st n.elemSize = .ok (elemSize, st) := by
       rw [ctx.hRef.exprFns_eq]
       exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) (hElemSafe hInt.2.1 hInt.2.2.1).1).mpr ⟨hElEnv, rfl⟩
-    -- Evaluate `n.allocBounds` cleanly via `CompleteCtx.evalScopeBounds_ok`.
-    obtain ⟨eAllocBox, hEvAlloc⟩ := cctx.evalScopeBounds_ok hInv hInt.1 hInt.2.2.2.1 (by rw [← hStNodeR]; exact hAllocEq)
+    -- Evaluate `allocBox` cleanly via `CompleteCtx.evalRawBounds_ok`.
+    obtain ⟨eAllocBox, hEvAlloc⟩ := cctx.evalRawBounds_ok hInv hInt.1 hInt.2.2.2.1 hAllocBox'
     have hBndAll : ∀ oi ∈ eAllocBox, ∃ lo hi, oi = (some lo, some hi) := by
       obtain ⟨hLenE, hMapE⟩ := evalPureBox_getElem?_ok hEvAlloc
       intro oi hoi
       obtain ⟨d, hd, hgd⟩ := List.getElem_of_mem hoi
-      have hdB : d < n.allocBounds.length := by omega
-      obtain ⟨oi', hoi', hEvD⟩ := hMapE d n.allocBounds[d] (List.getElem?_eq_getElem hdB)
+      have hdB : d < allocBox.length := by omega
+      obtain ⟨oi', hoi', hEvD⟩ := hMapE d allocBox[d] (List.getElem?_eq_getElem hdB)
       rw [List.getElem?_eq_getElem hd, hgd, Option.some.injEq] at hoi'; subst oi'
-      have hIvB := List.all_eq_true.mp (hAllocBnd hInt.2.1) n.allocBounds[d] (List.getElem_mem hdB)
+      have hIvB := List.all_eq_true.mp (hAllocBnd hInt.2.1).1 allocBox[d] (List.getElem_mem hdB)
       simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hIvB
       obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hIvB
       unfold evalPureInterval at hEvD; rw [hL, hH] at hEvD
@@ -11932,23 +14822,42 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
       cases h2 : evalPureInt ctx.opEnv.exprFns env eH with | error _ => simp [h1, h2, Except.map, bind, Except.bind] at hEvD | ok hi =>
       simp only [h1, h2, Except.map, bind, Except.bind, Except.ok.injEq] at hEvD
       exact ⟨lo, hi, hEvD.symm⟩
-    let rawDims : List DimVal := eAllocBox.map fun p =>
-      { min := p.1.getD 0, max := p.2.getD 0, stride := 1, foldFactor := DimVal.unfolded }
+    let rawDims : List DimVal := (eAllocBox.zipIdx).map fun (p, d) =>
+      { min := p.1.getD 0, max := p.2.getD 0, stride := 1,
+        foldFactor := ((ctx.fp.dimFoldAt n.sym d).map (·.factor)).getD DimVal.unfolded }
+    have hDimsExprEq :
+        (allocBox.zipIdx.map fun (iv, d) =>
+          { bounds := iv, stride := none, foldFactor := (ctx.fp.dimFoldAt n.sym d).map (fun (fi : DimFoldInfo) => Expr.const fi.factor) : DimExpr }) =
+        (allocBox.zipIdx.map fun (iv, d) =>
+          { bounds := iv, stride := none, foldFactor := ((ctx.fp.dimFoldAt n.sym d).map (fun (fi : DimFoldInfo) => fi.factor)).map Expr.const : DimExpr }) := by
+      apply List.map_congr_left
+      intro ⟨iv, d⟩ _
+      dsimp only
+      cases ctx.fp.dimFoldAt n.sym d <;> simp
     have hEvDims : evalDimExprs ctx.rtEnv.exprFns (fun _ => true) env st
-        (n.allocBounds.map fun iv => { bounds := iv, stride := none, foldFactor := none })
+        ((allocBox.zipIdx).map fun (iv, d) =>
+          { bounds := iv, stride := none, foldFactor := (ctx.fp.dimFoldAt n.sym d).map (fun fi => Expr.const fi.factor) })
         1 DimVal.unfolded = .ok (rawDims, st) := by
-      rw [ctx.hRef.exprFns_eq]
-      refine (evalDimExprs_alloc_iff (boxSafe_true_of_scope hAllocSafe) (hAllocBnd hInt.2.1)).mpr
-        ⟨rfl, eAllocBox, hEvAlloc, by simp [rawDims], fun d dv oi hdR hdE => ?_⟩
+      rw [ctx.hRef.exprFns_eq, hDimsExprEq]
+      have hLenRaw0 : rawDims.length = eAllocBox.length := by
+        simp [rawDims]
+      refine (evalDimExprs_alloc_iff (td := fun _ => true) (st := st)
+        (foldFactors := fun d => (ctx.fp.dimFoldAt n.sym d).map (fun (fi : DimFoldInfo) => fi.factor))
+        (boxSafe_true_of_foldScope hAllocSafe) (hAllocBnd hInt.2.1).1).mpr
+        ⟨rfl, eAllocBox, hEvAlloc, hLenRaw0, fun d dv oi hdR hdE => ?_⟩
       obtain ⟨lo, hi, hEqOi⟩ := hBndAll oi (List.mem_of_getElem? hdE)
-      rw [List.getElem?_map, hdE, hEqOi] at hdR
-      simp only [Option.map_some, Option.some.injEq] at hdR; subst dv
+      have hdE' : d < eAllocBox.length := (List.getElem?_eq_some_iff.mp hdE).1
+      have hOiAtD : eAllocBox[d] = oi := Option.some.inj (by rw [← List.getElem?_eq_getElem hdE', hdE])
+      rw [List.getElem?_eq_getElem (by simp [rawDims, hdE'])] at hdR
+      simp only [rawDims, List.getElem_map, List.getElem_zipIdx, Nat.zero_add, hOiAtD, hEqOi, Option.some.injEq] at hdR
+      subst dv
       exact ⟨hEqOi, rfl, rfl⟩
-    obtain ⟨_, hDrop, hExtNonneg, hAllD, eAllocBox', hEvAlloc', hLenRaw, hContIff⟩ :=
-      evalDimExprs_alloc_props (boxSafe_true_of_scope hAllocSafe) (hAllocBnd hInt.2.1) (ctx.hRef.exprFns_eq ▸ hEvDims)
+    obtain ⟨_, hDrop, hExtNonneg, hAllD, eAllocBox', hEvAlloc', hLenRaw, hDimEq, hContIff⟩ :=
+      evalDimExprs_alloc_props (boxSafe_true_of_foldScope hAllocSafe) (hAllocBnd hInt.2.1).1 hFoldPos
+        (hDimsExprEq ▸ (ctx.hRef.exprFns_eq ▸ hEvDims))
     rw [hEvAlloc, Except.ok.injEq] at hEvAlloc'; subst eAllocBox'
     obtain ⟨_, hAllocLen, hInv1, hAgR⟩ :=
-      hInv.afterAlloc hnMem hInt hStEq (hNone n List.mem_cons_self) hAllD hEvAlloc (by omega) hContIff
+      hInv.afterAlloc hnMem hInt hStEq (hNone n List.mem_cons_self) hAllD hAllocBox hEvAlloc (by omega) hDimEq hContIff
     dsimp only [Heap.alloc] at hAllocLen hInv1 hAgR
     set id : AllocId := ⟨st.heap.allocs.length⟩
     set buf : BufferVal :=
@@ -11967,15 +14876,19 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
       have hRst := hPre.reset_owned_nil hInv.hr hInt (hbSym ▸ hStEq)
       rw [hbSym] at hRst
       exact hRst.env_congr hInv.hr hAgR
+    have hSlide1 : SlideCarryInv ctx r env1 done1 [] := by
+      have hRst := hSlide.reset_owned_nil hInv.hr (hbSym ▸ hStEq)
+      rw [hbSym] at hRst
+      exact hRst.env_congr hInv.hr hAgR
     have hNone1 : ∀ m ∈ rest, live1 m.sym = none := by
       intro m hm
       have hne : m.sym ≠ n.sym := fun heq => hnNotInR (List.mem_map.mpr ⟨m, hm, heq⟩)
       simp only [live1, beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
       exact hNone m (List.mem_cons_of_mem _ hm)
     obtain ⟨st_out, hEvRest⟩ :=
-      scopeOwnedNodes_complete cctx rest (fun m hm => hSub m (List.mem_cons_of_mem _ hm)) hNdR hNone1 hInv1 hPre1
-        (fun env_f live_f done_in st_in hInvF hPreF hAgF hLvOut hLvIn hDoneIn hLenIn =>
-          hBody env_f live_f done_in st_in hInvF hPreF
+      scopeOwnedNodes_complete cctx rest (fun m hm => hSub m (List.mem_cons_of_mem _ hm)) hNdR hNone1 hInv1 hPre1 hSlide1
+        (fun env_f live_f done_in st_in hInvF hPreF hSlideF hAgF hLvOut hLvIn hDoneIn hLenIn =>
+          hBody env_f live_f done_in st_in hInvF hPreF hSlideF
             (fun v hvOk => (hAgF v hvOk).trans (hAgR v hvOk))
             (fun v hvNot => by
               simp only [List.map_cons, List.mem_cons, not_or] at hvNot
@@ -11990,7 +14903,9 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
               exact (hDoneIn v c hvNot.2).trans (by simp [done1, hvNot.1]))
             (by dsimp only [hAlloc] at hLenIn; simp only [List.length_append, List.length_singleton] at hLenIn; omega))
     have hWithClone : EvalStmt ctx.rtEnv (env.set n.sym (.buf buf)) { st with heap := hAlloc }
-        (match n.uncroppedSym with | some u => .cloneBuffer u n.sym (rest.foldr emitBufferDecl body) | none => rest.foldr emitBufferDecl body)
+        (match n.uncroppedSym with
+         | some u => .cloneBuffer u n.sym (rest.foldr (emitBufferDecl ctx.fp) body)
+         | none => rest.foldr (emitBufferDecl ctx.fp) body)
         (.ok st_out) := by
       cases hu : n.uncroppedSym with
       | none => simpa [env1, hu] using hEvRest
@@ -11998,20 +14913,21 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
         exact EvalStmt.cloneBuffer (srcBuf := buf)
           (by simp [Env.lookupBuf, Env.set, RuntimeVal.asBuf?])
           (by simpa [env1, hu, BufferVal.clone_eq] using hEvRest)
-    exact ⟨{ st_out with heap := st_out.heap.freeIfAlive id },
-      EvalStmt.allocate_ok hEvEl hEvDims hElNonneg (hDrop.symm ▸ hExtNonneg) (by rw [hDrop]; rfl) hWithClone⟩
+    refine ⟨{ st_out with heap := st_out.heap.freeIfAlive id }, ?_⟩
+    simp only [List.foldr_cons, emitBufferDecl, hStNodeR, hAllocBox, Option.getD_some]
+    exact EvalStmt.allocate_ok hEvEl hEvDims hElNonneg (hDrop.symm ▸ hExtNonneg) (by rw [hDrop]; rfl) hWithClone
 
 /-! #### Section 5c: Loop Entry (`loopCrops` + `emitLoopCrops`) & `makeLoop` Soundness/Completeness -/
 
-/-- Helper: in `CompleteCtx`, evaluate `scopeBoundsAt r b.sym` cleanly under any `env` agreeing
-    with `sanEnv` on scope 0 and binding all ancestor loop vars of `r`. -/
-theorem CompleteCtx.evalScopeBounds_ok_env {ctx : SimCtx} (cctx : CompleteCtx ctx)
+/-- Helper: in `CompleteCtx`, evaluate Stage 3a `curBoundsAt r b.sym` cleanly under any `env`
+    agreeing with `sanEnv` on scope 0 and satisfying `FoldIntEnv ctx.fp r env`. -/
+theorem CompleteCtx.evalCurBounds_ok_env {ctx : SimCtx} (cctx : CompleteCtx ctx)
     {r : LoopRef} {env : Env}
     (hr : r < ctx.spec.loops.size)
     (hAg0 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env v = ctx.sanEnv v)
-    (hAncLV : ∀ a, 1 ≤ a → ctx.spec.loops.Ancestor a r → ∃ v : Int, env (ctx.ap.resolved.loopVar a) = some (.int v))
+    (hFI : FoldIntEnv ctx.fp r env)
     {b : BufferExpr} (hb : b ∈ ctx.spec.buffers) (hnc : b.constant.isNone = true)
-    {box : BoxExpr} (hbox : ctx.ap.scopeBoundsAt r b.sym = some box) :
+    {box : BoxExpr} (hbox : ctx.fp.curBoundsAt r b.sym = some box) :
     ∃ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox := by
   have hv := ctx.ha.resolved_valid
   have hExtOutBufs : ∀ v ∈ ctx.spec.outputs, ∃ ob, ctx.rootEnv.lookupBuf v = some ob := by
@@ -12026,11 +14942,14 @@ theorem CompleteCtx.evalScopeBounds_ok_env {ctx : SimCtx} (cctx : CompleteCtx ct
     rw [loopNest_get?_eq ha1] at hget
     obtain ⟨⟨s, hs, _⟩, _⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hget)
     exact ⟨s, hs⟩
-  have hMono := (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).2.2.2 hSteps
-  have hSub := hMono.1 r hr env hAg0 hAncLV b hb hnc box hbox
+  have hRSub : ∀ b' ∈ ctx.spec.buffers, b'.constant.isNone = true →
+      ∀ bx, getBoxAssoc ctx.ap.rootBounds b'.sym = some bx → BoxDimSub ctx.opEnv.exprFns ctx.sanEnv bx (cctx.reqBox b'.sym) :=
+    (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).1
+  have hMono := slideAndFold_mono_reqBox ctx.ha ctx.hSan hRSub cctx.hReq hSteps cctx.hSlide
+  have hSub := (hMono.1 r hr env hAg0 hFI b hb hnc).2 box hbox
   apply evalPureBox_of_getElem?_ok
   intro d iv hd
-  obtain ⟨box', hbox', hLenBox, _, _⟩ := ctx.ha.scopeBounds_complete r hr b hb
+  obtain ⟨_, box', _, hbox', _, hLenBox, _⟩ := ctx.hf.bounds_complete r hr b hb
   rw [hbox, Option.some.injEq] at hbox'; subst box'
   have hdLt : d < (cctx.reqBox b.sym).length := by
     have h1 := (List.getElem?_eq_some_iff.mp hd).1
@@ -12039,13 +14958,13 @@ theorem CompleteCtx.evalScopeBounds_ok_env {ctx : SimCtx} (cctx : CompleteCtx ct
   obtain ⟨oi, hEv, _⟩ := hSub.2 d iv (cctx.reqBox b.sym)[d] hd (List.getElem?_eq_getElem hdLt)
   exact ⟨oi, hEv⟩
 
-/-- Helper: in `CompleteCtx`, evaluate `sa.loopBounds` cleanly under `parEnv` at `parentOf r`. -/
+/-- Helper: in `CompleteCtx`, evaluate Stage 3a `sfi.loopBounds` cleanly under `parEnv` at `parentOf r`. -/
 theorem CompleteCtx.evalLoopBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
     {r : LoopRef} {parEnv : Env} {parLive : LiveMap} {done : DonePred} {st : RuntimeState}
     (hr1 : 1 ≤ r) (hrLt : r < ctx.spec.loops.size)
-    {sa : ScopeAnalysis} (hFind : ctx.ap.findScope? r = some sa)
+    {sfi : ScopeFoldInfo} (hFind : ctx.fp.findScopeFold? r = some sfi)
     (hInvPar : SimInv ctx (ctx.spec.loops.parentOf r) parEnv parLive done st) :
-    ∃ lo hi, evalPureInterval ctx.opEnv.exprFns parEnv sa.loopBounds = .ok (some lo, some hi) := by
+    ∃ lo hi, evalPureInterval ctx.opEnv.exprFns parEnv sfi.loopBounds = .ok (some lo, some hi) := by
   have hv := ctx.ha.resolved_valid
   have hExtOutBufs : ∀ v ∈ ctx.spec.outputs, ∃ ob, ctx.rootEnv.lookupBuf v = some ob := by
     intro v hvOut
@@ -12059,8 +14978,11 @@ theorem CompleteCtx.evalLoopBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
     rw [loopNest_get?_eq ha1] at hget
     obtain ⟨⟨s, hs, _⟩, _⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hget)
     exact ⟨s, hs⟩
-  have hMono := (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).2.2.2 hSteps
-  exact hMono.2 r hr1 hrLt sa hFind parEnv hInvPar.hAg0 (fun a ha1 haAnc => (hInvPar.hAncLV a ha1 haAnc).1)
+  have hRSub : ∀ b' ∈ ctx.spec.buffers, b'.constant.isNone = true →
+      ∀ bx, getBoxAssoc ctx.ap.rootBounds b'.sym = some bx → BoxDimSub ctx.opEnv.exprFns ctx.sanEnv bx (cctx.reqBox b'.sym) :=
+    (analyze_mono_reqBox hv cctx.hRun ctx.hSan hExtOutBufs cctx.hReq).1
+  have hMono := slideAndFold_mono_reqBox ctx.ha ctx.hSan hRSub cctx.hReq hSteps cctx.hSlide
+  exact hMono.2 r hr1 hrLt sfi hFind parEnv hInvPar.hAg0 hInvPar.foldIntEnv
 
 /-- Helper: evaluate the loop tile interval `[loopVar, loopVar + step - 1]` cleanly. -/
 theorem evalTileInterval_ok {fnEnv : PureExprEnv} {td : TaskId → Bool} {env : Env}
@@ -12167,17 +15089,21 @@ theorem evalPureBox_set_intersect {fnEnv : PureExprEnv} {env : Env}
       exact hc d lo? hi? hd
 
 /-- Intermediate simulation invariant during entry into loop `r ≥ 1` (`par := parentOf r`),
-    after binding `sa.loopVar ↦ iterVal` (with step `stepVal`) and cropping the subset `cropped` of buffers. -/
+    after binding `sa.loopVar ↦ iterVal` (with step `stepVal > 0`) and cropping the subset `cropped` of buffers. -/
 structure EnterLoopInv (ctx : SimCtx) (r : LoopRef) (iterVal stepVal : Int) (parEnv env : Env)
     (parLive live : LiveMap) (done : DonePred) (st : RuntimeState) (cropped : List Var) : Prop where
   hr1 : 1 ≤ r
   hrLt : r < ctx.spec.loops.size
   hInvPar : SimInv ctx (ctx.spec.loops.parentOf r) parEnv parLive done st
   hLCPar : LiveComplete ctx (ctx.spec.loops.parentOf r) parLive
-  hAgR : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer r v →
+  hAgR : ∀ v, OkVarAtFoldScope ctx.fp r v →
     v ≠ ctx.ap.resolved.loopVar r → env v = parEnv v
   hLV : env (ctx.ap.resolved.loopVar r) = some (.int iterVal)
-  hStep : ∀ sa, ctx.ap.findScope? r = some sa → evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal
+  hStep : ∀ sa, ctx.ap.findScope? r = some sa →
+    evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal ∧ 0 < stepVal
+  hLB : ∀ sfi, ctx.fp.findScopeFold? r = some sfi →
+    ∃ lbLo lbHi, evalPureInterval ctx.opEnv.exprFns env sfi.loopBounds = .ok (some lbLo, some lbHi) ∧
+      ∀ mv, sfi.origMinVar? = some mv → env mv = some (.int lbLo)
   hHoist : ∀ p ∈ ctx.ap.hoistedScalars,
     ∃ val : Int, evalPureInt ctx.opEnv.exprFns ctx.sanEnv p.2 = .ok val ∧ env p.1 = some (.int val)
   hExtIn : ∀ (i : Nat) (v : Var) (ib : BufferVal),
@@ -12188,7 +15114,8 @@ structure EnterLoopInv (ctx : SimCtx) (r : LoopRef) (iterVal stepVal : Int) (par
   hLiveSameBase : ∀ v info0 info1, parLive v = some info0 → live v = some info1 →
     info1.allocId = info0.allocId ∧ info1.allocDims = info0.allocDims ∧
     info1.elemSize = info0.elemSize ∧ info1.storage = info0.storage ∧
-    info1.fullBuf = info0.fullBuf
+    info1.fullBuf = info0.fullBuf ∧
+    (∀ c : Coord, info1.curBuf.ContainsCoord c → info0.curBuf.ContainsCoord c)
   hExtOut : ∀ (j : Nat) (v : Var) (ob0 : BufferVal),
     ctx.spec.outputs[j]? = some v → ctx.outBufs[j]? = some ob0 →
     ∃ curOb : BufferVal,
@@ -12200,7 +15127,7 @@ structure EnterLoopInv (ctx : SimCtx) (r : LoopRef) (iterVal stepVal : Int) (par
       NonBroadcast curOb ∧ NonSelfAliased curOb ∧ CoordMapInRange curOb ∧
       (∀ id a, ob0.backing = .alloc id → ctx.st₀.heap.get? id = some a → InjectiveStorage curOb a.dims) ∧
       ((∃ f, ctx.spec.findProducer? v = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-        ∃ box eBox, ctx.ap.scopeBoundsAt (if v ∈ cropped then r else ctx.spec.loops.parentOf r) v = some box ∧
+        ∃ box eBox, ctx.fp.curBoundsAt (if v ∈ cropped then r else ctx.spec.loops.parentOf r) v = some box ∧
           evalPureBox ctx.opEnv.exprFns env box = .ok eBox ∧
           ∀ c : Coord, curOb.ContainsCoord c ↔ MathBuf.CoordInOptBox eBox c)
   hLiveProps : ∀ b info, ctx.spec.findBuffer? b.sym = some b → live b.sym = some info →
@@ -12213,86 +15140,142 @@ structure EnterLoopInv (ctx : SimCtx) (r : LoopRef) (iterVal stepVal : Int) (par
       info.curBuf.backing = .alloc info.allocId ∧
       info.fullBuf.ContainsCoord c ∧
       info.curBuf.toAllocCoord c = info.fullBuf.toAllocCoord c) ∧
-    NonBroadcast info.curBuf ∧ NonSelfAliased info.curBuf ∧ CoordMapInRange info.curBuf ∧
-    InjectiveStorage info.curBuf info.allocDims ∧
+    NonBroadcast info.curBuf ∧
+    info.curBuf.coordMap = CoordMap.identity b.dims.length ∧
+    (∀ (d : Nat) (dv : DimVal), info.curBuf.dims[d]? = some dv →
+      dv.stride = 1 ∧ dv.foldFactor = ((ctx.fp.dimFoldAt b.sym d).map (·.factor)).getD DimVal.unfolded) ∧
+    CoordMapInRange info.curBuf ∧
+    (∀ (d : Nat) (dv : DimVal) (fi : DimFoldInfo),
+      info.curBuf.dims[d]? = some dv →
+      ctx.fp.dimFoldAt b.sym d = some fi →
+      ctx.spec.loops.Ancestor fi.loopRef (if b.sym ∈ cropped then r else ctx.spec.loops.parentOf r) →
+      dv.extent ≤ fi.factor) ∧
     ((∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-      ∃ box eBox, ctx.ap.scopeBoundsAt (if b.sym ∈ cropped then r else ctx.spec.loops.parentOf r) b.sym = some box ∧
+      ∃ box eBox, ctx.fp.curBoundsAt (if b.sym ∈ cropped then r else ctx.spec.loops.parentOf r) b.sym = some box ∧
         evalPureBox ctx.opEnv.exprFns env box = .ok eBox ∧
-        ∀ c : Coord, info.curBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eBox c)
+        (∀ c : Coord, info.curBuf.ContainsCoord c ↔ MathBuf.CoordInOptBox eBox c) ∧
+        DimBoundedByBox info.curBuf eBox)
 
 theorem EnterLoopInv.hAgPar {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int} {parEnv env : Env}
     {parLive live : LiveMap} {done : DonePred} {st : RuntimeState} {cropped : List Var}
     (h : EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st cropped) :
-    ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer (ctx.spec.loops.parentOf r) v →
+    ∀ v, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) v →
       env v = parEnv v := by
-  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   intro v hvPar
-  have hNeLV : v ≠ ctx.ap.resolved.loopVar r := by
-    intro hEq; subst v
-    have hFr := resolved_loopVars_fresh hv h.hr1 h.hrLt
-    rcases hvPar.2.2 with hLow | ⟨anc, ha1, haLt, haAnc, hEqA⟩ | hHigh
-    · omega
-    · have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt h.hr1) h.hrLt
-      have hLe := LoopNest.Ancestor_le hv.tree_wf (Nat.lt_trans hParLt h.hrLt) haAnc
-      have hIdR := congrArg Var.id (hv.loopVar_eq r h.hrLt)
-      have hIdA := congrArg Var.id (hv.loopVar_eq anc haLt)
-      have hIdEq := congrArg Var.id hEqA
-      dsimp only at hIdR hIdA
-      have hLtR : anc < r := Nat.lt_of_le_of_lt hLe hParLt
-      omega
-    · omega
+  have hNeLV : v ≠ ctx.ap.resolved.loopVar r :=
+    loopVar_ne_of_okVarAtFoldScope_par ctx.hf h.hr1 h.hrLt hvPar
   have hParAncR : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) r :=
     LoopNest.Ancestor.step (Nat.ne_of_gt h.hr1) (LoopNest.Ancestor.refl _)
-  exact h.hAgR v (okVarAtScope_mono hParAncR hvPar) hNeLV
+  exact h.hAgR v (okVarAtFoldScope_mono hSpec hParAncR hvPar) hNeLV
 
 theorem EnterLoopInv.hAg0 {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int} {parEnv env : Env}
     {parLive live : LiveMap} {done : DonePred} {st : RuntimeState} {cropped : List Var}
     (h : EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st cropped) :
     ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env v = ctx.sanEnv v := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size :=
     Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt h.hr1) h.hrLt) h.hrLt
   intro v hv0
-  exact (h.hAgPar v (okVarAtScope_mono (LoopNest.Ancestor_zero_of_lt hv.tree_wf hParLt) hv0)).trans (h.hInvPar.hAg0 v hv0)
+  have hvF : OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) v :=
+    okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt) ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0)
+  exact (h.hAgPar v hvF).trans (h.hInvPar.hAg0 v hv0)
 
 theorem EnterLoopInv.hAncLV {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int} {parEnv env : Env}
     {parLive live : LiveMap} {done : DonePred} {st : RuntimeState} {cropped : List Var}
     (h : EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st cropped) :
-    ∀ a, 1 ≤ a → ctx.spec.loops.Ancestor a r →
-      (∃ v : Int, env (ctx.ap.resolved.loopVar a) = some (.int v)) ∧
-      ∀ sa, ctx.ap.findScope? a = some sa → ∃ stp : Int, evalPureInt ctx.opEnv.exprFns env sa.step = .ok stp := by
+    AncLoopEnvOk ctx.spec ctx.fp ctx.opEnv.exprFns r env := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   intro a ha1 haAnc
   by_cases haR : a = r
-  · subst a; exact ⟨⟨iterVal, h.hLV⟩, fun sa hF => ⟨stepVal, h.hStep sa hF⟩⟩
+  · subst a; exact ⟨⟨iterVal, h.hLV⟩, fun sa hF => ⟨stepVal, h.hStep sa hF⟩, fun sfi hF => h.hLB sfi hF⟩
   · have haAncPar := (LoopNest.Ancestor_parentOf_of_ne haR haAnc).2
     have haLt := LoopNest.Ancestor_lt_size hv.tree_wf h.hrLt haAnc
-    obtain ⟨⟨v, hvE⟩, hStp⟩ := h.hInvPar.hAncLV a ha1 haAncPar
-    have hOkA : OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer (ctx.spec.loops.parentOf r) (ctx.ap.resolved.loopVar a) :=
-      okVarAtScope_mono haAncPar (okVarAtScope_loopVar hv ctx.ha.san_wf ctx.ha.san_init ha1 haLt)
-    refine ⟨⟨v, (h.hAgPar _ hOkA).trans hvE⟩, fun sa hFind => ?_⟩
-    obtain ⟨sa', _, hFind', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
-    rw [hFind, Option.some.injEq] at hFind'; subst sa'
-    obtain ⟨stp, hEvStp⟩ := hStp sa hFind
-    have hAg0Par : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → env w = parEnv w :=
-      fun w hw0 => (h.hAg0 w hw0).trans (h.hInvPar.hAg0 w hw0).symm
-    exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe hAg0Par).trans hEvStp⟩
+    obtain ⟨⟨v, hvE⟩, hStp, hSfi⟩ := h.hInvPar.hAncLV a ha1 haAncPar
+    have hOkA : OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) (ctx.ap.resolved.loopVar a) :=
+      Or.inl (hSpec.symm ▸ okVarAtScope_mono haAncPar (okVarAtScope_loopVar hv ctx.ha.san_wf ctx.ha.san_init ha1 haLt))
+    refine ⟨⟨v, (h.hAgPar _ hOkA).trans hvE⟩, fun sa hFind => ?_, fun sfi hFind => ?_⟩
+    · obtain ⟨sa', _, hFind', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete a ha1 haLt
+      rw [hFind, Option.some.injEq] at hFind'; subst sa'
+      obtain ⟨stp, hEvStp, hPos⟩ := hStp sa hFind
+      have hAg0Par : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → env w = parEnv w :=
+        fun w hw0 => (h.hAg0 w hw0).trans (h.hInvPar.hAg0 w hw0).symm
+      exact ⟨stp, (evalPureInt_agreeOn_scope hStSafe hAg0Par).trans hEvStp, hPos⟩
+    · obtain ⟨sfi', _, hFind', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete a ha1 haLt
+      rw [hFind, Option.some.injEq] at hFind'; subst sfi'
+      obtain ⟨lo, hi, hEvLB, hBind⟩ := hSfi sfi hFind
+      have hParA : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf a) (ctx.spec.loops.parentOf r) :=
+        LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt ha1) (LoopNest.Ancestor.refl _)) haAncPar
+      have hAgPA : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf a) w → env w = parEnv w :=
+        fun w hw => h.hAgPar w (okVarAtFoldScope_mono hSpec hParA hw)
+      refine ⟨lo, hi, (evalPureInterval_agreeOn_foldScope hLBSafe hAgPA).trans hEvLB, fun mv hOmv => ?_⟩
+      have hOkMv : OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) mv :=
+        Or.inr ⟨a, sfi, mv, ha1, hSpec.symm ▸ haAncPar, hFind, hOmv, rfl⟩
+      exact (h.hAgPar mv hOkMv).trans (hBind mv hOmv)
 
-/-- Initialize `EnterLoopInv` on entering loop `r ≥ 1` with iteration value `i` and step `step`. -/
+theorem EnterLoopInv.foldIntEnv {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int} {parEnv env : Env}
+    {parLive live : LiveMap} {done : DonePred} {st : RuntimeState} {cropped : List Var}
+    (h : EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st cropped) :
+    FoldIntEnv ctx.fp r env := by
+  have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro v hvA hNotLet
+    have hvA' : v ∈ ctx.spec.args := hSpec ▸ hvA
+    have hNotLet' : v ∉ ctx.spec.lets.map Prod.fst := hSpec ▸ hNotLet
+    obtain ⟨val, hRootV⟩ := buildSpecEnv_args_int hv ctx.hExt.1 ctx.hRootEnv hvA' hNotLet'
+    have hLt := mem_args_le_specMaxVarId hvA'
+    have hBase := hv.baseVarId_eq; have hNext := hv.nextVarId_eq
+    have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le
+    have hNotBuf : v ∉ ctx.spec.buffers.map (·.sym) := by
+      intro hm; obtain ⟨b, hb, hbEq⟩ := List.mem_map.mp hm
+      exact (hv.buffers_disjoint_args_lets b hb).1 (hbEq ▸ hvA')
+    have hOk0 : OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v :=
+      ⟨by unfold LoopNest.size at hNext; omega, hNotBuf, Or.inl (by omega)⟩
+    have hSanEq : ctx.sanEnv v = ctx.rootEnv v :=
+      ctx.hSan.2.2.2.1 v (by dsimp only [SimCtx.ap] at *; unfold LoopNest.size at hNext; omega) (by simp)
+    exact ⟨val, by rw [h.hAg0 v hOk0, hSanEq, hRootV]⟩
+  · intro p hp
+    obtain ⟨rv, _, hSanP, hEvP⟩ := ctx.hSan.2.2.2.2 p hp
+    obtain ⟨n, rfl⟩ := evalPureExpr_isTotalSanReplacement_int (ctx.ha.san_total p hp) hEvP
+    have hBnd := ctx.ha.san_wf.repl_bounds p hp
+    have hNext := hv.nextVarId_eq; have hSanInit := ctx.ha.san_init
+    have hNotBuf : p.1 ∉ ctx.spec.buffers.map (·.sym) := by
+      intro hm; obtain ⟨b, hb, hbEq⟩ := List.mem_map.mp hm
+      have hbLe := (mem_buffers_sym_lt_nextVarId hv hb).2
+      rw [hbEq] at hbLe; omega
+    have hOk0 : OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 p.1 :=
+      okVarAtScope_of_sanitized ctx.ha.san_wf ctx.ha.san_init hBnd.2.1 hNotBuf (Or.inr ⟨p.2, hp⟩)
+    exact ⟨n, by rw [h.hAg0 p.1 hOk0, hSanP]⟩
+  · intro a ha1 haAnc
+    exact (h.hAncLV a ha1 (hSpec ▸ haAnc)).1
+  · intro a sfi mv ha1 haAnc hFind hOmv
+    obtain ⟨lbLo, _, _, hBind⟩ := (h.hAncLV a ha1 (hSpec ▸ haAnc)).2.2 sfi hFind
+    exact ⟨lbLo, hBind mv hOmv⟩
+
+/-- Initialize `EnterLoopInv` on entering loop `r ≥ 1` with iteration value `i` and step `step > 0`. -/
 theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive : LiveMap}
     {done : DonePred} {st : RuntimeState}
     (hr1 : 1 ≤ r) (hrLt : r < ctx.spec.loops.size)
     {sa : ScopeAnalysis} (hFind : ctx.ap.findScope? r = some sa)
     (hInvPar : SimInv ctx (ctx.spec.loops.parentOf r) parEnv parLive done st)
     (hLCPar : LiveComplete ctx (ctx.spec.loops.parentOf r) parLive)
-    (i : Int) {step : Int} (hStepPar : evalPureInt ctx.opEnv.exprFns parEnv sa.step = .ok step) :
+    (i : Int) {step : Int}
+    (hStepPar : evalPureInt ctx.opEnv.exprFns parEnv sa.step = .ok step) (hStepPos : 0 < step)
+    (hLBPar : ∀ sfi, ctx.fp.findScopeFold? r = some sfi →
+      ∃ lbLo lbHi, evalPureInterval ctx.opEnv.exprFns parEnv sfi.loopBounds = .ok (some lbLo, some lbHi) ∧
+        ∀ mv, sfi.origMinVar? = some mv → parEnv mv = some (.int lbLo)) :
     EnterLoopInv ctx r i step parEnv (parEnv.set sa.loopVar (.int i)) parLive parLive done st [] := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   obtain ⟨sa', _, hFind', _, _, hLvEq, hStSafe, _⟩ := ctx.ha.scopes_complete r hr1 hrLt
   rw [hFind, Option.some.injEq] at hFind'; subst sa'
   have hFr := resolved_loopVars_fresh hv hr1 hrLt
   have hSanInit := ctx.ha.san_init
   have hSanLe := ctx.ha.san_wf.init_le
+  have hSanNext := ctx.ha.san_next_le
   have hNotBuf : ∀ b ∈ ctx.spec.buffers, b.sym ≠ sa.loopVar := fun b hb hEq => by
     have hLt := (mem_buffers_sym_lt_nextVarId hv hb).1
     rw [hEq, hLvEq] at hLt; omega
@@ -12304,26 +15287,14 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
     rw [hEq, hLvEq] at hGe; omega
   have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size :=
     Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt) hrLt
-  have hAgPar : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer (ctx.spec.loops.parentOf r) v →
+  have hAgPar : ∀ v, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) v →
       (parEnv.set sa.loopVar (.int i)) v = parEnv v := by
     intro v hvPar
-    have hNe : v ≠ sa.loopVar := by
-      intro hEq; subst v; rw [hLvEq] at hvPar
-      rcases hvPar.2.2 with h1 | ⟨anc, ha1, haLt, haAnc, hEqA⟩ | h3
-      · omega
-      · have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
-        have hLe := LoopNest.Ancestor_le hv.tree_wf hParLt haAnc
-        have hIdR := congrArg Var.id (hv.loopVar_eq r hrLt)
-        have hIdA := congrArg Var.id (hv.loopVar_eq anc haLt)
-        have hIdEq := congrArg Var.id hEqA
-        dsimp only at hIdR hIdA
-        have hLtR : anc < r := Nat.lt_of_le_of_lt hLe hParLtR
-        omega
-      · omega
-    exact Env.set_ne parEnv _ hNe
+    exact Env.set_ne parEnv _ (hLvEq.symm ▸ loopVar_ne_of_okVarAtFoldScope_par ctx.hf hr1 hrLt hvPar)
   have hAg0Eq : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v →
       (parEnv.set sa.loopVar (.int i)) v = parEnv v :=
-    fun v hv0 => hAgPar v (okVarAtScope_mono (LoopNest.Ancestor_zero_of_lt hv.tree_wf hParLt) hv0)
+    fun v hv0 => hAgPar v (okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt)
+      ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0))
   refine
     { hr1 := hr1
       hrLt := hrLt
@@ -12333,7 +15304,16 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
       hLV := by rw [← hLvEq]; simp [Env.set]
       hStep := fun sa'' hF'' => by
         rw [hFind, Option.some.injEq] at hF''; subst sa''
-        exact (evalPureInt_agreeOn_scope hStSafe hAg0Eq).trans hStepPar
+        exact ⟨(evalPureInt_agreeOn_scope hStSafe hAg0Eq).trans hStepPar, hStepPos⟩
+      hLB := fun sfi hSfi => by
+        obtain ⟨sfi', _, hSfi', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete r hr1 hrLt
+        rw [hSfi, Option.some.injEq] at hSfi'; subst sfi'
+        obtain ⟨lbLo, lbHi, hEvLB, hBind⟩ := hLBPar sfi hSfi
+        refine ⟨lbLo, lbHi, (evalPureInterval_agreeOn_foldScope hLBSafe hAgPar).trans hEvLB, fun mv hOmv => ?_⟩
+        have hSfiMem := (findScopeFold?_getElem? ctx.hf hr1 hrLt hSfi).2
+        have hMvGe := (ctx.hf.origMinVars_range sfi hSfiMem mv hOmv).1
+        have hNeMv : mv ≠ sa.loopVar := fun hEq => by dsimp only [SimCtx.ap] at *; rw [hEq, hLvEq] at hMvGe; omega
+        exact (Env.set_ne parEnv _ hNeMv).trans (hBind mv hOmv)
       hHoist := fun p hp => by
         obtain ⟨val, hEv, hP⟩ := hInvPar.hHoist p hp
         exact ⟨val, hEv, (Env.set_ne parEnv _ (hNotHoist p hp)).trans hP⟩
@@ -12344,7 +15324,8 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
       hConst := fun b hb cb hcb => by
         simpa [Env.lookupBuf, Env.set_ne parEnv _ (hNotBuf b hb)] using hInvPar.hConst b hb cb hcb
       hLiveDom := fun _ => rfl
-      hLiveSameBase := fun _ _ _ h1 h2 => by rw [h1, Option.some.injEq] at h2; subst h2; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+      hLiveSameBase := fun _ _ _ h1 h2 => by
+        rw [h1, Option.some.injEq] at h2; subst h2; exact ⟨rfl, rfl, rfl, rfl, rfl, fun _ hc => hc⟩
       hExtOut := ?_
       hLiveProps := ?_ }
   · intro j v ob0 hj hob0
@@ -12356,9 +15337,10 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
     have hAncPar : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) (ctx.ap.resolved.computeAt f.id) :=
       LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)) hAncR
     obtain ⟨parBox, eParBox, hParB, hEvParB, hIff⟩ := hDom ⟨f, hProd, hAncPar⟩
-    obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
+    obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ :=
+      ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
     rw [hboM.2, hParB, Option.some.injEq] at hbox'; subst box'
-    exact ⟨parBox, eParBox, hParB, (evalPureBox_agreeOn_scope hSafe hAgPar).trans hEvParB, hIff⟩
+    exact ⟨parBox, eParBox, hParB, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEvParB, hIff⟩
   · intro b info hfb hLv
     have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
     have hLP := hInvPar.hLiveProps b info hfb hLv
@@ -12387,15 +15369,19 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
           hLP.2.2.2.2.2.2.2.2.2.2.2.2.1 nB uB hfnB huB,
       hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
       hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
-      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
-      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, fun ⟨f, hProd, hAncR⟩ => ?_⟩
+      hLP.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+      fun d dv fi hdv hDF hAncPar => hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF hAncPar,
+      fun ⟨f, hProd, hAncR⟩ => ?_⟩
     have hAncPar : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) (ctx.ap.resolved.computeAt f.id) :=
       LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)) hAncR
-    obtain ⟨parBox, eParBox, hParB, hEvParB, hIff⟩ :=
+    obtain ⟨parBox, eParBox, hParB, hEvParB, hIff, hDim⟩ :=
       hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨f, hProd, hAncPar⟩
-    obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
+    obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ :=
+      ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
     rw [hParB, Option.some.injEq] at hbox'; subst box'
-    exact ⟨parBox, eParBox, hParB, (evalPureBox_agreeOn_scope hSafe hAgPar).trans hEvParB, hIff⟩
+    exact ⟨parBox, eParBox, hParB, (evalPureBox_agreeOn_foldScope hSafe hAgPar).trans hEvParB, hIff, hDim⟩
 
 /-- Helper: for any internal buffer `b` stored at an ancestor of `parentOf r` (`r ≥ 1`) and
     produced at/inside `r`, `inputSymForUse ctx.ap b.sym ≠ b.sym`. -/
@@ -12440,6 +15426,7 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
       EnterLoopInv ctx r i step parEnv (env.set buf (.buf (srcBuf.cropDim dim i (i + step - 1))))
         parLive live' done st (buf :: cropped) := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   obtain ⟨f, b, hProd, hfb, hDimLt, hAncR, hStPar, _⟩ :=
     (hv.loopCrops_valid r h.hr1 h.hrLt).2.2 buf dim hCropMem
   have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
@@ -12447,11 +15434,12 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
     Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt h.hr1) h.hrLt) h.hrLt
   obtain ⟨sa', _, hFind', _, _, hLvEq, hStSafe, _⟩ := ctx.ha.scopes_complete r h.hr1 h.hrLt
   rw [hFind, Option.some.injEq] at hFind'; subst sa'
+  obtain ⟨sfi, sa'', hSfi, hSa'', _⟩ := ctx.hf.scopeFolds_complete r h.hr1 h.hrLt
+  rw [hFind, Option.some.injEq] at hSa''; subst sa''
   have hLV : env sa.loopVar = some (.int i) := hLvEq.symm ▸ h.hLV
-  have hStep : evalPureInt ctx.opEnv.exprFns env sa.step = .ok step := h.hStep sa hFind
-  have hNotOk : ∀ a, ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → v ≠ buf := by
-    intro a v hvOk hEq; subst v
-    exact hvOk.2.1 (List.mem_map.mpr ⟨b, hbM.1, hbM.2⟩)
+  obtain ⟨hStep, hStepPos⟩ := h.hStep sa hFind
+  have hNotOk : ∀ a, a < ctx.spec.loops.size → ∀ v, OkVarAtFoldScope ctx.fp a v → v ≠ buf :=
+    fun a ha v hvOk => hbM.2 ▸ buf_ne_of_okVarAtFoldScope ctx.hf ha hbM.1 hvOk
   have hNotLV : ctx.ap.resolved.loopVar r ≠ buf := fun hEq => by
     have hFr := resolved_loopVars_fresh hv h.hr1 h.hrLt
     have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).1
@@ -12466,6 +15454,11 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
     have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
     have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le
     rw [hbM.2, ← hEq] at hLt; omega
+  have hNotOMV : ∀ sfi0 ∈ ctx.fp.scopeFolds, ∀ mv, sfi0.origMinVar? = some mv → mv ≠ buf := fun sfi0 hs mv hm hEq => by
+    have hGe := (ctx.hf.origMinVars_range sfi0 hs mv hm).1
+    have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
+    have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+    dsimp only [SimCtx.ap] at *; rw [hbM.2, ← hEq] at hLt; omega
   have hNotIn : buf ∉ ctx.spec.inputs := fun hin => by
     obtain ⟨_, _, _, hNoP⟩ := hv.inputs_valid buf hin
     obtain ⟨hfM, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
@@ -12474,24 +15467,28 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
     cases hcb : b.constant with | none => rfl | some _ =>
     obtain ⟨hfM, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
     exact absurd (hoEq.trans hbM.2.symm) ((hv.buffers_disjoint_args_lets b hbM.1).2.2 (by simp [hcb]) f hfM o ho)
-  -- Helper: evaluate `curBox` at `r` from `parBox` at `par` for `buf`.
+  -- Helper: evaluate Stage 3a `curBox` at `r` from `parCur` at `par` for `buf`.
   have hCurBoxProps : ∀ parBox eParBox,
-      ctx.ap.scopeBoundsAt (ctx.spec.loops.parentOf r) buf = some parBox →
+      ctx.fp.curBoundsAt (ctx.spec.loops.parentOf r) buf = some parBox →
       evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox →
-      ∃ curBox eCurBox, ctx.ap.scopeBoundsAt r buf = some curBox ∧
+      ∃ curBox pLo pHi, ctx.fp.curBoundsAt r buf = some curBox ∧
+        eParBox[dim]? = some (some pLo, some pHi) ∧
+        let eCurBox := eParBox.set dim (some (max pLo i), some (min pHi (i + step - 1)))
         evalPureBox ctx.opEnv.exprFns env curBox = .ok eCurBox ∧
         ∀ c : Coord, MathBuf.CoordInOptBox eCurBox c ↔
           MathBuf.CoordInOptBox eParBox c ∧ i ≤ c.getD dim 0 ∧ c.getD dim 0 ≤ i + step - 1 := by
     intro parBox eParBox hParB hEvParB
-    obtain ⟨curBox, hCurB, _, _, _⟩ := ctx.ha.scopeBounds_complete r h.hrLt b hbM.1
-    obtain ⟨parBox', hParB', _, _, hParBnd⟩ := ctx.ha.scopeBounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
+    obtain ⟨rawBox, curBox, hRawB, hCurB, _, _, _, _, _⟩ := ctx.hf.bounds_complete r h.hrLt b hbM.1
+    obtain ⟨parRaw, parBox', hParRaw, hParB', _, _, _, _, hParBnd⟩ :=
+      ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt b hbM.1
     rw [hbM.2, hParB, Option.some.injEq] at hParB'; subst parBox'
-    obtain ⟨_, hTiled, _, _, _⟩ :=
-      ctx.ha.scopeBounds_rel_parent r h.hr1 h.hrLt sa hFind b hbM.1 parBox curBox (hbM.2.symm ▸ hParB) hCurB
-    obtain ⟨piv, hpiv, hCurEq⟩ := hTiled dim (hbM.2.symm ▸ hCropMem)
+    obtain ⟨_, hTiled, _⟩ :=
+      ctx.hf.bounds_rel_parent r h.hr1 h.hrLt sa sfi hFind hSfi b hbM.1 parRaw parBox rawBox curBox
+        hParRaw (hbM.2.symm ▸ hParB) hRawB hCurB
+    obtain ⟨_, piv, _, hpiv, _, hCurEq⟩ := hTiled dim (hbM.2.symm ▸ hCropMem)
     obtain ⟨hLenE, hMapE⟩ := evalPureBox_getElem?_ok hEvParB
     obtain ⟨oiP, hGetE, hEvPiv⟩ := hMapE dim piv hpiv
-    have hPivBnd := List.all_eq_true.mp (hParBnd (hbM.2.symm ▸ hNotIn)) piv (List.mem_of_getElem? hpiv)
+    have hPivBnd := List.all_eq_true.mp (hParBnd (hbM.2.symm ▸ hNotIn)).2 piv (List.mem_of_getElem? hpiv)
     simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hPivBnd
     obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hPivBnd
     have ⟨pLo, pHi, hOiEq⟩ : ∃ pLo pHi, oiP = (some pLo, some pHi) := by
@@ -12508,7 +15505,7 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
              fun e he => by simp [tile] at he; subst he; exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStP.1], by simp [Expr.sub, Expr.add, exprHasNoBufField, hStP.2.1], fun _ _ => trivial⟩⟩
     have hEvTile := (evalTileInterval_ok (td := fun _ => true) (st := st) hStSafe.1 hLV hStep).2
     obtain ⟨hEvCur, hIffCur⟩ := evalPureBox_set_intersect hEvParB hpiv hGetE hTileSafe hEvTile
-    exact ⟨curBox, _, hbM.2 ▸ hCurB, hCurEq.symm ▸ hEvCur, hIffCur⟩
+    exact ⟨curBox, pLo, pHi, hbM.2 ▸ hCurB, hGetE, hCurEq.symm ▸ hEvCur, hIffCur⟩
   -- Split on whether `buf` is an external output or an internal buffer!
   by_cases hExtO : buf ∈ ctx.spec.outputs
   · obtain ⟨j0, hj0, hgj0⟩ := List.getElem_of_mem hExtO
@@ -12521,19 +15518,28 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
       omega
     have hStr0 : curOb0.dims[dim].stride ≠ 0 := hNb0 _ (List.getElem_mem hDimLtOb)
     set env1 := env.set buf (.buf (curOb0.cropDim dim i (i + step - 1)))
-    have hAg1 : ∀ a v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → env1 v = env v :=
-      fun a v hvOk => Env.set_ne env _ (hNotOk a v hvOk)
+    have hAg1 : ∀ a, a < ctx.spec.loops.size → ∀ v, OkVarAtFoldScope ctx.fp a v → env1 v = env v :=
+      fun a ha v hvOk => Env.set_ne env _ (hNotOk a ha v hvOk)
+    have hAg0_1 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env1 v = env v :=
+      fun v hv0 => hAg1 0 (Nat.zero_lt_of_lt h.hrLt) v ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0)
     refine ⟨curOb0, live, hLk0, ?_⟩
     refine
       { hr1 := h.hr1
         hrLt := h.hrLt
         hInvPar := h.hInvPar
         hLCPar := h.hLCPar
-        hAgR := fun v hvOk hne => (hAg1 r v hvOk).trans (h.hAgR v hvOk hne)
+        hAgR := fun v hvOk hne => (hAg1 r h.hrLt v hvOk).trans (h.hAgR v hvOk hne)
         hLV := (Env.set_ne env _ hNotLV).trans h.hLV
         hStep := fun sa'' hF'' => by
           rw [hFind, Option.some.injEq] at hF''; subst sa''
-          exact (evalPureInt_agreeOn_scope hStSafe (hAg1 0)).trans hStep
+          exact ⟨(evalPureInt_agreeOn_scope hStSafe hAg0_1).trans hStep, hStepPos⟩
+        hLB := fun sfi'' hF'' => by
+          obtain ⟨sfi', _, hF', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete r h.hr1 h.hrLt
+          rw [hF'', Option.some.injEq] at hF'; subst sfi'
+          obtain ⟨lbLo, lbHi, hEvLB, hBind⟩ := h.hLB sfi'' hF''
+          have hSfiMem := (findScopeFold?_getElem? ctx.hf h.hr1 h.hrLt hF'').2
+          exact ⟨lbLo, lbHi, (evalPureInterval_agreeOn_foldScope hLBSafe (hAg1 _ hParLt)).trans hEvLB,
+            fun mv hOmv => (Env.set_ne env _ (hNotOMV sfi'' hSfiMem mv hOmv)).trans (hBind mv hOmv)⟩
         hHoist := fun p hp => by
           obtain ⟨val, hEv, hP⟩ := h.hHoist p hp
           exact ⟨val, hEv, (Env.set_ne env _ (hNotHoist p hp)).trans hP⟩
@@ -12582,10 +15588,10 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
         · have hDom0' := hDom0 hEx
           simp only [hNotCropped, ↓reduceIte] at hDom0'
           obtain ⟨parBox, eParBox, hParB, hEvParB, hIffPar⟩ := hDom0'
-          obtain ⟨curBox, eCurBox, hCurB, hEvCurB, hIffCur⟩ := hCurBoxProps parBox eParBox hParB hEvParB
-          obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r h.hrLt b hbM.1
+          obtain ⟨curBox, pLo, pHi, hCurB, _, hEvCurB, hIffCur⟩ := hCurBoxProps parBox eParBox hParB hEvParB
+          obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete r h.hrLt b hbM.1
           rw [hbM.2, hCurB, Option.some.injEq] at hbox'; subst box'
-          refine ⟨curBox, eCurBox, by simp [hCurB], (evalPureBox_agreeOn_scope hSafe (hAg1 r)).trans hEvCurB, fun c => ?_⟩
+          refine ⟨curBox, _, by simp [hCurB], (evalPureBox_agreeOn_foldScope hSafe (hAg1 r h.hrLt)).trans hEvCurB, fun c => ?_⟩
           rw [cropDim_containsCoord_iff hDimLtOb hStr0 i (i + step - 1) c, hIffPar c, hIffCur c]
       · obtain ⟨curOb, hLk, hRk, hBkC, hContP, hNb, hNsa, hCM, hInj, hDom⟩ := h.hExtOut j v ob0 hj hob0
         obtain ⟨bo, hfbo, _⟩ := hv.outputs_valid v (List.mem_of_getElem? hj)
@@ -12596,10 +15602,10 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
         have hMemIff : (v ∈ buf :: cropped) ↔ (v ∈ cropped) := by simp [hvB]
         have hScopeLt : (if v ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
           split <;> [exact h.hrLt; exact hParLt]
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt bo hboM.1
+        obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt bo hboM.1
         rw [hboM.2, hBox, Option.some.injEq] at hbox'; subst box'
         refine ⟨box, eBox, by simpa [hMemIff] using hBox,
-          (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+          (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff⟩
     · intro b' info hfb' hLv
       have hb'M := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb'
       have hne : b'.sym ≠ buf := by
@@ -12628,19 +15634,21 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
             | some uB =>
               have hnBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
               simpa [huB, env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hOld
+      have hMemIff : (b'.sym ∈ buf :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hne]
       refine ⟨by simpa [env1, Env.lookupBuf, Env.set_ne env _ hne] using hLP.1, hLkIn1,
         fun nB uB hfnB huB => by
           have hnBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
           simpa [env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hLP.2.2.1 nB uB hfnB huB,
         hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1, hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1,
-        hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_⟩
-      obtain ⟨box, eBox, hBox, hEvBox, hIff⟩ := hLP.2.2.2.2.2.2.2.2.2.2 hEx
-      have hMemIff : (b'.sym ∈ buf :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hne]
+        hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1,
+        fun d dv fi hdv hDF hAnc => hLP.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa only [hMemIff] using hAnc),
+        fun hEx => ?_⟩
+      obtain ⟨box, eBox, hBox, hEvBox, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2 hEx
       have hScopeLt : (if b'.sym ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
         split <;> [exact h.hrLt; exact hParLt]
-      obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt b' hb'M.1
+      obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt b' hb'M.1
       rw [hBox, Option.some.injEq] at hbox'; subst box'
-      exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+      exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff, hDim⟩
   · -- Internal buffer case (`buf ∉ ctx.spec.outputs`).
     have hInt : IsInternalBuf ctx.spec b :=
       ⟨hbM.1, hbM.2.symm ▸ hNotIn, hbM.2.symm ▸ hExtO, hNotConst, by simp [hbM.2, hProd]⟩
@@ -12660,19 +15668,131 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
       set info1 : LiveBufInfo := { info0 with curBuf := newCur }
       set env1 := env.set buf (.buf newCur)
       set live1 : LiveMap := fun v => if v == buf then some info1 else live v
-      have hAg1 : ∀ a v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → env1 v = env v :=
-        fun a v hvOk => Env.set_ne env _ (hNotOk a v hvOk)
+      have hAg1 : ∀ a, a < ctx.spec.loops.size → ∀ v, OkVarAtFoldScope ctx.fp a v → env1 v = env v :=
+        fun a ha v hvOk => Env.set_ne env _ (hNotOk a ha v hvOk)
+      have hAg0_1 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env1 v = env v :=
+        fun v hv0 => hAg1 0 (Nat.zero_lt_of_lt h.hrLt) v ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0)
+      -- Extract `curBox, eCurBox`, `DimBoundedByBox newCur eCurBox`, and per-dim props for `newCur`!
+      have hDom0 := hLP0.2.2.2.2.2.2.2.2.2.2.2 ⟨f, hbM.2.symm ▸ hProd, hAncR⟩
+      simp only [hbM.2, hNotCropped, ↓reduceIte] at hDom0
+      obtain ⟨parBox, eParBox, hParB, hEvParB, hIffPar, hDimPar⟩ := hDom0
+      obtain ⟨curBox, pLo, pHi, hCurB, hGetEPar, hEvCurB, hIffCur⟩ := hCurBoxProps parBox eParBox hParB hEvParB
+      set eCurBox := eParBox.set dim (some (max pLo i), some (min pHi (i + step - 1)))
+      have hNewCurProps : ∀ (d' : Nat) (dv' : DimVal), newCur.dims[d']? = some dv' →
+          dv'.stride = 1 ∧ dv'.foldFactor = ((ctx.fp.dimFoldAt b.sym d').map (·.factor)).getD DimVal.unfolded := by
+        intro d' dv' hdv'
+        have hd'Lt : d' < info0.curBuf.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hdv').1
+          have h2 : newCur.dims.length = info0.curBuf.dims.length := BufferVal.cropDim_rank ..
+          omega
+        obtain ⟨hS, hF, _, _⟩ := cropDim_dim_props info0.curBuf dim i (i + step - 1) d'
+        have hOld := hLP0.2.2.2.2.2.2.2.2.1 d' info0.curBuf.dims[d'] (List.getElem?_eq_getElem hd'Lt)
+        rw [hdv', List.getElem?_eq_getElem hd'Lt, Option.map_some, Option.map_some, Option.some.injEq] at hS hF
+        exact ⟨hS.trans hOld.1, hF.trans hOld.2⟩
+      have hDimNew : DimBoundedByBox newCur eCurBox := by
+        intro d' dv' lo? hi? hdv' hoi
+        have hd'Lt : d' < info0.curBuf.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hdv').1
+          have h2 : newCur.dims.length = info0.curBuf.dims.length := BufferVal.cropDim_rank ..
+          omega
+        obtain ⟨_, _, hMono, hAtDim⟩ := cropDim_dim_props info0.curBuf dim i (i + step - 1) d'
+        obtain ⟨hMinLe, hMaxLe, _⟩ := hMono info0.curBuf.dims[d'] dv' (List.getElem?_eq_getElem hd'Lt) hdv'
+        by_cases hEqD : d' = dim
+        · subst d'
+          have hdimE : dim < eParBox.length := (List.getElem?_eq_some_iff.mp hGetEPar).1
+          rw [show eCurBox[dim]? = some (some (max pLo i), some (min pHi (i + step - 1))) from
+            List.getElem?_set_self hdimE, Option.some.injEq, Prod.mk.injEq] at hoi
+          rcases hoi with ⟨rfl, rfl⟩
+          obtain ⟨hPLo, hPHi⟩ := hDimPar dim info0.curBuf.dims[dim] (some pLo) (some pHi)
+            (List.getElem?_eq_getElem hd'Lt) hGetEPar
+          obtain ⟨hILo, hIHi⟩ := hAtDim rfl dv' hdv'
+          exact ⟨fun lo hlo => by simp at hlo; subst hlo; have := hPLo pLo rfl; omega,
+                 fun hi hhi => by simp at hhi; subst hhi; have := hPHi pHi rfl; omega⟩
+        · have hGetPar : eParBox[d']? = some (lo?, hi?) := by
+            simpa [eCurBox, List.getElem?_set_ne (Ne.symm hEqD)] using hoi
+          obtain ⟨hPLo, hPHi⟩ := hDimPar d' info0.curBuf.dims[d'] lo? hi? (List.getElem?_eq_getElem hd'Lt) hGetPar
+          exact ⟨fun lo hlo => Int.le_trans (hPLo lo hlo) hMinLe,
+                 fun hi hhi => Int.le_trans hMaxLe (hPHi hi hhi)⟩
+      -- Slot 11 (`dv'.extent ≤ fi.factor`) for `newCur` at `r`!
+      have hSlot11New : ∀ (d' : Nat) (dv' : DimVal) (fi : DimFoldInfo),
+          newCur.dims[d']? = some dv' → ctx.fp.dimFoldAt b.sym d' = some fi →
+          ctx.spec.loops.Ancestor fi.loopRef r → dv'.extent ≤ fi.factor := by
+        intro d' dv' fi hdv' hDF hAncFi
+        have hd'Lt : d' < info0.curBuf.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hdv').1
+          have h2 : newCur.dims.length = info0.curBuf.dims.length := BufferVal.cropDim_rank ..
+          omega
+        by_cases hFiR : fi.loopRef = r
+        · obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, hSlV⟩ := ctx.hf.bufFolds_valid b hbM.1
+          have hGetFi : bf.foldFactors[d']? = some (some fi) := by
+            unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+            cases h0 : bf.foldFactors[d']? with
+            | none => simp [h0] at hDF
+            | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+          have hFV := hFoldsV d' fi hGetFi
+          -- `b` cannot be slid at any ancestor of `r` since `b` is in `loopCrops r` and `Ancestor r si.loopRef`!
+          have hNotSlidAnc : ∀ si, ctx.fp.slideInfoOf b.sym = some si → ¬ ctx.spec.loops.Ancestor si.loopRef r := by
+            intro si hSl hAncSi
+            have hBfSl : bf.slideInfo? = some si := by
+              unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+            have hRAncSi : ctx.spec.loops.Ancestor r si.loopRef := hFiR ▸ hFV.2.2.2.2.2.1 si hBfSl
+            have hSlInfo := hSlV si hBfSl
+            have hSiEqR : si.loopRef = r :=
+              Nat.le_antisymm (LoopNest.Ancestor_le hv.tree_wf h.hrLt hAncSi)
+                (LoopNest.Ancestor_le hv.tree_wf hSlInfo.2.1 hRAncSi)
+            exact hSlInfo.2.2.2.2.2.1 dim (hSiEqR ▸ hbM.2.symm ▸ hCropMem)
+          have hRawEqCur : ctx.fp.rawBoundsAt r b.sym = some curBox := by
+            rw [← fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc ctx.hf h.hrLt hbM.1 hNotSlidAnc]
+            exact hbM.2.symm ▸ hCurB
+          obtain ⟨_, curBox', _, hCurB', _, hCurLen, _, _, hCurBnd⟩ := ctx.hf.bounds_complete r h.hrLt b hbM.1
+          rw [hbM.2, hCurB, Option.some.injEq] at hCurB'; subst curBox'
+          obtain ⟨hLenEC, hMapEC⟩ := evalPureBox_getElem?_ok hEvCurB
+          have hd'B : d' < curBox.length := by
+            have hRkEq : info0.curBuf.dims.length = info0.curBuf.rank := rfl
+            have := hLP0.2.2.2.1; omega
+          obtain ⟨oiC, hGetEC, hEvD'⟩ := hMapEC d' curBox[d'] (List.getElem?_eq_getElem hd'B)
+          have hIvB := List.all_eq_true.mp (hCurBnd (hbM.2.symm ▸ hNotIn)).2 curBox[d'] (List.getElem_mem hd'B)
+          simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hIvB
+          obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hIvB
+          have ⟨cLo, cHi, hOiEq⟩ : ∃ cLo cHi, oiC = (some cLo, some cHi) := by
+            unfold evalPureInterval at hEvD'; rw [hL, hH] at hEvD'
+            cases h1 : evalPureInt ctx.opEnv.exprFns env eL with | error _ => simp [h1, Except.map, bind, Except.bind] at hEvD' | ok lo =>
+            cases h2 : evalPureInt ctx.opEnv.exprFns env eH with | error _ => simp [h1, h2, Except.map, bind, Except.bind] at hEvD' | ok hi =>
+            simp only [h1, h2, Except.map, bind, Except.bind, Except.ok.injEq] at hEvD'
+            exact ⟨lo, hi, hEvD'.symm⟩
+          subst oiC
+          have hExtLe := hFV.2.2.2.2.2.2 curBox (hFiR ▸ hRawEqCur)
+            ctx.opEnv.exprFns env eCurBox (hFiR ▸ h.foldIntEnv)
+            (fun sa0 _ hSa0 => ⟨step, (h.hStep sa0 (hFiR ▸ hSa0)).1⟩)
+            hEvCurB cLo cHi hGetEC
+          obtain ⟨hLoLe, hHiLe⟩ := hDimNew d' dv' (some cLo) (some cHi) hdv' hGetEC
+          have h1 := hLoLe cLo rfl; have h2 := hHiLe cHi rfl
+          have hPos := hFV.1
+          unfold DimVal.extent; split <;> omega
+        · have hAncPar := (LoopNest.Ancestor_parentOf_of_ne hFiR hAncFi).2
+          have hExtLe := (cropDim_dim_props info0.curBuf dim i (i + step - 1) d').2.2.1
+            info0.curBuf.dims[d'] dv' (List.getElem?_eq_getElem hd'Lt) hdv' |>.2.2
+          have hOld := hLP0.2.2.2.2.2.2.2.2.2.2.1 d' info0.curBuf.dims[d'] fi
+            (List.getElem?_eq_getElem hd'Lt) hDF (by simp [hbM.2, hNotCropped, hAncPar])
+          omega
       refine ⟨info0.curBuf, live1, hbM.2 ▸ hLP0.1, ?_⟩
       refine
         { hr1 := h.hr1
           hrLt := h.hrLt
           hInvPar := h.hInvPar
           hLCPar := h.hLCPar
-          hAgR := fun v hvOk hne => (hAg1 r v hvOk).trans (h.hAgR v hvOk hne)
+          hAgR := fun v hvOk hne => (hAg1 r h.hrLt v hvOk).trans (h.hAgR v hvOk hne)
           hLV := (Env.set_ne env _ hNotLV).trans h.hLV
           hStep := fun sa'' hF'' => by
             rw [hFind, Option.some.injEq] at hF''; subst sa''
-            exact (evalPureInt_agreeOn_scope hStSafe (hAg1 0)).trans hStep
+            exact ⟨(evalPureInt_agreeOn_scope hStSafe hAg0_1).trans hStep, hStepPos⟩
+          hLB := fun sfi'' hF'' => by
+            obtain ⟨sfi', _, hF', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete r h.hr1 h.hrLt
+            rw [hF'', Option.some.injEq] at hF'; subst sfi'
+            obtain ⟨lbLo, lbHi, hEvLB, hBind⟩ := h.hLB sfi'' hF''
+            have hSfiMem := (findScopeFold?_getElem? ctx.hf h.hr1 h.hrLt hF'').2
+            exact ⟨lbLo, lbHi, (evalPureInterval_agreeOn_foldScope hLBSafe (hAg1 _ hParLt)).trans hEvLB,
+              fun mv hOmv => (Env.set_ne env _ (hNotOMV sfi'' hSfiMem mv hOmv)).trans (hBind mv hOmv)⟩
           hHoist := fun p hp => by
             obtain ⟨val, hEv, hP⟩ := h.hHoist p hp
             exact ⟨val, hEv, (Env.set_ne env _ (hNotHoist p hp)).trans hP⟩
@@ -12693,7 +15813,8 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
             dsimp only [live1] at hlb
             by_cases hvb : v = buf
             · subst v; simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlb; subst ib'
-              exact h.hLiveSameBase buf ia info0 hpa (hbM.2 ▸ hLv0)
+              obtain ⟨p1, p2, p3, p4, p5, p6⟩ := h.hLiveSameBase buf ia info0 hpa (hbM.2 ▸ hLv0)
+              exact ⟨p1, p2, p3, p4, p5, fun c hc => p6 c ((cropDim_containsCoord_iff hDimLtCur hStr0 i (i + step - 1) c).mp hc).1⟩
             · simp only [beq_false_of_ne hvb, Bool.false_eq_true, ↓reduceIte] at hlb
               exact h.hLiveSameBase v ia ib' hpa hlb
           hExtOut := ?_
@@ -12709,9 +15830,9 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
         have hMemIff : (v ∈ buf :: cropped) ↔ (v ∈ cropped) := by simp [hvB]
         have hScopeLt : (if v ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
           split <;> [exact h.hrLt; exact hParLt]
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt bo hboM.1
+        obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt bo hboM.1
         rw [hboM.2, hBox, Option.some.injEq] at hbox'; subst box'
-        exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+        exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff⟩
       · intro b' info hfb' hLv1
         have hb'M := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb'
         dsimp only [live1] at hLv1
@@ -12726,10 +15847,11 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
               simpa [env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hLP0.2.2.1 nB uB hfnB huB,
             (BufferVal.cropDim_rank ..).trans hLP0.2.2.2.1, ?_, ?_,
             cropDim_nonBroadcast hLP0.2.2.2.2.2.2.1 dim i (i + step - 1),
-            cropDim_nonSelfAliased hLP0.2.2.2.2.2.2.2.1 dim i (i + step - 1),
-            coordMapInRange_cropDim hLP0.2.2.2.2.2.2.2.2.1 dim i (i + step - 1),
-            injectiveStorage_cropDim hLP0.2.2.2.2.2.2.2.2.2.1 hLP0.2.2.2.2.2.2.1 dim i (i + step - 1),
-            fun hEx => ?_⟩
+            (BufferVal.cropDim_coordMap ..).trans hLP0.2.2.2.2.2.2.2.1,
+            hNewCurProps,
+            coordMapInRange_cropDim hLP0.2.2.2.2.2.2.2.2.2.1 dim i (i + step - 1),
+            fun d' dv' fi hdv' hDF hAnc => hSlot11New d' dv' fi hdv' hDF (by simpa [hbM.2] using hAnc),
+            fun _ => ?_⟩
           · rcases cropDim_backing_cases info0.curBuf dim i (i + step - 1) with h1 | h2
             · rw [h1]; exact hLP0.2.2.2.2.1
             · exact Or.inr h2
@@ -12738,13 +15860,10 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
             obtain ⟨hBkE, hcF, hMapE⟩ := hLP0.2.2.2.2.2.1 c hOrig
             have hBkC := cropDim_backing_eq_of_contains hDimLtCur hStr0 i (i + step - 1) hc
             exact ⟨hBkC.trans hBkE, hcF, by unfold BufferVal.toAllocCoord; rw [BufferVal.cropDim_coordMap]; exact hMapE⟩
-          · have hDom0 := hLP0.2.2.2.2.2.2.2.2.2.2 hEx
-            simp only [hbM.2, hNotCropped, ↓reduceIte] at hDom0
-            obtain ⟨parBox, eParBox, hParB, hEvParB, hIffPar⟩ := hDom0
-            obtain ⟨curBox, eCurBox, hCurB, hEvCurB, hIffCur⟩ := hCurBoxProps parBox eParBox hParB hEvParB
-            obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete r h.hrLt b hbM.1
+          · obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete r h.hrLt b hbM.1
             rw [hbM.2, hCurB, Option.some.injEq] at hbox'; subst box'
-            refine ⟨curBox, eCurBox, by simp [hbM.2, hCurB], (evalPureBox_agreeOn_scope hSafe (hAg1 r)).trans hEvCurB, fun c => ?_⟩
+            refine ⟨curBox, eCurBox, by simp [hbM.2, hCurB],
+              (evalPureBox_agreeOn_foldScope hSafe (hAg1 r h.hrLt)).trans hEvCurB, fun c => ?_, hDimNew⟩
             rw [cropDim_containsCoord_iff hDimLtCur hStr0 i (i + step - 1) c, hIffPar c, hIffCur c]
         · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hLv1
           have hLP := h.hLiveProps b' info hfb' hLv1
@@ -12764,19 +15883,21 @@ theorem EnterLoopInv.cropDimStep {ctx : SimCtx} {r : LoopRef} {i step : Int} {pa
                 | some uB =>
                   have hnBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
                   simpa [huB, env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hOld
+          have hMemIff : (b'.sym ∈ buf :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hEq]
           refine ⟨by simpa [env1, Env.lookupBuf, Env.set_ne env _ hEq] using hLP.1, hLkIn1,
             fun nB uB hfnB huB => by
               have hnBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
               simpa [env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hLP.2.2.1 nB uB hfnB huB,
             hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1, hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1,
-            hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_⟩
-          obtain ⟨box, eBox, hBox, hEvBox, hIff⟩ := hLP.2.2.2.2.2.2.2.2.2.2 hEx
-          have hMemIff : (b'.sym ∈ buf :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hEq]
+            hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1,
+            fun d dv fi hdv hDF hAnc => hLP.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa only [hMemIff] using hAnc),
+            fun hEx => ?_⟩
+          obtain ⟨box, eBox, hBox, hEvBox, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2 hEx
           have hScopeLt : (if b'.sym ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
             split <;> [exact h.hrLt; exact hParLt]
-          obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt b' hb'M.1
+          obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt b' hb'M.1
           rw [hBox, Option.some.injEq] at hbox'; subst box'
-          exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+          exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff, hDim⟩
 
 /-- Helper: advance `EnterLoopInv` across one `.cropBuffer n.sym n.sym curBox` step for `n ∈ loopCropNodes ap r`. -/
 theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int} {parEnv env : Env}
@@ -12786,13 +15907,14 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
     {n : BufferNode} (hn : n ∈ loopCropNodes ctx.ap r)
     (hNotCropped : n.sym ∉ cropped)
     {curBox : BoxExpr} {eCurBox : List (Option Int × Option Int)}
-    (hCurB : ctx.ap.scopeBoundsAt r n.sym = some curBox)
+    (hCurB : ctx.fp.curBoundsAt r n.sym = some curBox)
     (hEvCurB : evalPureBox ctx.opEnv.exprFns env curBox = .ok eCurBox) :
     ∃ (srcBuf : BufferVal) (live' : LiveMap),
       env.lookupBuf n.sym = some srcBuf ∧
       EnterLoopInv ctx r iterVal stepVal parEnv (env.set n.sym (.buf (srcBuf.cropBuffer eCurBox)))
         parLive live' done st (n.sym :: cropped) := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   simp only [loopCropNodes, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true'] at hn
   obtain ⟨hnMem, ⟨⟨⟨⟨⟨hni, hno⟩, hnc⟩, _⟩, hStParB⟩, hProdAncB⟩⟩ := hn
   obtain ⟨hbMem, hbSym, hfn⟩ := mem_nodes_spec_buf ctx.ha hnMem
@@ -12826,8 +15948,13 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
     | some info0 =>
       have hLP0 := h.hLiveProps n.expr info0 ((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨hbMem, rfl⟩) hLv0
       have hInSymNe := inputSymForUse_ne_self_of_loopCrop h.hr1 h.hrLt hInt (hbSym.symm ▸ hProd) hAncR hStPar
-      obtain ⟨curBox', hCurB', hCurLen, hCurSafe, _⟩ := ctx.ha.scopeBounds_complete r h.hrLt n.expr hbMem
+      obtain ⟨rawBox, curBox', hRawB, hCurB', hRawLen, hCurLen, hRawSafe, hCurSafe, hBndR⟩ :=
+        ctx.hf.bounds_complete r h.hrLt n.expr hbMem
       rw [hbSym, hCurB, Option.some.injEq] at hCurB'; subst curBox'
+      obtain ⟨sfi, sa'', hSfi, hSa'', _⟩ := ctx.hf.scopeFolds_complete r h.hr1 h.hrLt
+      rw [hFind, Option.some.injEq] at hSa''; subst sa''
+      obtain ⟨sa', _, hFind', _, _, hLvEq, hStSafe, _⟩ := ctx.ha.scopes_complete r h.hr1 h.hrLt
+      rw [hFind, Option.some.injEq] at hFind'; subst sa'
       have hLenECur : eCurBox.length ≤ info0.curBuf.rank := by
         have h1 := (evalPureBox_getElem?_ok hEvCurB).1
         have h2 := hLP0.2.2.2.1
@@ -12839,9 +15966,8 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
         simpa [BufferVal.dim, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hdLt] using
           hLP0.2.2.2.2.2.2.1 _ (List.getElem_mem hdLt)
       obtain ⟨hCBCont, hCBBack⟩ := cropBuffer_containsCoord_and_backing hLenECur hStrAll
-      have hNotOk : ∀ a, ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → v ≠ n.sym := by
-        intro a v hvOk hEq; subst v
-        exact hvOk.2.1 (List.mem_map.mpr ⟨n.expr, hbMem, hbSym⟩)
+      have hNotOk : ∀ a, a < ctx.spec.loops.size → ∀ v, OkVarAtFoldScope ctx.fp a v → v ≠ n.sym :=
+        fun a ha v hvOk => hbSym ▸ buf_ne_of_okVarAtFoldScope ctx.hf ha hbMem hvOk
       have hNotLV : ctx.ap.resolved.loopVar r ≠ n.sym := fun hEq => by
         have hFr := resolved_loopVars_fresh hv h.hr1 h.hrLt
         have hLt := (mem_buffers_sym_lt_nextVarId hv hbMem).1
@@ -12856,24 +15982,206 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
         have hLt := (mem_buffers_sym_lt_nextVarId hv hbMem).2
         have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le
         rw [hbSym, ← hEq] at hLt; omega
+      have hNotOMV : ∀ sfi0 ∈ ctx.fp.scopeFolds, ∀ mv, sfi0.origMinVar? = some mv → mv ≠ n.sym := fun sfi0 hs mv hm hEq => by
+        have hGe := (ctx.hf.origMinVars_range sfi0 hs mv hm).1
+        have hLt := (mem_buffers_sym_lt_nextVarId hv hbMem).2
+        have hSanInit := ctx.ha.san_init; have hSanLe := ctx.ha.san_wf.init_le; have hSanNext := ctx.ha.san_next_le
+        dsimp only [SimCtx.ap] at *; rw [hbSym, ← hEq] at hLt; omega
       set newCur := info0.curBuf.cropBuffer eCurBox
       set info1 : LiveBufInfo := { info0 with curBuf := newCur }
       set env1 := env.set n.sym (.buf newCur)
       set live1 : LiveMap := fun v => if v == n.sym then some info1 else live v
-      have hAg1 : ∀ a v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → env1 v = env v :=
-        fun a v hvOk => Env.set_ne env _ (hNotOk a v hvOk)
+      have hAg1 : ∀ a, a < ctx.spec.loops.size → ∀ v, OkVarAtFoldScope ctx.fp a v → env1 v = env v :=
+        fun a ha v hvOk => Env.set_ne env _ (hNotOk a ha v hvOk)
+      have hAg0_1 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env1 v = env v :=
+        fun v hv0 => hAg1 0 (Nat.zero_lt_of_lt h.hrLt) v ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0)
+      have hNewCurProps : ∀ (d' : Nat) (dv' : DimVal), newCur.dims[d']? = some dv' →
+          dv'.stride = 1 ∧ dv'.foldFactor = ((ctx.fp.dimFoldAt n.expr.sym d').map (·.factor)).getD DimVal.unfolded := by
+        intro d' dv' hdv'
+        have hd'Lt : d' < info0.curBuf.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hdv').1
+          have h2 : newCur.dims.length = info0.curBuf.dims.length := cropBuffer_rank ..
+          omega
+        obtain ⟨hS, hF, _, _⟩ := cropBuffer_dim_props info0.curBuf eCurBox d'
+        have hOld := hLP0.2.2.2.2.2.2.2.2.1 d' info0.curBuf.dims[d'] (List.getElem?_eq_getElem hd'Lt)
+        rw [hdv', List.getElem?_eq_getElem hd'Lt, Option.map_some, Option.map_some, Option.some.injEq] at hS hF
+        exact ⟨hS.trans hOld.1, hF.trans hOld.2⟩
+      have hDimNew : DimBoundedByBox newCur eCurBox :=
+        fun d' dv' lo? hi? hdv' hoi => (cropBuffer_dim_props info0.curBuf eCurBox d').2.2.2 lo? hi? dv' hoi hdv'
+      -- Slot 11 (`dv'.extent ≤ fi.factor`) for `newCur` at `r` (handles both slid-at-`r` and non-slid-at-`r`)!
+      have hSlot11New : ∀ (d' : Nat) (dv' : DimVal) (fi : DimFoldInfo),
+          newCur.dims[d']? = some dv' → ctx.fp.dimFoldAt n.expr.sym d' = some fi →
+          ctx.spec.loops.Ancestor fi.loopRef r → dv'.extent ≤ fi.factor := by
+        intro d' dv' fi hdv' hDF hAncFi
+        have hd'Lt : d' < info0.curBuf.dims.length := by
+          have h1 := (List.getElem?_eq_some_iff.mp hdv').1
+          have h2 : newCur.dims.length = info0.curBuf.dims.length := cropBuffer_rank ..
+          omega
+        by_cases hFiR : fi.loopRef = r
+        · obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, hSlV⟩ := ctx.hf.bufFolds_valid n.expr hbMem
+          have hGetFi : bf.foldFactors[d']? = some (some fi) := by
+            unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+            cases h0 : bf.foldFactors[d']? with
+            | none => simp [h0] at hDF
+            | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+          have hFV := hFoldsV d' fi hGetFi
+          obtain ⟨hLenEC, hMapEC⟩ := evalPureBox_getElem?_ok hEvCurB
+          have hd'B : d' < curBox.length := by
+            have hRkEq : info0.curBuf.dims.length = info0.curBuf.rank := rfl
+            have := hLP0.2.2.2.1; omega
+          have hCurDimBnd : ∀ (k : Nat), k < curBox.length →
+              ∃ lo hi, eCurBox[k]? = some (some lo, some hi) := by
+            intro k hk
+            obtain ⟨oiK, hGetK, hEvK⟩ := hMapEC k curBox[k] (List.getElem?_eq_getElem hk)
+            have hIvB := List.all_eq_true.mp (hBndR hNotIn).2 curBox[k] (List.getElem_mem hk)
+            simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hIvB
+            obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hIvB
+            unfold evalPureInterval at hEvK; rw [hL, hH] at hEvK
+            cases h1 : evalPureInt ctx.opEnv.exprFns env eL with | error _ => simp [h1, Except.map, bind, Except.bind] at hEvK | ok lo =>
+            cases h2 : evalPureInt ctx.opEnv.exprFns env eH with | error _ => simp [h1, h2, Except.map, bind, Except.bind] at hEvK | ok hi =>
+            simp only [h1, h2, Except.map, bind, Except.bind, Except.ok.injEq] at hEvK
+            exact ⟨lo, hi, hEvK ▸ hGetK⟩
+          by_cases hSlHere : ∃ si, ctx.fp.slideInfoOf n.expr.sym = some si ∧ si.loopRef = r
+          · obtain ⟨si, hSl, hSiR⟩ := hSlHere
+            have hBfSl : bf.slideInfo? = some si := by
+              unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+            obtain ⟨_, _, _, _, hSiDimLt, _, hSlBounds⟩ := hSlV si hBfSl
+            obtain ⟨hOther, rawD, curD, hRawD, hCurD, hSlideSem⟩ :=
+              hSlBounds sa sfi rawBox curBox (hSiR.symm ▸ hFind) (hSiR.symm ▸ hSfi)
+                (hSiR.symm ▸ hRawB) (hSiR.symm ▸ (hbSym.symm ▸ hCurB))
+            have hParAncR : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) r :=
+              LoopNest.Ancestor.step (Nat.ne_of_gt h.hr1) (LoopNest.Ancestor.refl _)
+            have hFIntPar : FoldIntEnv ctx.fp (ctx.spec.loops.parentOf si.loopRef) env :=
+              hSiR.symm ▸ foldIntEnv_of_anc hSpec hParAncR h.foldIntEnv
+            obtain ⟨hStepEv, hStepPos⟩ := h.hStep sa hFind
+            obtain ⟨lbLo, lbHi, hEvLB, hBindOMV⟩ := h.hLB sfi hSfi
+            obtain ⟨hSemAll, _⟩ :=
+              hSlideSem ctx.opEnv.exprFns env stepVal lbLo lbHi hFIntPar hStepEv hStepPos hEvLB
+            let envAt : Int → Env := fun x =>
+              match sfi.origMinVar? with
+              | some mv => (env.set mv (.int lbLo)).set sa.loopVar (.int x)
+              | none => env.set sa.loopVar (.int x)
+            have hEnvAtI : ∀ w, envAt iterVal w = env w := by
+              intro w; dsimp only [envAt]
+              cases hM : sfi.origMinVar? with
+              | none =>
+                by_cases hEqLV : w = sa.loopVar
+                · subst w; simp [Env.set, hLvEq ▸ h.hLV]
+                · exact Env.set_ne env _ hEqLV
+              | some mv =>
+                dsimp only
+                by_cases hEqLV : w = sa.loopVar
+                · subst w; simp [Env.set, hLvEq ▸ h.hLV]
+                · rw [Env.set_ne _ _ hEqLV]
+                  by_cases hEqM : w = mv
+                  · subst w; simp [Env.set, hBindOMV mv hM]
+                  · exact Env.set_ne env _ hEqM
+            obtain ⟨rLo, rHi, sLo, hEvRawDI', hEvCurDI', hRLoLeSLo⟩ := hSemAll iterVal
+            have hEvRawDI : evalPureInterval ctx.opEnv.exprFns env rawD = .ok (some rLo, some rHi) := by
+              rw [← evalPureInterval_agreeOn_all (intervalSafe_true_of_foldScope (hRawSafe rawD (List.mem_of_getElem? hRawD))) hEnvAtI]
+              exact hEvRawDI'
+            have hEvCurDI : evalPureInterval ctx.opEnv.exprFns env curD = .ok (some sLo, some rHi) := by
+              rw [← evalPureInterval_agreeOn_all (intervalSafe_true_of_foldScope (hCurSafe curD (List.mem_of_getElem? hCurD))) hEnvAtI]
+              exact hEvCurDI'
+            set eRaw := eCurBox.set si.dim (some rLo, some rHi)
+            have hEvRaw : evalPureBox ctx.opEnv.exprFns env rawBox = .ok eRaw := by
+              obtain ⟨eNew, hEvNew⟩ : ∃ eNew, evalPureBox ctx.opEnv.exprFns env rawBox = .ok eNew := by
+                apply evalPureBox_of_getElem?_ok
+                intro k iv hk
+                by_cases hkd : k = si.dim
+                · subst k; rw [hRawD, Option.some.injEq] at hk; subst iv; exact ⟨_, hEvRawDI⟩
+                · obtain ⟨oi, _, hEvK⟩ := hMapEC k iv (hOther k hkd iv hk).2
+                  exact ⟨oi, hEvK⟩
+              obtain ⟨hLenNew, hMapNew⟩ := evalPureBox_getElem?_ok hEvNew
+              have hEq : eNew = eRaw := by
+                apply List.ext_getElem (by simp [eRaw, hLenNew, hRawLen, hLenEC, hCurLen])
+                intro k hk1 hk2
+                have hkR : k < rawBox.length := by omega
+                by_cases hkd : k = si.dim
+                · subst k
+                  obtain ⟨oi, hoi, hEvK⟩ := hMapNew si.dim rawD hRawD
+                  rw [hEvRawDI, Except.ok.injEq] at hEvK; subst oi
+                  rw [List.getElem_set_self]
+                  exact Option.some.inj (by rw [← List.getElem?_eq_getElem hk1, hoi])
+                · obtain ⟨oi1, hoi1, hEv1⟩ := hMapNew k rawBox[k] (List.getElem?_eq_getElem hkR)
+                  obtain ⟨oi2, hoi2, hEv2⟩ := hMapEC k rawBox[k] (hOther k hkd rawBox[k] (List.getElem?_eq_getElem hkR)).2
+                  rw [hEv1, Except.ok.injEq] at hEv2; subst oi2
+                  rw [List.getElem_set_ne (Ne.symm hkd)]
+                  have h1 : eNew[k] = oi1 := Option.some.inj (by rw [← List.getElem?_eq_getElem hk1, hoi1])
+                  have h2 : eCurBox[k]'(by omega) = oi1 := Option.some.inj (by rw [← List.getElem?_eq_getElem (by omega), hoi2])
+                  rw [h1, h2]
+              rw [hEq] at hEvNew; exact hEvNew
+            by_cases hEqSi : d' = si.dim
+            · subst d'
+              have hSiEC : si.dim < eCurBox.length := by omega
+              have hGetER : eRaw[si.dim]? = some (some rLo, some rHi) := List.getElem?_set_self hSiEC
+              have hGetEC : eCurBox[si.dim]? = some (some sLo, some rHi) := by
+                obtain ⟨oi, hoi, hEvK⟩ := hMapEC si.dim curD hCurD
+                rw [hEvCurDI, Except.ok.injEq] at hEvK; subst oi; exact hoi
+              have hExtLe := hFV.2.2.2.2.2.2 rawBox (hFiR ▸ hRawB)
+                ctx.opEnv.exprFns env eRaw (hFiR ▸ h.foldIntEnv)
+                (fun sa0 _ hSa0 => ⟨stepVal, (h.hStep sa0 (hFiR ▸ hSa0)).1⟩)
+                hEvRaw rLo rHi hGetER
+              obtain ⟨hLoLe, hHiLe⟩ := hDimNew si.dim dv' (some sLo) (some rHi) hdv' hGetEC
+              have h1 := hLoLe sLo rfl; have h2 := hHiLe rHi rfl
+              have hPos := hFV.1
+              unfold DimVal.extent; split <;> omega
+            · obtain ⟨cLo, cHi, hGetEC⟩ := hCurDimBnd d' hd'B
+              have hGetER : eRaw[d']? = some (some cLo, some cHi) := by
+                simpa [eRaw, List.getElem?_set_ne (Ne.symm hEqSi)] using hGetEC
+              have hExtLe := hFV.2.2.2.2.2.2 rawBox (hFiR ▸ hRawB)
+                ctx.opEnv.exprFns env eRaw (hFiR ▸ h.foldIntEnv)
+                (fun sa0 _ hSa0 => ⟨stepVal, (h.hStep sa0 (hFiR ▸ hSa0)).1⟩)
+                hEvRaw cLo cHi hGetER
+              obtain ⟨hLoLe, hHiLe⟩ := hDimNew d' dv' (some cLo) (some cHi) hdv' hGetEC
+              have h1 := hLoLe cLo rfl; have h2 := hHiLe cHi rfl
+              have hPos := hFV.1
+              unfold DimVal.extent; split <;> omega
+          · have hNotSlidAnc : ∀ si, ctx.fp.slideInfoOf n.expr.sym = some si → ¬ ctx.spec.loops.Ancestor si.loopRef r := by
+              intro si hSl hAncSi
+              have hBfSl : bf.slideInfo? = some si := by
+                unfold FoldedPipeline.slideInfoOf at hSl; rw [hFindBf] at hSl; exact hSl
+              have hRAncSi : ctx.spec.loops.Ancestor r si.loopRef := hFiR ▸ hFV.2.2.2.2.2.1 si hBfSl
+              have hSiLt := (hSlV si hBfSl).2.1
+              exact hSlHere ⟨si, hSl, Nat.le_antisymm (LoopNest.Ancestor_le hv.tree_wf h.hrLt hAncSi)
+                (LoopNest.Ancestor_le hv.tree_wf hSiLt hRAncSi)⟩
+            have hRawEqCur : ctx.fp.rawBoundsAt r n.expr.sym = some curBox := by
+              rw [← fp_curBoundsAt_eq_rawBoundsAt_of_not_slid_anc ctx.hf h.hrLt hbMem hNotSlidAnc]
+              exact hbSym.symm ▸ hCurB
+            obtain ⟨cLo, cHi, hGetEC⟩ := hCurDimBnd d' hd'B
+            have hExtLe := hFV.2.2.2.2.2.2 curBox (hFiR ▸ hRawEqCur)
+              ctx.opEnv.exprFns env eCurBox (hFiR ▸ h.foldIntEnv)
+              (fun sa0 _ hSa0 => ⟨stepVal, (h.hStep sa0 (hFiR ▸ hSa0)).1⟩)
+              hEvCurB cLo cHi hGetEC
+            obtain ⟨hLoLe, hHiLe⟩ := hDimNew d' dv' (some cLo) (some cHi) hdv' hGetEC
+            have h1 := hLoLe cLo rfl; have h2 := hHiLe cHi rfl
+            have hPos := hFV.1
+            unfold DimVal.extent; split <;> omega
+        · have hAncPar := (LoopNest.Ancestor_parentOf_of_ne hFiR hAncFi).2
+          have hExtLe := (cropBuffer_dim_props info0.curBuf eCurBox d').2.2.1
+            info0.curBuf.dims[d'] dv' (List.getElem?_eq_getElem hd'Lt) hdv' |>.2.2
+          have hOld := hLP0.2.2.2.2.2.2.2.2.2.2.1 d' info0.curBuf.dims[d'] fi
+            (List.getElem?_eq_getElem hd'Lt) hDF (by simp [hbSym, hNotCropped, hAncPar])
+          omega
       refine ⟨info0.curBuf, live1, hbSym ▸ hLP0.1, ?_⟩
       refine
         { hr1 := h.hr1
           hrLt := h.hrLt
           hInvPar := h.hInvPar
           hLCPar := h.hLCPar
-          hAgR := fun v hvOk hne => (hAg1 r v hvOk).trans (h.hAgR v hvOk hne)
+          hAgR := fun v hvOk hne => (hAg1 r h.hrLt v hvOk).trans (h.hAgR v hvOk hne)
           hLV := (Env.set_ne env _ hNotLV).trans h.hLV
           hStep := fun sa'' hF'' => by
-            obtain ⟨sa', _, hFind', _, _, _, hStSafe, _⟩ := ctx.ha.scopes_complete r h.hr1 h.hrLt
-            rw [hF'', Option.some.injEq] at hFind'; subst sa'
-            exact (evalPureInt_agreeOn_scope hStSafe (hAg1 0)).trans (h.hStep sa'' hF'')
+            rw [hFind, Option.some.injEq] at hF''; subst sa''
+            obtain ⟨hS, hP⟩ := h.hStep sa hFind
+            exact ⟨(evalPureInt_agreeOn_scope hStSafe hAg0_1).trans hS, hP⟩
+          hLB := fun sfi'' hF'' => by
+            obtain ⟨sfi', _, hF', _, _, _, _, hLBSafe, _⟩ := ctx.hf.scopeFolds_complete r h.hr1 h.hrLt
+            rw [hF'', Option.some.injEq] at hF'; subst sfi'
+            obtain ⟨lbLo, lbHi, hEvLB, hBind⟩ := h.hLB sfi'' hF''
+            have hSfiMem := (findScopeFold?_getElem? ctx.hf h.hr1 h.hrLt hF'').2
+            exact ⟨lbLo, lbHi, (evalPureInterval_agreeOn_foldScope hLBSafe (hAg1 _ hParLt)).trans hEvLB,
+              fun mv hOmv => (Env.set_ne env _ (hNotOMV sfi'' hSfiMem mv hOmv)).trans (hBind mv hOmv)⟩
           hHoist := fun p hp => by
             obtain ⟨val, hEv, hP⟩ := h.hHoist p hp
             exact ⟨val, hEv, (Env.set_ne env _ (hNotHoist p hp)).trans hP⟩
@@ -12896,7 +16204,8 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
             dsimp only [live1] at hlb
             by_cases hvn : v = n.sym
             · subst v; simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hlb; subst ib'
-              exact h.hLiveSameBase n.sym ia info0 hpa (hbSym ▸ hLv0)
+              obtain ⟨p1, p2, p3, p4, p5, p6⟩ := h.hLiveSameBase n.sym ia info0 hpa (hbSym ▸ hLv0)
+              exact ⟨p1, p2, p3, p4, p5, fun c hc => p6 c ((hCBCont c).mp hc).1⟩
             · simp only [beq_false_of_ne hvn, Bool.false_eq_true, ↓reduceIte] at hlb
               exact h.hLiveSameBase v ia ib' hpa hlb
           hExtOut := ?_
@@ -12912,9 +16221,9 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
         have hMemIff : (v ∈ n.sym :: cropped) ↔ (v ∈ cropped) := by simp [hvN]
         have hScopeLt : (if v ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
           split <;> [exact h.hrLt; exact hParLt]
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt bo hboM.1
+        obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt bo hboM.1
         rw [hboM.2, hBox, Option.some.injEq] at hbox'; subst box'
-        exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+        exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff⟩
       · intro b' info hfb' hLv1
         have hb'M := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb'
         dsimp only [live1] at hLv1
@@ -12931,9 +16240,10 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
               simpa [env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc mB hmBMem uB huB)] using hLP0.2.2.1 mB uB hfnB huB,
             (cropBuffer_rank ..).trans hLP0.2.2.2.1, ?_, ?_,
             cropBuffer_nonBroadcast hLP0.2.2.2.2.2.2.1 eCurBox,
-            cropBuffer_nonSelfAliased hLP0.2.2.2.2.2.2.2.1 eCurBox,
-            coordMapInRange_cropBuffer hLP0.2.2.2.2.2.2.2.2.1 eCurBox,
-            injectiveStorage_cropBuffer hLP0.2.2.2.2.2.2.2.2.2.1 hLP0.2.2.2.2.2.2.1 eCurBox hLenECur,
+            (cropBuffer_coordMap ..).trans hLP0.2.2.2.2.2.2.2.1,
+            hNewCurProps,
+            coordMapInRange_cropBuffer hLP0.2.2.2.2.2.2.2.2.2.1 eCurBox,
+            fun d' dv' fi hdv' hDF hAnc => hSlot11New d' dv' fi hdv' hDF (by simpa [hbSym] using hAnc),
             fun hEx => ?_⟩
           · rcases cropBuffer_backing_cases info0.curBuf eCurBox with h1 | h2
             · rw [h1]; exact hLP0.2.2.2.2.1
@@ -12942,12 +16252,17 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
             have hOrig := ((hCBCont c).mp hc).1
             obtain ⟨hBkE, hcF, hMapE⟩ := hLP0.2.2.2.2.2.1 c hOrig
             exact ⟨(hCBBack c hc).trans hBkE, hcF, by unfold BufferVal.toAllocCoord; rw [cropBuffer_coordMap]; exact hMapE⟩
-          · have hDom0 := hLP0.2.2.2.2.2.2.2.2.2.2 hEx
+          · have hDom0 := hLP0.2.2.2.2.2.2.2.2.2.2.2 hEx
             simp only [hbSym, hNotCropped, ↓reduceIte] at hDom0
-            obtain ⟨parBox, eParBox, hParB, hEvParB, hIffPar⟩ := hDom0
-            have hCov := (ctx.ha.scopeBounds_rel_parent r h.hr1 h.hrLt sa hFind n.expr hbMem parBox curBox
-              (hbSym.symm ▸ hParB) (hbSym.symm ▸ hCurB)).1 hNotIn ctx.opEnv.exprFns env eCurBox eParBox hEvCurB hEvParB
-            refine ⟨curBox, eCurBox, by simp [hbSym, hCurB], (evalPureBox_agreeOn_scope hCurSafe (hAg1 r)).trans hEvCurB, fun c => ?_⟩
+            obtain ⟨parBox, eParBox, hParB, hEvParB, hIffPar, _⟩ := hDom0
+            obtain ⟨parRaw, parBox', hParRaw, hParB', _⟩ :=
+              ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt n.expr hbMem
+            rw [hbSym, hParB, Option.some.injEq] at hParB'; subst parBox'
+            have hCov := ((ctx.hf.bounds_rel_parent r h.hr1 h.hrLt sa sfi hFind hSfi n.expr hbMem
+              parRaw parBox rawBox curBox hParRaw (hbSym.symm ▸ hParB) hRawB (hbSym.symm ▸ hCurB)).1
+              hNotIn ctx.opEnv.exprFns env).2.2 eCurBox eParBox hEvCurB hEvParB
+            refine ⟨curBox, eCurBox, by simp [hbSym, hCurB],
+              (evalPureBox_agreeOn_foldScope hCurSafe (hAg1 r h.hrLt)).trans hEvCurB, fun c => ?_, hDimNew⟩
             rw [hCBCont c, hIffPar c]
             exact ⟨fun p => p.2, fun hc => ⟨hCov c hc, hc⟩⟩
         · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hLv1
@@ -12968,19 +16283,21 @@ theorem EnterLoopInv.cropBufStep {ctx : SimCtx} {r : LoopRef} {iterVal stepVal :
                 | some uB =>
                   have hnBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
                   simpa [huB, env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc nB hnBMem uB huB)] using hOld
+          have hMemIff : (b'.sym ∈ n.sym :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hEq]
           refine ⟨by simpa [env1, Env.lookupBuf, Env.set_ne env _ hEq] using hLP.1, hLkIn1,
             fun mB uB hfnB huB => by
               have hmBMem := ((findNode?_eq_some_iff ctx.ha.nodes_nodup).mp hfnB).1
               simpa [env1, Env.lookupBuf, Env.set_ne env _ (hNotUnc mB hmBMem uB huB)] using hLP.2.2.1 mB uB hfnB huB,
             hLP.2.2.2.1, hLP.2.2.2.2.1, hLP.2.2.2.2.2.1, hLP.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.1,
-            hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_⟩
-          obtain ⟨box, eBox, hBox, hEvBox, hIff⟩ := hLP.2.2.2.2.2.2.2.2.2.2 hEx
-          have hMemIff : (b'.sym ∈ n.sym :: cropped) ↔ (b'.sym ∈ cropped) := by simp [hEq]
+            hLP.2.2.2.2.2.2.2.2.1, hLP.2.2.2.2.2.2.2.2.2.1,
+            fun d dv fi hdv hDF hAnc => hLP.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa only [hMemIff] using hAnc),
+            fun hEx => ?_⟩
+          obtain ⟨box, eBox, hBox, hEvBox, hIff, hDim⟩ := hLP.2.2.2.2.2.2.2.2.2.2.2 hEx
           have hScopeLt : (if b'.sym ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := by
             split <;> [exact h.hrLt; exact hParLt]
-          obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete _ hScopeLt b' hb'M.1
+          obtain ⟨_, box', _, hbox', _, _, _, hSafe, _⟩ := ctx.hf.bounds_complete _ hScopeLt b' hb'M.1
           rw [hBox, Option.some.injEq] at hbox'; subst box'
-          exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_scope hSafe (hAg1 _)).trans hEvBox, hIff⟩
+          exact ⟨box, eBox, by simpa [hMemIff] using hBox, (evalPureBox_agreeOn_foldScope hSafe (hAg1 _ hScopeLt)).trans hEvBox, hIff, hDim⟩
 
 /-- Promote a finished `EnterLoopInv` (where every external output and live internal buffer produced
     at/inside `r` has been cropped) to a full `SimInv ctx r env live done st` + `LiveBeforeScope ctx r live`. -/
@@ -12993,6 +16310,7 @@ theorem EnterLoopInv.to_simInv {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : I
         (∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) → b.sym ∈ cropped)) :
     SimInv ctx r env live done st ∧ LiveBeforeScope ctx r live := by
   have hv := ctx.ha.resolved_valid
+  have hSpec := ctx.ha.spec_eq
   have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size :=
     Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt h.hr1) h.hrLt) h.hrLt
   have hLBS_par := liveBeforeScope_of_parent h.hr1 h.hrLt h.hInvPar h.hLCPar
@@ -13036,27 +16354,52 @@ theorem EnterLoopInv.to_simInv {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : I
     cases hPL : parLive b.sym with
     | none => simp [hPL] at hParSome
     | some info0 =>
-      obtain ⟨hId, hDims, hEl, hSg, hFull⟩ := h.hLiveSameBase b.sym info0 info hPL hLv
+      obtain ⟨hId, hDims, hEl, hSg, hFull, _⟩ := h.hLiveSameBase b.sym info0 info hPL hLv
       have hLPPar := h.hInvPar.hLiveProps b info0 hfb hPL
       have hLPEnt := h.hLiveProps b info hfb hLv
       obtain ⟨b', hfb', hInt', hStAncPar⟩ := h.hInvPar.hLiveSound b.sym info0 hPL
       have hbEq : b' = b := Option.some.inj (hfb'.symm.trans hfb)
       have hInt : IsInternalBuf ctx.spec b := hbEq ▸ hInt'
-      obtain ⟨allocBox, eAllocB, hAlBox, hEvAlPar, hAlIff⟩ := hLPPar.2.2.2.2.2.2.2.2.2.1
+      obtain ⟨allocBox, eAllocB, hAlBox, hEvAlPar, hAlIff, hAlDim⟩ := hLPPar.2.2.2.2.2.2.2.2.2.1
       have hStLt := LoopNest.Ancestor_lt_size hv.tree_wf hParLt hStAncPar
       have hEvAl : evalPureBox ctx.opEnv.exprFns env allocBox = .ok eAllocB := by
-        obtain ⟨box', hbox', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1
+        obtain ⟨box', _, hbox', _, _, _, hSafe, _, _⟩ :=
+          ctx.hf.bounds_complete (ctx.ap.resolved.storeAt b.sym) hStLt b hbM.1
         rw [hAlBox, Option.some.injEq] at hbox'; subst box'
-        exact (evalPureBox_agreeOn_scope hSafe (fun v hvA => h.hAgPar v (okVarAtScope_mono hStAncPar hvA))).trans hEvAlPar
+        exact (evalPureBox_agreeOn_foldScope hSafe (fun v hvA => h.hAgPar v (okVarAtFoldScope_mono hSpec hStAncPar hvA))).trans hEvAlPar
+      have hSlot20 : ∀ (d : Nat) (dv : DimVal) (fi : DimFoldInfo),
+          info.curBuf.dims[d]? = some dv → ctx.fp.dimFoldAt b.sym d = some fi →
+          ctx.spec.loops.Ancestor fi.loopRef r → dv.extent ≤ fi.factor := by
+        intro d dv fi hdv hDF hAncFi
+        by_cases hFiR : fi.loopRef = r
+        · cases hProd : ctx.spec.findProducer? b.sym with
+          | none => have := hInt.2.2.2.2; rw [hProd] at this; simp at this
+          | some prod =>
+            obtain ⟨bf, hFindBf, _, _, _, _, hFoldsV, _⟩ := ctx.hf.bufFolds_valid b hbM.1
+            have hGetFi : bf.foldFactors[d]? = some (some fi) := by
+              unfold FoldedPipeline.dimFoldAt at hDF; rw [hFindBf] at hDF; simp only [Option.bind_some] at hDF
+              cases h0 : bf.foldFactors[d]? with
+              | none => simp [h0] at hDF
+              | some x => cases x with | none => simp [h0] at hDF | some fi' => simp [h0] at hDF; subst fi'; rfl
+            have hAncP : ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt prod.id) :=
+              hFiR ▸ (hFoldsV d fi hGetFi).2.2.2.1 prod hProd
+            have hbC := hAllCropped.2 b hInt hParSome ⟨prod, hProd, hAncP⟩
+            exact hLPEnt.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa [hbC] using hAncFi)
+        · have hAncPar := (LoopNest.Ancestor_parentOf_of_ne hFiR hAncFi).2
+          by_cases hbC : b.sym ∈ cropped
+          · exact hLPEnt.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa [hbC] using hAncFi)
+          · exact hLPEnt.2.2.2.2.2.2.2.2.2.2.1 d dv fi hdv hDF (by simpa [hbC] using hAncPar)
       refine ⟨hId ▸ hLPPar.1, hId ▸ hLPPar.2.1, hId ▸ hDims ▸ hEl ▸ hSg ▸ hLPPar.2.2.1,
         hFull ▸ hLPPar.2.2.2.1, hId ▸ hFull ▸ hLPPar.2.2.2.2.1, hFull ▸ hLPPar.2.2.2.2.2.1,
-        hFull ▸ hLPPar.2.2.2.2.2.2.1, hFull ▸ hLPPar.2.2.2.2.2.2.2.1, hFull ▸ hDims ▸ hLPPar.2.2.2.2.2.2.2.2.1,
-        ⟨allocBox, eAllocB, hAlBox, hEvAl, hFull ▸ hAlIff⟩,
+        hFull ▸ hDims ▸ hLPPar.2.2.2.2.2.2.1, hFull ▸ hLPPar.2.2.2.2.2.2.2.1,
+        hLPEnt.2.2.2.2.2.2.2.1,
+        ⟨allocBox, eAllocB, hAlBox, hEvAl, hFull ▸ hAlIff, hFull ▸ hAlDim⟩,
         hLPEnt.1, hLPEnt.2.1, hLPEnt.2.2.1, hLPEnt.2.2.2.1, hLPEnt.2.2.2.2.1,
-        hLPEnt.2.2.2.2.2.1, hLPEnt.2.2.2.2.2.2.1, hLPEnt.2.2.2.2.2.2.2.1, hLPEnt.2.2.2.2.2.2.2.2.1,
-        hLPEnt.2.2.2.2.2.2.2.2.2.1, fun hEx => ?_, hFull ▸ hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+        hLPEnt.2.2.2.2.2.1, hLPEnt.2.2.2.2.2.2.1, hLPEnt.2.2.2.2.2.2.2.2.1,
+        hLPEnt.2.2.2.2.2.2.2.2.2.1, hSlot20, fun hEx => ?_,
+        hFull ▸ hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
       have hbC := hAllCropped.2 b hInt hParSome hEx
-      simpa [hbC] using hLPEnt.2.2.2.2.2.2.2.2.2.2 hEx
+      simpa [hbC] using hLPEnt.2.2.2.2.2.2.2.2.2.2.2 hEx
   · intro v₁ v₂ i₁ i₂ hne h1 h2
     have hP1 : (parLive v₁).isSome = true := by rw [← h.hLiveDom, h1]; rfl
     have hP2 : (parLive v₂).isSome = true := by rw [← h.hLiveDom, h2]; rfl
@@ -13097,7 +16440,7 @@ theorem SimInv.backToParent {ctx : SimCtx} {r : LoopRef} {iterVal stepVal : Int}
     cases hLv1 : live_r b.sym with
     | none => simp [hLv1] at hSome1
     | some info1 =>
-      obtain ⟨hId, hDims, hEl, hSg, hFull⟩ := hEnt.hLiveSameBase b.sym info0 info1 hLv0 hLv1
+      obtain ⟨hId, hDims, hEl, hSg, hFull, _⟩ := hEnt.hLiveSameBase b.sym info0 info1 hLv0 hLv1
       have hLP1 := hInv1.hLiveProps b info1 hfb hLv1
       exact ⟨hLP0.1, hId ▸ hLP1.2.1, hId ▸ hDims ▸ hEl ▸ hSg ▸ hLP1.2.2.1,
         hLP0.2.2.2.1, hLP0.2.2.2.2.1, hLP0.2.2.2.2.2.1, hLP0.2.2.2.2.2.2.1, hLP0.2.2.2.2.2.2.2.1,
@@ -13138,26 +16481,27 @@ theorem loopCrops_enter_iff {ctx : SimCtx} {r : LoopRef} {sa : ScopeAnalysis}
     set tile : IntervalExpr := ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
     have hTileEv : ∀ defIv, evalIntervalExprWithDefault ctx.rtEnv.exprFns (fun _ => true) env st tile defIv =
         .ok (⟨i, i + step - 1⟩, st) := by
-      rw [ctx.hRef.exprFns_eq]; exact (evalTileInterval_ok hStSafe.1 (hLvEq.symm ▸ hEnt.hLV) (hEnt.hStep sa hFind)).1
+      rw [ctx.hRef.exprFns_eq]; exact (evalTileInterval_ok hStSafe.1 (hLvEq.symm ▸ hEnt.hLV) (hEnt.hStep sa hFind).1).1
     have hNotIn1 : ∀ p ∈ rest, p.1 ∉ buf :: cropped := by
       intro p hp
       simp only [List.mem_cons, not_or]
       exact ⟨fun hEq => hNotInR (List.mem_map.mpr ⟨p, hp, hEq⟩), hNotIn p (List.mem_cons_of_mem _ hp)⟩
     obtain ⟨env', live', hEnt', hIffRest⟩ :=
       loopCrops_enter_iff hFind rest (fun p hp => hSub p (List.mem_cons_of_mem _ hp)) hNdR hNotIn1 hEnt1
-    -- Permute `rest.map Prod.fst ++ (buf :: cropped)` vs `(buf :: rest.map Prod.fst) ++ cropped` inside `EnterLoopInv`.
     have hPerm : ∀ v, (v ∈ ((buf, dim) :: rest).map Prod.fst ++ cropped) ↔ (v ∈ rest.map Prod.fst ++ buf :: cropped) := by
       intro v; simp [or_left_comm]
     have hEntPerm : EnterLoopInv ctx r i step parEnv env' parLive live' done st (((buf, dim) :: rest).map Prod.fst ++ cropped) :=
       { hr1 := hEnt'.hr1, hrLt := hEnt'.hrLt, hInvPar := hEnt'.hInvPar, hLCPar := hEnt'.hLCPar,
-        hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hHoist := hEnt'.hHoist,
+        hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hLB := hEnt'.hLB, hHoist := hEnt'.hHoist,
         hExtIn := hEnt'.hExtIn, hConst := hEnt'.hConst, hLiveDom := hEnt'.hLiveDom, hLiveSameBase := hEnt'.hLiveSameBase,
         hExtOut := fun j v ob0 hj hob0 => by
           obtain ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, hD⟩ := hEnt'.hExtOut j v ob0 hj hob0
           exact ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, fun hEx => by simpa only [hPerm v] using hD hEx⟩,
         hLiveProps := fun b info hfb hLv => by
-          obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, hD⟩ := hEnt'.hLiveProps b info hfb hLv
-          exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
+          obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, hD⟩ := hEnt'.hLiveProps b info hfb hLv
+          exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10,
+            fun d dv fi hdv hDF hAnc => p11 d dv fi hdv hDF (by simpa only [hPerm b.sym] using hAnc),
+            fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
     refine ⟨env', live', hEntPerm, fun out => ?_⟩
     simp only [List.foldr_cons]
     constructor
@@ -13182,7 +16526,7 @@ theorem emitLoopCrops_enter_sound {ctx : SimCtx} {r : LoopRef} {iterVal stepVal 
       EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st cropped →
       EvalStmt ctx.rtEnv env st
         (nodes.foldr (fun n acc =>
-          match ctx.ap.scopeBoundsAt r n.sym with
+          match ctx.fp.curBoundsAt r n.sym with
           | some curBox => .cropBuffer n.sym n.sym curBox acc
           | none => acc) body) out →
       ∃ env' live',
@@ -13196,12 +16540,12 @@ theorem emitLoopCrops_enter_sound {ctx : SimCtx} {r : LoopRef} {iterVal stepVal 
     have hnMemLC := hSub n List.mem_cons_self
     have hnMem : n ∈ ctx.ap.nodes := (List.mem_filter.mp hnMemLC).1
     obtain ⟨hbMem, hbSym, _⟩ := mem_nodes_spec_buf ctx.ha hnMem
-    obtain ⟨curBox, hCurB, _, hCurSafe, _⟩ := ctx.ha.scopeBounds_complete r hEnt.hrLt n.expr hbMem
+    obtain ⟨_, curBox, _, hCurB, _, _, _, hCurSafe, _⟩ := ctx.hf.bounds_complete r hEnt.hrLt n.expr hbMem
     simp only [List.foldr_cons, hbSym ▸ hCurB] at hEv
     cases hEv with
     | cropBuffer hLk hEvList hBody =>
       rename_i st1 _ _
-      obtain ⟨hEvPure, hStEq⟩ := (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_scope hCurSafe)).mp hEvList
+      obtain ⟨hEvPure, hStEq⟩ := (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hCurSafe)).mp hEvList
       subst st1
       obtain ⟨srcBuf, live1, hLk1, hEnt1⟩ :=
         hEnt.cropBufStep hFind hnMemLC (hNotIn n List.mem_cons_self) (hbSym ▸ hCurB) (ctx.hRef.exprFns_eq ▸ hEvPure)
@@ -13215,14 +16559,16 @@ theorem emitLoopCrops_enter_sound {ctx : SimCtx} {r : LoopRef} {iterVal stepVal 
         intro v; simp [or_left_comm]
       have hEntPerm : EnterLoopInv ctx r iterVal stepVal parEnv env' parLive live' done st ((n :: rest).map (·.sym) ++ cropped) :=
         { hr1 := hEnt'.hr1, hrLt := hEnt'.hrLt, hInvPar := hEnt'.hInvPar, hLCPar := hEnt'.hLCPar,
-          hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hHoist := hEnt'.hHoist,
+          hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hLB := hEnt'.hLB, hHoist := hEnt'.hHoist,
           hExtIn := hEnt'.hExtIn, hConst := hEnt'.hConst, hLiveDom := hEnt'.hLiveDom, hLiveSameBase := hEnt'.hLiveSameBase,
           hExtOut := fun j v ob0 hj hob0 => by
             obtain ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, hD⟩ := hEnt'.hExtOut j v ob0 hj hob0
             exact ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, fun hEx => by simpa only [hPerm v] using hD hEx⟩,
           hLiveProps := fun b info hfb hLv => by
-            obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, hD⟩ := hEnt'.hLiveProps b info hfb hLv
-            exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
+            obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, hD⟩ := hEnt'.hLiveProps b info hfb hLv
+            exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10,
+              fun d dv fi hdv hDF hAnc => p11 d dv fi hdv hDF (by simpa only [hPerm b.sym] using hAnc),
+              fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
       exact ⟨env', live', hEntPerm, hBody'⟩
 
 /-- Completeness of `emitLoopCrops` fold over any `nodes` subset of `loopCropNodes ap r`. -/
@@ -13240,7 +16586,7 @@ theorem emitLoopCrops_enter_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
           EvalStmt ctx.rtEnv env' st body out →
           EvalStmt ctx.rtEnv env st
             (nodes.foldr (fun n acc =>
-              match ctx.ap.scopeBoundsAt r n.sym with
+              match ctx.fp.curBoundsAt r n.sym with
               | some curBox => .cropBuffer n.sym n.sym curBox acc
               | none => acc) body) out
   | [], _, env, _, live, _, _, _, _, _, _, hEnt =>
@@ -13257,14 +16603,14 @@ theorem emitLoopCrops_enter_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hF
       rw [hF.1.1.1.2] at hIsConst
       cases hcb : n.expr.constant <;> simp [hcb] at hIsConst ⊢
-    obtain ⟨curBox, hCurB, _, hCurSafe, _⟩ := ctx.ha.scopeBounds_complete r hEnt.hrLt n.expr hbMem
+    obtain ⟨_, curBox, _, hCurB, _, _, _, hCurSafe, _⟩ := ctx.hf.bounds_complete r hEnt.hrLt n.expr hbMem
     obtain ⟨eCurBox, hEvCurB⟩ :=
-      cctx.evalScopeBounds_ok_env hEnt.hrLt hEnt.hAg0 (fun a ha1 haAnc => (hEnt.hAncLV a ha1 haAnc).1) hbMem hnc hCurB
+      cctx.evalCurBounds_ok_env hEnt.hrLt hEnt.hAg0 hEnt.foldIntEnv hbMem hnc hCurB
     obtain ⟨srcBuf, live1, hLk1, hEnt1⟩ :=
       hEnt.cropBufStep hFind hnMemLC (hNotIn n List.mem_cons_self) (hbSym ▸ hCurB) hEvCurB
     have hEvList : evalOptIntervalList ctx.rtEnv.exprFns (fun _ => true) env st curBox = .ok (eCurBox, st) := by
       rw [ctx.hRef.exprFns_eq]
-      exact (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_scope hCurSafe)).mpr ⟨hEvCurB, rfl⟩
+      exact (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hCurSafe)).mpr ⟨hEvCurB, rfl⟩
     have hNotIn1 : ∀ m ∈ rest, m.sym ∉ n.sym :: cropped := by
       intro m hm; simp only [List.mem_cons, not_or]
       exact ⟨fun hEq => hNotInR (List.mem_map.mpr ⟨m, hm, hEq⟩), hNotIn m (List.mem_cons_of_mem _ hm)⟩
@@ -13274,14 +16620,16 @@ theorem emitLoopCrops_enter_complete {ctx : SimCtx} (cctx : CompleteCtx ctx)
       intro v; simp [or_left_comm]
     have hEntPerm : EnterLoopInv ctx r iterVal stepVal parEnv env' parLive live' done st ((n :: rest).map (·.sym) ++ cropped) :=
       { hr1 := hEnt'.hr1, hrLt := hEnt'.hrLt, hInvPar := hEnt'.hInvPar, hLCPar := hEnt'.hLCPar,
-        hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hHoist := hEnt'.hHoist,
+        hAgR := hEnt'.hAgR, hLV := hEnt'.hLV, hStep := hEnt'.hStep, hLB := hEnt'.hLB, hHoist := hEnt'.hHoist,
         hExtIn := hEnt'.hExtIn, hConst := hEnt'.hConst, hLiveDom := hEnt'.hLiveDom, hLiveSameBase := hEnt'.hLiveSameBase,
         hExtOut := fun j v ob0 hj hob0 => by
           obtain ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, hD⟩ := hEnt'.hExtOut j v ob0 hj hob0
           exact ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, fun hEx => by simpa only [hPerm v] using hD hEx⟩,
         hLiveProps := fun b info hfb hLv => by
-          obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, hD⟩ := hEnt'.hLiveProps b info hfb hLv
-          exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
+          obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, hD⟩ := hEnt'.hLiveProps b info hfb hLv
+          exact ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10,
+            fun d dv fi hdv hDF hAnc => p11 d dv fi hdv hDF (by simpa only [hPerm b.sym] using hAnc),
+            fun hEx => by simpa only [hPerm b.sym] using hD hEx⟩ }
     refine ⟨env', live', hEntPerm, fun out hBody => ?_⟩
     simp only [List.foldr_cons, hbSym ▸ hCurB]
     exact EvalStmt.cropBuffer hLk1 hEvList (hLift out hBody)
@@ -13389,6 +16737,82 @@ theorem scopeOwnedNodes_props {ctx : SimCtx} {r : LoopRef} :
   refine ⟨n, List.mem_filter.mpr ⟨hnMem, ?_⟩, hnSym⟩
   simp [ctx.ha.spec_eq, hni, hno, hnc, hnSym, hInt.2.2.2.2, hStN, hStEq]
 
+/-- Helper: splitting `loopIters iv step = some (pref ++ i :: rest)` for `0 < step` gives
+    exact arithmetic relations for the current iteration `i`, all earlier iterations `i' ∈ pref`,
+    and the immediately preceding iteration `iPrev`. -/
+theorem loopIters_split_props {iv : Interval} {step : Int} {iters pref rest : List Int} {i : Int}
+    (hstep : 0 < step)
+    (hIters : loopIters iv step = some iters)
+    (hSplit : iters = pref ++ i :: rest) :
+    i = iv.min + (pref.length : Int) * step ∧
+    iv.min ≤ i ∧
+    (∀ i' ∈ pref, i' + step - 1 < i) ∧
+    (∀ pref' iPrev, pref = pref' ++ [iPrev] → iPrev = i - step) := by
+  unfold loopIters at hIters
+  have hne : (step == 0) = false := by simp [show step ≠ 0 by omega]
+  simp only [hne, hstep, ↓reduceIte, Bool.false_eq_true] at hIters
+  split at hIters
+  · simp only [Option.some.injEq] at hIters
+    set count : Nat := ((iv.max - iv.min) / step + 1).toNat
+    have hGetAt : ∀ k, k < iters.length → iters[k]? = some (iv.min + (k : Int) * step) := by
+      intro k hk
+      have hkC : k < count := by rw [← hIters] at hk; simpa using hk
+      rw [← hIters, List.getElem?_map, List.getElem?_range hkC]; rfl
+    have hGetI : iters[pref.length]? = some i := by
+      rw [hSplit, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+    have hPrefLt : pref.length < iters.length := (List.getElem?_eq_some_iff.mp hGetI).1
+    have hIEq : i = iv.min + (pref.length : Int) * step :=
+      Option.some.inj (hGetI.symm.trans (hGetAt pref.length hPrefLt))
+    have hNonneg : 0 ≤ (pref.length : Int) * step := Int.mul_nonneg (Int.natCast_nonneg _) (by omega)
+    refine ⟨hIEq, by omega, ?_, ?_⟩
+    · intro i' hi'
+      obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hi'
+      have hGetK : iters[k]? = some i' := by
+        rw [hSplit, List.getElem?_append_left hk, List.getElem?_eq_getElem hk, hgk]
+      have hI'Eq : i' = iv.min + (k : Int) * step :=
+        Option.some.inj (hGetK.symm.trans (hGetAt k (Nat.lt_trans hk hPrefLt)))
+      have hk1Le : ((k + 1 : Nat) : Int) ≤ (pref.length : Int) := Int.ofNat_le.mpr hk
+      have hMulLe : ((k + 1 : Nat) : Int) * step ≤ (pref.length : Int) * step :=
+        Int.mul_le_mul_of_nonneg_right hk1Le (by omega)
+      have hStepAdd : (k : Int) * step + step = ((k + 1 : Nat) : Int) * step := by
+        push_cast; rw [Int.add_mul, Int.one_mul]
+      omega
+    · intro pref' iPrev hEqP
+      have hLenP : pref.length = pref'.length + 1 := by rw [hEqP]; simp
+      have hGetPrev : iters[pref'.length]? = some iPrev := by
+        rw [hSplit, hEqP, List.append_assoc, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+      have hPrevEq : iPrev = iv.min + (pref'.length : Int) * step :=
+        Option.some.inj (hGetPrev.symm.trans (hGetAt pref'.length (by omega)))
+      have hMulStep : (pref.length : Int) * step = (pref'.length : Int) * step + step := by
+        rw [hLenP]; push_cast; rw [Int.add_mul, Int.one_mul]
+      omega
+  · simp only [Option.some.injEq] at hIters
+    rw [← hIters] at hSplit
+    have := congrArg List.length hSplit
+    simp at this
+
+/-- Helper: `foldCoord` with `CoordMap.identity` equals `foldCoord` directly. -/
+theorem foldCoord_toAllocCoord_identity {b : BufferVal} {allocDims : List DimVal}
+    (hLen : allocDims.length = b.dims.length)
+    (hCM : b.coordMap = CoordMap.identity b.dims.length) (c : Coord) :
+    foldCoord allocDims (b.toAllocCoord c) = foldCoord allocDims c := by
+  unfold foldCoord
+  apply List.map_congr_left
+  intro p hp
+  obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hp
+  have hkA : k < allocDims.length := by simpa using hk
+  rw [List.getElem_zipIdx] at hgk; rw [← hgk]; simp only [Nat.zero_add]
+  have hToA : (b.toAllocCoord c).getD k 0 = c.getD k 0 := by
+    unfold BufferVal.toAllocCoord
+    rw [hCM]
+    have hEval : (CoordMap.identity b.dims.length).eval c = canonCoord b.dims.length c := by
+      unfold CoordMap.identity CoordMap.eval canonCoord
+      apply List.ext_getElem (by simp)
+      intro j hj1 hj2
+      simp [AxisExpr.eval, AxisExpr.var]
+    rw [hEval, canonCoord_getD (by omega)]
+  rw [hToA]
+
 /-- **Main Scope Recursion Soundness (`makeLoop_sound`)**:
     handles both root (`r = 0`, where `parentOf 0 = 0`) and loop scopes (`r ≥ 1`, executed at `parentOf r`). -/
 theorem makeLoop_sound {ctx : SimCtx} :
@@ -13399,40 +16823,42 @@ theorem makeLoop_sound {ctx : SimCtx} :
       (r = 0 → LiveBeforeScope ctx 0 live) →
       (1 ≤ r → LiveComplete ctx (ctx.spec.loops.parentOf r) live) →
       ScopePreDone ctx r env done [] →
-      EvalStmt ctx.rtEnv env st (makeLoop ctx.ap fuel r) (.ok st') →
+      EvalStmt ctx.rtEnv env st (makeLoop ctx.fp fuel r) (.ok st') →
       ∃ done' : DonePred,
         SimInv ctx (ctx.spec.loops.parentOf r) env live done' st' ∧
-        ChildLoopPostDone ctx (ctx.spec.loops.parentOf r) r env done done' ∧
+        ChildLoopPostDone ctx (ctx.spec.loops.parentOf r) r live env done done' ∧
         st.heap.allocs.length ≤ st'.heap.allocs.length
   | 0, r, _, _, _, _, _, _, hFuel, _, _, _, _, _ => by omega
   | fuel + 1, r, env, live, done, st, st', hrLt, hFuel, hInvIn, hLBS0, hLCPar, hPreIn, hEv => by
     have hv := ctx.ha.resolved_valid
-    -- Shared helper for executing `body1 = (scopeOwnedNodes ap r).foldr emitBufferDecl (Stmt.mkBlock itemStmts)`
+    have hSpec := ctx.ha.spec_eq
+    -- Shared helper for executing `body1 = (scopeOwnedNodes ap r).foldr (emitBufferDecl fp) (Stmt.mkBlock itemStmts)`
     -- at scope `r` once we have `SimInv ctx r env_r live_r done_r st_r`, `LiveBeforeScope ctx r live_r`,
-    -- and `ScopePreDone ctx r env_r done_r []`!
+    -- `ScopePreDone ctx r env_r done_r []`, and `SlideCarryInv ctx r env_r done_r []`!
     let itemFn : ScopeItem → Stmt := fun item =>
       match item with
-      | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.ap sf | none => .nop
-      | .childLoop childRef => makeLoop ctx.ap fuel childRef
+      | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.fp sf | none => .nop
+      | .childLoop childRef => makeLoop ctx.fp fuel childRef
     have hBody1Sound : ∀ (env_r : Env) (live_r : LiveMap) (done_r : DonePred) (st_r st_o : RuntimeState),
         SimInv ctx r env_r live_r done_r st_r →
         LiveBeforeScope ctx r live_r →
         ScopePreDone ctx r env_r done_r [] →
+        SlideCarryInv ctx r env_r done_r [] →
         EvalStmt ctx.rtEnv env_r st_r
-          ((scopeOwnedNodes ctx.ap r).foldr emitBufferDecl (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn)))
+          ((scopeOwnedNodes ctx.ap r).foldr (emitBufferDecl ctx.fp) (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn)))
           (.ok st_o) →
         ∃ done_o : DonePred,
           SimInv ctx r env_r live_r done_o st_o ∧
-          ScopePostDone ctx r env_r done_r done_o ∧
+          ScopePostDone ctx r live_r env_r done_r done_o ∧
           st_r.heap.allocs.length ≤ st_o.heap.allocs.length := by
-      intro env_r live_r done_r st_r st_o hInvR hLBSR hPreR hEvB1
+      intro env_r live_r done_r st_r st_o hInvR hLBSR hPreR hSlideR hEvB1
       obtain ⟨hOwnedNd, hOwnedCov⟩ := scopeOwnedNodes_props (ctx := ctx) (r := r)
       have hNoneOwned : ∀ n ∈ scopeOwnedNodes ctx.ap r, live_r n.sym = none := by
         intro n hn
         obtain ⟨_, _, hbSym, hStEq, _⟩ := mem_scopeOwnedNodes_props hrLt hn
         exact hbSym ▸ hLBSR.2 n.expr (hbSym ▸ hStEq)
-      apply scopeOwnedNodes_sound (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInvR hPreR _ hEvB1
-      intro env_f live_f done_in st_in st_out hInvF hPreF _ hLvOut hLvIn _ _ hEvItems
+      apply scopeOwnedNodes_sound (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInvR hPreR hSlideR _ hEvB1
+      intro env_f live_f done_in st_in st_out hInvF hPreF hSlideF _ hLvOut hLvIn _ _ hEvItems
       have hLCF : LiveComplete ctx r live_f := by
         intro b hInt hStAnc
         by_cases hStEq : ctx.ap.resolved.storeAt b.sym = r
@@ -13451,22 +16877,24 @@ theorem makeLoop_sound {ctx : SimCtx} :
           ctx.ap.resolved.scopeItems r = pref ++ suff →
           SimInv ctx r env_f live_f curDone curSt →
           ScopePreDone ctx r env_f curDone pref →
-          (∀ v c, done_in v c → curDone v c) →
+          SlideCarryInv ctx r env_f curDone pref →
+          DonePreserved ctx r live_f done_in curDone →
           EvalStmts ctx.rtEnv env_f curSt (suff.map itemFn) (.ok st_out) →
           ∃ done_out,
             SimInv ctx r env_f live_f done_out st_out ∧
-            ScopePostDone ctx r env_f done_in done_out ∧
+            ScopePostDone ctx r live_f env_f done_in done_out ∧
             curSt.heap.allocs.length ≤ st_out.heap.allocs.length by
-        exact this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF (fun _ _ h => h) hEvItems
+        exact this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF hSlideF
+          (DonePreserved.refl ctx r live_f done_in) hEvItems
       intro pref suff
       induction suff generalizing pref with
       | nil =>
-        intro curDone curSt hSplit hInvC hPreC hMono hEvS
+        intro curDone curSt hSplit hInvC hPreC _ hPres hEvS
         cases hEvS
         rw [List.append_nil] at hSplit
-        exact ⟨curDone, hInvC, (hSplit ▸ hPreC).to_scopePostDone hrLt hMono, Nat.le_refl _⟩
+        exact ⟨curDone, hInvC, (hSplit ▸ hPreC).to_scopePostDone hrLt hPres, Nat.le_refl _⟩
       | cons it rest ih =>
-        intro curDone curSt hSplit hInvC hPreC hMono hEvS
+        intro curDone curSt hSplit hInvC hPreC hSlideC hPres hEvS
         cases hEvS with
         | cons_ok hIt hRest =>
           have hItMem : it ∈ ctx.ap.resolved.scopeItems r := by rw [hSplit]; simp
@@ -13482,10 +16910,10 @@ theorem makeLoop_sound {ctx : SimCtx} :
               hOrigEq.symm ▸ hPreC.to_preFuncInputsDone hrLt hfMem hSplit
             obtain ⟨done1, hInv1, hPost1, hLen1⟩ :=
               emitFunc_sound hInvC hLCF hsfMem (hOrigEq.symm ▸ hCompF) hPreF' hIt
-            have hPre1 := hPreC.step_directFunc hfMem (hOrigEq ▸ hPost1)
+            obtain ⟨hPre1, hSlide1⟩ := hPreC.step_directFunc hInvC hLCF hfMem hSplit hSlideC (hOrigEq ▸ hPost1)
             obtain ⟨done_out, hInvO, hPostO, hLenO⟩ :=
-              ih (pref ++ [.directFunc f.id]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1
-                (fun v c h => hPost1.1 v c (hMono v c h)) hRest
+              ih (pref ++ [.directFunc f.id]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
+                (hPres.trans hPost1.1) hRest
             exact ⟨done_out, hInvO, hPostO, Nat.le_trans hLen1 hLenO⟩
           | childLoop c =>
             obtain ⟨hc1, hcLt, hParC⟩ := hItSnd
@@ -13499,29 +16927,40 @@ theorem makeLoop_sound {ctx : SimCtx} :
               makeLoop_sound fuel c hcLt hFuelC (hParC.symm ▸ hInvC)
                 (fun hc0 => absurd hc0 (Nat.ne_of_gt hc1)) (fun _ => hParC.symm ▸ hLCF) hPreC' hIt
             rw [hParC] at hInv1 hPost1
-            have hPre1 := hPreC.step_childLoop hPost1
+            obtain ⟨hPre1, hSlide1⟩ := hPreC.step_childLoop hInvC hLCF hc1 hcLt hParC hSplit hSlideC hPost1
+            have hPresC : DonePreserved ctx r live_f curDone done1 :=
+              DonePreserved.lift_parent (LoopNest.Ancestor.step (Nat.ne_of_gt hc1) (hParC.symm ▸ LoopNest.Ancestor.refl r))
+                (fun _ => rfl) (fun _ _ _ h1 h2 => by rw [h1, Option.some.injEq] at h2; subst h2; exact ⟨rfl, fun _ h => h⟩)
+                hPost1.1
             obtain ⟨done_out, hInvO, hPostO, hLenO⟩ :=
-              ih (pref ++ [.childLoop c]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1
-                (fun v c h => hPost1.1 v c (hMono v c h)) hRest
+              ih (pref ++ [.childLoop c]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
+                (hPres.trans hPresC) hRest
             exact ⟨done_out, hInvO, hPostO, Nat.le_trans hLen1 hLenO⟩
     -- Now dispatch `r = 0` vs `r ≥ 1`!
     by_cases hr0 : r = 0
     · subst hr0
-      have hPar0 : ctx.spec.loops.parentOf 0 = 0 := rfl
       simp only [makeLoop, beq_self_eq_true, ↓reduceIte] at hEv
-      obtain ⟨done', hInv', hPost', hLen'⟩ := hBody1Sound env live done st st' hInvIn (hLBS0 rfl) hPreIn hEv
-      exact ⟨done', hInv', hPost', hLen'⟩
+      obtain ⟨done', hInv', hPost', hLen'⟩ :=
+        hBody1Sound env live done st st' hInvIn (hLBS0 rfl) hPreIn (fun h => absurd h (by decide)) hEv
+      exact ⟨done', hInv', ⟨hPost'.1, hPost'.2.1⟩, hLen'⟩
     · have hr1 : 1 ≤ r := Nat.pos_of_ne_zero hr0
       have hne0 : (r == 0) = false := beq_false_of_ne hr0
-      obtain ⟨sa, _, hFind, _, _, hLvEq, hStSafe, hMwSafe, hLBSafe, _, _⟩ := ctx.ha.scopes_complete r hr1 hrLt
-      simp only [makeLoop, hne0, Bool.false_eq_true, ↓reduceIte, hFind] at hEv
-      -- Unwrap optional `.check (.lt (.const 0) sa.step)` and extract `step > 0`!
+      obtain ⟨sa, _, hFind, _, _, hLvEq, hStSafe, hMwSafe, _, _, _⟩ := ctx.ha.scopes_complete r hr1 hrLt
+      obtain ⟨sfi, sa', hSfi, hSa', _, _, _, hLBSafe, hLBBnd, _, _, hLBCov⟩ :=
+        ctx.hf.scopeFolds_complete r hr1 hrLt
+      rw [hFind, Option.some.injEq] at hSa'; subst sa'
+      simp only [makeLoop, hne0, Bool.false_eq_true, ↓reduceIte, hFind, hSfi] at hEv
       set tile : IntervalExpr := ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
-      set body1 := (scopeOwnedNodes ctx.ap r).foldr emitBufferDecl (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn))
-      set body2 := emitLoopCrops ctx.ap r body1
+      set body1 := (scopeOwnedNodes ctx.ap r).foldr (emitBufferDecl ctx.fp) (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn))
+      set body2 := emitLoopCrops ctx.fp r body1
       set body3 := (ctx.ap.resolved.loopCrops r).foldr (fun (buf, dim) acc => .cropDim buf buf dim tile acc) body2
-      set loopStmt : Stmt := .loop sa.loopVar sa.maxWorkers sa.loopBounds (some sa.step) body3
-      have hLoopAndPos : EvalStmt ctx.rtEnv env st loopStmt (.ok st') ∧
+      set loopStmt : Stmt := .loop sa.loopVar sa.maxWorkers sfi.loopBounds (some sa.step) body3
+      set withOrigMin : Stmt :=
+        match sfi.origMinVar? with
+        | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] loopStmt false false none
+        | none => loopStmt
+      -- Unwrap optional `.check (.lt (.const 0) sa.step)` and extract `step > 0`!
+      have hWithOMVAndPos : EvalStmt ctx.rtEnv env st withOrigMin (.ok st') ∧
           ∀ step : Int, evalPureInt ctx.opEnv.exprFns env sa.step = .ok step → 0 < step := by
         by_cases hStat : isStaticPosConst sa.step = true
         · simp only [hStat, ↓reduceIte] at hEv
@@ -13534,15 +16973,15 @@ theorem makeLoop_sound {ctx : SimCtx} :
           | var _ | bufField _ _ | constBuf _ | letE _ _ | binOp _ _ _ | not _ | select _ _ _ | intrinsic _ _ | call _ _ =>
             simp [isStaticPosConst, hSE] at hStat
         · simp only [hStat, Bool.false_eq_true, ↓reduceIte] at hEv
-          obtain ⟨st1, hChks, hLoop⟩ :=
-            (evalStmt_mkBlock_ok_snoc_iff (xs := [.check (.lt (.const 0) sa.step)]) (body := loopStmt)).mp hEv
+          obtain ⟨st1, hChks, hBodyOMV⟩ :=
+            (evalStmt_mkBlock_ok_snoc_iff (xs := [.check (.lt (.const 0) sa.step)]) (body := withOrigMin)).mp hEv
           have hChk := evalStmts_singleton_iff.mp hChks
           cases hChk with
           | check_pass hEvC hTr =>
             have hPureC : isPureExpr (.lt (.const 0) sa.step) = true := by simp [Expr.lt, isPureExpr, hStSafe.1]
             obtain ⟨hPureEv, hSt1Eq⟩ := (evalExpr_of_pure_ok_iff hPureC).mp hEvC
             subst st1
-            refine ⟨hLoop, fun step hEvS => ?_⟩
+            refine ⟨hBodyOMV, fun step hEvS => ?_⟩
             have hC0 : evalPureInt ctx.opEnv.exprFns env (.const 0) = .ok 0 := by
               simp [evalPureInt, evalPureExpr, evalExpr, Except.map, bind, Except.bind]
             have hLtEv := evalPureInt_binOp (op := .lt) (fnEnv := ctx.opEnv.exprFns) (ρ := env) hStSafe.1 hC0 hEvS
@@ -13560,202 +16999,446 @@ theorem makeLoop_sound {ctx : SimCtx} :
             subst hPureEv
             simp only [evalExpr_ofBool_truthy, decide_eq_true_eq] at hTr
             exact hTr
-      obtain ⟨hLoop, hStepPosFn⟩ := hLoopAndPos
-      dsimp only [loopStmt] at hLoop
-      cases hLoop with
-      | loop hEvMw hEvLB hEvStp hIters hLoopIters =>
-        rename_i st1 st2 st3 mw step iv iters
-        have hSt1Eq : st1 = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hMwSafe.1).mp hEvMw).2
-        subst st1
-        obtain ⟨hEvLBPure, hSt2Eq⟩ := (evalIntervalExpr_of_pure_ok_iff (intervalSafe_true_of_scope hLBSafe)).mp hEvLB
-        subst st2
-        have hEvStp' : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) env st sa.step = .ok (step, st3) := hEvStp
-        obtain ⟨hEvStpPure, hSt3Eq⟩ := (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hStSafe.1).mp hEvStp'
-        subst st3
-        have hEvStpOp : evalPureInt ctx.opEnv.exprFns env sa.step = .ok step := ctx.hRef.exprFns_eq ▸ hEvStpPure
-        have hStepPos : 0 < step := hStepPosFn step hEvStpOp
-        have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size :=
-          Nat.lt_trans (LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt) hrLt
-        -- Induct over `EvalLoopIters` tracking `doneIters`!
-        obtain ⟨hLCNNd, hLCNDisj, hCovOut, hCovInt⟩ := loopCropNodes_cover_props hr1 hrLt hInvIn
-        have hIterSound : ∀ (pref suff : List Int) (curDone : DonePred) (curSt : RuntimeState),
-            iters = pref ++ suff →
-            SimInv ctx (ctx.spec.loops.parentOf r) env live curDone curSt →
-            (∀ v c, done v c → curDone v c) →
-            (∀ i ∈ pref, ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
+      obtain ⟨hWithOMV, hStepPosFn⟩ := hWithOMVAndPos
+      have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
+      have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size := Nat.lt_trans hParLtR hrLt
+      have hNotAncPar : ¬ ctx.spec.loops.Ancestor r (ctx.spec.loops.parentOf r) := by
+        intro hA; exact Nat.not_le.mpr hParLtR (LoopNest.Ancestor_le hv.tree_wf hParLt hA)
+      -- Unwrap `withOrigMin` + `.loop` together to obtain `loopEnv`, `step > 0`, `iv`, `iters`, `hInvLoop`, `hLoopIters`!
+      have hUnwrapLoop : ∃ (loopEnv : Env) (step : Int) (iv : Interval) (iters : List Int),
+          (∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → loopEnv w = env w) ∧
+          SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live done st ∧
+          (∀ done' st', SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live done' st' →
+            SimInv ctx (ctx.spec.loops.parentOf r) env live done' st') ∧
+          evalPureInt ctx.opEnv.exprFns loopEnv sa.step = .ok step ∧ 0 < step ∧
+          evalPureInterval ctx.opEnv.exprFns loopEnv sfi.loopBounds = .ok (some iv.min, some iv.max) ∧
+          (∀ mv, sfi.origMinVar? = some mv → loopEnv mv = some (.int iv.min)) ∧
+          loopIters iv step = some iters ∧
+          EvalLoopIters ctx.rtEnv loopEnv st sa.loopVar body3 iters (.ok st') := by
+        cases hOmv : sfi.origMinVar? with
+        | none =>
+          simp only [withOrigMin, hOmv, loopStmt] at hWithOMV
+          cases hWithOMV with
+          | loop hEvMw hEvLB hEvStp hIters hLoopIters =>
+            rename_i st1 st2 st3 mw step iv iters
+            have hSt1Eq : st1 = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hMwSafe.1).mp hEvMw).2
+            subst st1
+            obtain ⟨hEvLBPure, hSt2Eq⟩ := (evalIntervalExpr_of_pure_ok_iff (intervalSafe_true_of_foldScope hLBSafe)).mp hEvLB
+            subst st2
+            have hEvStp' : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) env st sa.step = .ok (step, st3) := hEvStp
+            obtain ⟨hEvStpPure, hSt3Eq⟩ := (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hStSafe.1).mp hEvStp'
+            subst st3
+            have hEvStpOp : evalPureInt ctx.opEnv.exprFns env sa.step = .ok step := ctx.hRef.exprFns_eq ▸ hEvStpPure
+            exact ⟨env, step, iv, iters, fun _ _ => rfl, hInvIn, fun _ _ h => h, hEvStpOp, hStepPosFn step hEvStpOp,
+              ctx.hRef.exprFns_eq ▸ hEvLBPure, fun _ hm => by simp at hm, hIters, hLoopIters⟩
+        | some mv =>
+          simp only [withOrigMin, hOmv, loopStmt] at hWithOMV
+          cases hWithOMV with
+          | let_stmt hEvLets hLoopBody =>
+            rename_i envL stL
+            have hMinSome : ∃ eMin, sfi.loopBounds.min = some eMin := by
+              simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hLBBnd
+              exact hLBBnd.1
+            obtain ⟨eMin, hEMin⟩ := hMinSome
+            have hEMinSafe := hLBSafe.1 eMin hEMin
+            simp only [evalLetExprBindings, hEMin, Option.getD_some, bind, Except.bind] at hEvLets
+            cases hEvMin : evalExpr ctx.rtEnv.exprFns (fun _ => true) env st eMin with
+            | error _ => simp [hEvMin] at hEvLets
+            | ok q =>
+              rcases q with ⟨rv, st1⟩
+              simp only [hEvMin, Except.ok.injEq, Prod.mk.injEq] at hEvLets
+              rcases hEvLets with ⟨rfl, rfl⟩
+              obtain ⟨hPureMin, hSt1Eq⟩ := (evalExpr_of_pure_ok_iff hEMinSafe.1).mp hEvMin
+              subst st1
+              simp only [applyLetEnv] at hLoopBody
+              cases hLoopBody with
+              | loop hEvMw hEvLB hEvStp hIters hLoopIters =>
+                rename_i st1 st2 st3 mw step iv iters
+                have hSt1Eq' : st1 = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hMwSafe.1).mp hEvMw).2
+                subst st1
+                obtain ⟨hEvLBPure, hSt2Eq⟩ := (evalIntervalExpr_of_pure_ok_iff (intervalSafe_true_of_foldScope hLBSafe)).mp hEvLB
+                subst st2
+                have hEvStp' : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) (env.set mv rv) st sa.step = .ok (step, st3) := hEvStp
+                obtain ⟨hEvStpPure, hSt3Eq⟩ := (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hStSafe.1).mp hEvStp'
+                subst st3
+                have hAgPar : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → (env.set mv rv) w = env w :=
+                  fun w hw => Env.set_ne env _ (origMinVar_ne_of_okVarAtFoldScope_not_anc ctx.hf hr1 hrLt hParLt hNotAncPar hSfi hOmv hw)
+                -- Deduce `rv = .int iv.min` because `eMin` evaluates identically in `env` and `env.set mv rv`!
+                have hEvLBOp : evalPureInterval ctx.opEnv.exprFns (env.set mv rv) sfi.loopBounds = .ok (some iv.min, some iv.max) :=
+                  ctx.hRef.exprFns_eq ▸ hEvLBPure
+                have hEvMinInt : evalPureInt ctx.opEnv.exprFns (env.set mv rv) eMin = .ok iv.min := by
+                  unfold evalPureInterval at hEvLBOp; rw [hEMin] at hEvLBOp
+                  cases h1 : evalPureInt ctx.opEnv.exprFns (env.set mv rv) eMin with
+                  | error _ => simp [h1, bind, Except.bind, Except.map] at hEvLBOp
+                  | ok v1 =>
+                    simp only [h1, bind, Except.bind, Except.map] at hEvLBOp
+                    cases h2 : sfi.loopBounds.max with
+                    | none => simp [h2] at hEvLBOp
+                    | some eMax =>
+                      cases h3 : evalPureInt ctx.opEnv.exprFns (env.set mv rv) eMax with
+                      | error _ => simp [h2, h3] at hEvLBOp
+                      | ok v2 => simp only [h2, h3, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at hEvLBOp; exact hEvLBOp.1 ▸ rfl
+                have hEvMinOp : evalPureExpr ctx.opEnv.exprFns (env.set mv rv) eMin = .ok (.int iv.min) := by
+                  unfold evalPureInt at hEvMinInt
+                  cases h1 : evalPureExpr ctx.opEnv.exprFns (env.set mv rv) eMin with
+                  | error _ => simp [h1, bind, Except.bind] at hEvMinInt
+                  | ok rv1 => cases rv1 with
+                    | int n => simp only [h1, bind, Except.bind, Except.ok.injEq] at hEvMinInt; subst n; rfl
+                    | buf _ | ptr _ | task _ => simp [h1, bind, Except.bind] at hEvMinInt
+                have hEvMinAg : evalPureExpr ctx.opEnv.exprFns (env.set mv rv) eMin = evalPureExpr ctx.opEnv.exprFns env eMin :=
+                  evalPureExpr_agreeOn ctx.opEnv.exprFns eMin (fun w hw => hAgPar w (hEMinSafe.2.2 w hw))
+                have hRvEq : rv = .int iv.min := by
+                  have h1 : evalPureExpr ctx.opEnv.exprFns env eMin = .ok rv := ctx.hRef.exprFns_eq ▸ hPureMin
+                  have h2 := hEvMinAg.symm.trans hEvMinOp
+                  rw [h1, Except.ok.injEq] at h2; exact h2
+                subst rv
+                have hEvStpOp : evalPureInt ctx.opEnv.exprFns (env.set mv (.int iv.min)) sa.step = .ok step :=
+                  ctx.hRef.exprFns_eq ▸ hEvStpPure
+                have hAg0Par : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → (env.set mv (.int iv.min)) w = env w :=
+                  fun w hw0 => hAgPar w (okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt)
+                    ((okVarAtFoldScope_zero_iff ctx.hf).mpr hw0))
+                have hEvStpEnv : evalPureInt ctx.opEnv.exprFns env sa.step = .ok step :=
+                  (evalPureInt_agreeOn_scope hStSafe hAg0Par).symm.trans hEvStpOp
+                exact ⟨env.set mv (.int iv.min), step, iv, iters, hAgPar,
+                  hInvIn.set_origMinVar hr1 hrLt hSfi hOmv iv.min,
+                  fun _ _ hI => hI.drop_origMinVar hr1 hrLt hSfi hOmv,
+                  hEvStpOp, hStepPosFn step hEvStpEnv, hEvLBOp,
+                  fun mv' hm' => by simp only [Option.some.injEq] at hm'; subst mv'; simp [Env.set],
+                  hIters, hLoopIters⟩
+      obtain ⟨loopEnv, step, iv, iters, hAgLoop, hInvLoop, hDropInv, hEvStpLoop, hStepPos,
+        hEvLBLoop, hBindOMVLoop, hIters, hLoopIters⟩ := hUnwrapLoop
+      have hLBParLoop : ∀ sfi', ctx.fp.findScopeFold? r = some sfi' →
+          ∃ lbLo lbHi, evalPureInterval ctx.opEnv.exprFns loopEnv sfi'.loopBounds = .ok (some lbLo, some lbHi) ∧
+            ∀ mv, sfi'.origMinVar? = some mv → loopEnv mv = some (.int lbLo) := by
+        intro sfi' hF'
+        rw [hSfi, Option.some.injEq] at hF'; subst sfi'
+        exact ⟨iv.min, iv.max, hEvLBLoop, hBindOMVLoop⟩
+      -- Induct over `EvalLoopIters` tracking `DonePreserved`, `hPrefDone`, and `hPrevRaw` (for sliding windows)!
+      obtain ⟨hLCNNd, hLCNDisj, hCovOut, hCovInt⟩ := loopCropNodes_cover_props hr1 hrLt hInvLoop
+      have hIterSound : ∀ (pref suff : List Int) (curDone : DonePred) (curSt : RuntimeState),
+          iters = pref ++ suff →
+          SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live curDone curSt →
+          DonePreserved ctx r live done curDone →
+          (∀ i' ∈ pref, ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
+            ∀ o ∈ f.outputs, EscapesScope ctx r o.buffer →
+              ∀ d, (o.buffer, d) ∈ ctx.ap.resolved.loopCrops r →
+                ∀ parBox eParBox, ctx.fp.curBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
+                  evalPureBox ctx.opEnv.exprFns loopEnv parBox = .ok eParBox →
+                  ∀ c : Coord, MathBuf.CoordInOptBox eParBox c →
+                    i' ≤ c.getD d 0 → c.getD d 0 ≤ i' + step - 1 → curDone o.buffer c) →
+          (∀ pref' iPrev, pref = pref' ++ [iPrev] →
+            ∀ b ∈ ctx.spec.buffers, ∀ si, ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+              ∀ rawB eRawPrev, ctx.fp.rawBoundsAt r b.sym = some rawB →
+                evalPureBox ctx.opEnv.exprFns (loopEnv.set sa.loopVar (.int iPrev)) rawB = .ok eRawPrev →
+                ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → curDone b.sym c) →
+          EvalLoopIters ctx.rtEnv loopEnv curSt sa.loopVar body3 suff (.ok st') →
+          ∃ done' : DonePred,
+            SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live done' st' ∧
+            DonePreserved ctx r live done done' ∧
+            (∀ i' ∈ iters, ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
               ∀ o ∈ f.outputs, EscapesScope ctx r o.buffer →
                 ∀ d, (o.buffer, d) ∈ ctx.ap.resolved.loopCrops r →
-                  ∀ parBox eParBox, ctx.ap.scopeBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
-                    evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox →
+                  ∀ parBox eParBox, ctx.fp.curBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
+                    evalPureBox ctx.opEnv.exprFns loopEnv parBox = .ok eParBox →
                     ∀ c : Coord, MathBuf.CoordInOptBox eParBox c →
-                      i ≤ c.getD d 0 → c.getD d 0 ≤ i + step - 1 → curDone o.buffer c) →
-            EvalLoopIters ctx.rtEnv env curSt sa.loopVar body3 suff (.ok st') →
-            ∃ done' : DonePred,
-              SimInv ctx (ctx.spec.loops.parentOf r) env live done' st' ∧
-              (∀ v c, done v c → done' v c) ∧
-              (∀ i ∈ iters, ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
+                      i' ≤ c.getD d 0 → c.getD d 0 ≤ i' + step - 1 → done' o.buffer c) ∧
+            curSt.heap.allocs.length ≤ st'.heap.allocs.length := by
+        intro pref suff
+        induction suff generalizing pref with
+        | nil =>
+          intro curDone curSt hSplit hInvC hPres hPrefDone _ hEvL
+          cases hEvL
+          rw [List.append_nil] at hSplit
+          exact ⟨curDone, hInvC, hPres, hSplit ▸ hPrefDone, Nat.le_refl _⟩
+        | cons i rest ih =>
+          intro curDone curSt hSplit hInvC hPres hPrefDone hPrevRaw hEvL
+          cases hEvL with
+          | cons_ok hIterBody hRestL =>
+            obtain ⟨hIEq, hLbLeI, hPrefLtI, hPrevEq⟩ := loopIters_split_props hStepPos hIters hSplit
+            have hEnt0 := EnterLoopInv.init hr1 hrLt hFind hInvC (hLCPar hr1) i hEvStpLoop hStepPos hLBParLoop
+            obtain ⟨envC, liveC, hEntC, hIffC⟩ :=
+              loopCrops_enter_iff hFind (ctx.ap.resolved.loopCrops r) (fun _ h => h)
+                (hv.loopCrops_valid r hr1 hrLt).2.1 (fun _ _ => by simp) hEnt0
+            have hEvBody2 := (hIffC _).mp hIterBody
+            obtain ⟨envR, liveR, hEntR, hEvBody1⟩ :=
+              emitLoopCrops_enter_sound hFind (loopCropNodes ctx.ap r) (fun _ h => h) hLCNNd
+                (fun n hn => by simp only [List.append_nil]; exact hLCNDisj n hn) hEntC hEvBody2
+            have hAllCov :
+                (∀ v ∈ ctx.spec.outputs, (∃ f, ctx.spec.findProducer? v = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
+                  v ∈ (loopCropNodes ctx.ap r).map (·.sym) ++ ((ctx.ap.resolved.loopCrops r).map Prod.fst ++ [])) ∧
+                (∀ b, IsInternalBuf ctx.spec b → (live b.sym).isSome = true →
+                  (∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
+                  b.sym ∈ (loopCropNodes ctx.ap r).map (·.sym) ++ ((ctx.ap.resolved.loopCrops r).map Prod.fst ++ [])) := by
+              simp only [List.append_nil]; exact ⟨hCovOut, hCovInt⟩
+            obtain ⟨hInvR, hLBSR⟩ := hEntR.to_simInv hAllCov
+            -- Build `ScopePreDone ctx r envR curDone []` from `hPreIn` + `hPres`!
+            have hPreR : ScopePreDone ctx r envR curDone [] := by
+              have hPreC := hPreIn.preserve_done_nil hrLt
+                (fun v info hLv => let ⟨b, hfb, _, _⟩ := hInvIn.hLiveSound v info hLv; ⟨b, hfb⟩) hPres
+              refine ⟨fun _ _ _ _ _ hM => by simp at hM, ?_⟩
+              intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+              obtain ⟨ob, eob, hOb, hEvOb, hD⟩ := hPreC.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
+              obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
+              have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+              have hSafe := scopeDoneBoundsAt_safe ctx.hf ha hboM.1 (hboM.2 ▸ hOb)
+              have hAncPar : ctx.spec.loops.Ancestor a (ctx.spec.loops.parentOf r) :=
+                (LoopNest.Ancestor_parentOf_of_ne hne hAr).2
+              have hAgA : ∀ v, OkVarAtFoldScope ctx.fp a v → envR v = env v := fun v hvA =>
+                (hEntR.hAgPar v (okVarAtFoldScope_mono hSpec hAncPar hvA)).trans
+                  (hAgLoop v (okVarAtFoldScope_mono hSpec hAncPar hvA))
+              exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAgA).trans hEvOb, hD⟩
+            -- Build `SlideCarryInv ctx r envR curDone []` from `hPrevRaw` + `loopIters_split_props`!
+            have hSlideR : SlideCarryInv ctx r envR curDone [] := by
+              intro _ sa' sfi' lbLo' lbHi' stepVal' i' hSa' hSfi' hEvLB' hEvStp' _ hLV'
+              rw [hFind, Option.some.injEq] at hSa'; subst sa'
+              rw [hSfi, Option.some.injEq] at hSfi'; subst sfi'
+              have hIEq' : i' = i := by
+                have h1 : envR sa.loopVar = some (.int i) := hLvEq.symm ▸ hEntR.hLV
+                rw [h1, Option.some.injEq, RuntimeVal.int.injEq] at hLV'; exact hLV'.symm
+              subst i'
+              have hStepEq' : stepVal' = step := by
+                have h1 := (hEntR.hStep sa hFind).1
+                rw [h1, Except.ok.injEq] at hEvStp'; exact hEvStp'.symm
+              subst stepVal'
+              have hLBEq' : lbLo' = iv.min := by
+                have h1 : evalPureInterval ctx.opEnv.exprFns envR sfi.loopBounds = .ok (some iv.min, some iv.max) :=
+                  (evalPureInterval_agreeOn_foldScope hLBSafe hEntR.hAgPar).trans hEvLBLoop
+                rw [h1, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at hEvLB'
+                exact hEvLB'.1.symm
+              subst lbLo'
+              refine ⟨hLbLeI, fun hLbLt b hb si hSl hSiR _ rawB eRawPrev hRaw hEvPrev c hc => ?_⟩
+              -- Since `iv.min < i = iv.min + pref.length * step`, `pref` is nonempty (`pref = pref' ++ [iPrev]`)!
+              have hPrefNeNil : pref ≠ [] := by
+                intro hNil; subst hNil; simp at hIEq; omega
+              obtain ⟨pref', iPrev, hPrefEq⟩ : ∃ pref' iPrev, pref = pref' ++ [iPrev] := by
+                cases hRev : pref.reverse with
+                | nil => exact absurd (List.reverse_eq_nil_iff.mp hRev) hPrefNeNil
+                | cons last revRest =>
+                  refine ⟨revRest.reverse, last, ?_⟩
+                  have := congrArg List.reverse hRev
+                  simpa using this
+              have hPrevVal : iPrev = i - step := hPrevEq pref' iPrev hPrefEq
+              obtain ⟨rawB', _, hRaw', _, _, _, hRawSafe, _, _⟩ := ctx.hf.bounds_complete r hrLt b hb
+              rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+              have hAgPrev : ∀ w, OkVarAtFoldScope ctx.fp r w →
+                  (loopEnv.set sa.loopVar (.int iPrev)) w = (envR.set sa.loopVar (.int (i - step))) w := by
+                intro w hw
+                by_cases hEqLV : w = sa.loopVar
+                · subst w; simp [Env.set, hPrevVal]
+                · rw [Env.set_ne loopEnv _ hEqLV, Env.set_ne envR _ hEqLV]
+                  exact (hEntR.hAgR w hw (hLvEq ▸ hEqLV)).symm
+              exact hPrevRaw pref' iPrev hPrefEq b hb si hSl hSiR rawB eRawPrev hRaw
+                ((evalPureBox_agreeOn_foldScope hRawSafe hAgPrev).trans hEvPrev) c hc
+            obtain ⟨done1, hInvR1, hPostR1, hLen1⟩ := hBody1Sound envR liveR curDone curSt _ hInvR hLBSR hPreR hSlideR hEvBody1
+            have hInvPar1 := hInvR1.backToParent hEntR
+            have hPresStep : DonePreserved ctx r live curDone done1 :=
+              DonePreserved.lift_parent (LoopNest.Ancestor.refl r) hEntR.hLiveDom
+                (fun v iA iR hA hR => let ⟨_, hD, _, _, _, hSub⟩ := hEntR.hLiveSameBase v iA iR hA hR; ⟨hD, hSub⟩)
+                hPostR1.1
+            -- Update `hPrefDone` with iteration `i` (using `InjectiveStorage` for escaping internal buffers)!
+            have hPref1 : ∀ i' ∈ pref ++ [i], ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
                 ∀ o ∈ f.outputs, EscapesScope ctx r o.buffer →
                   ∀ d, (o.buffer, d) ∈ ctx.ap.resolved.loopCrops r →
-                    ∀ parBox eParBox, ctx.ap.scopeBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
-                      evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox →
+                    ∀ parBox eParBox, ctx.fp.curBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
+                      evalPureBox ctx.opEnv.exprFns loopEnv parBox = .ok eParBox →
                       ∀ c : Coord, MathBuf.CoordInOptBox eParBox c →
-                        i ≤ c.getD d 0 → c.getD d 0 ≤ i + step - 1 → done' o.buffer c) ∧
-              curSt.heap.allocs.length ≤ st'.heap.allocs.length := by
-          intro pref suff
-          induction suff generalizing pref with
-          | nil =>
-            intro curDone curSt hSplit hInvC hMono hPrefDone hEvL
-            cases hEvL
-            rw [List.append_nil] at hSplit
-            exact ⟨curDone, hInvC, hMono, hSplit ▸ hPrefDone, Nat.le_refl _⟩
-          | cons i rest ih =>
-            intro curDone curSt hSplit hInvC hMono hPrefDone hEvL
-            cases hEvL with
-            | cons_ok hIterBody hRestL =>
-              have hEnt0 := EnterLoopInv.init hr1 hrLt hFind hInvC (hLCPar hr1) i hEvStpOp
-              obtain ⟨envC, liveC, hEntC, hIffC⟩ :=
-                loopCrops_enter_iff hFind (ctx.ap.resolved.loopCrops r) (fun _ h => h)
-                  (hv.loopCrops_valid r hr1 hrLt).2.1 (fun _ _ => by simp) hEnt0
-              have hEvBody2 := (hIffC _).mp hIterBody
-              obtain ⟨envR, liveR, hEntR, hEvBody1⟩ :=
-                emitLoopCrops_enter_sound hFind (loopCropNodes ctx.ap r) (fun _ h => h) hLCNNd
-                  (fun n hn => by simp only [List.append_nil]; exact hLCNDisj n hn) hEntC hEvBody2
-              have hAllCov :
-                  (∀ v ∈ ctx.spec.outputs, (∃ f, ctx.spec.findProducer? v = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-                    v ∈ (loopCropNodes ctx.ap r).map (·.sym) ++ ((ctx.ap.resolved.loopCrops r).map Prod.fst ++ [])) ∧
-                  (∀ b, IsInternalBuf ctx.spec b → (live b.sym).isSome = true →
-                    (∃ f, ctx.spec.findProducer? b.sym = some f ∧ ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id)) →
-                    b.sym ∈ (loopCropNodes ctx.ap r).map (·.sym) ++ ((ctx.ap.resolved.loopCrops r).map Prod.fst ++ [])) := by
-                simp only [List.append_nil]; exact ⟨hCovOut, hCovInt⟩
-              obtain ⟨hInvR, hLBSR⟩ := hEntR.to_simInv hAllCov
-              -- Build `ScopePreDone ctx r envR curDone []` from `hPreIn`!
-              have hPreR : ScopePreDone ctx r envR curDone [] := by
-                have hPreC := hPreIn.mono_done hMono
-                refine ⟨fun _ _ _ _ _ hM => by simp at hM, ?_⟩
-                intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
-                obtain ⟨ob, eob, hOb, hEvOb, hD⟩ := hPreC.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
-                obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
-                have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-                obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete a ha bo hboM.1
-                rw [hboM.2, hOb, Option.some.injEq] at hOb'; subst ob'
-                have hAncPar : ctx.spec.loops.Ancestor a (ctx.spec.loops.parentOf r) :=
-                  (LoopNest.Ancestor_parentOf_of_ne hne hAr).2
-                have hAgA : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → envR v = env v :=
-                  fun v hvA => hEntR.hAgPar v (okVarAtScope_mono hAncPar hvA)
-                exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAgA).trans hEvOb, hD⟩
-              obtain ⟨done1, hInvR1, hPostR1, hLen1⟩ := hBody1Sound envR liveR curDone curSt _ hInvR hLBSR hPreR hEvBody1
-              have hInvPar1 := hInvR1.backToParent hEntR
-              -- Update `hPrefDone` with iteration `i`!
-              have hPref1 : ∀ i' ∈ pref ++ [i], ∀ f ∈ ctx.spec.funcs, ctx.spec.loops.Ancestor r (ctx.ap.resolved.computeAt f.id) →
-                  ∀ o ∈ f.outputs, EscapesScope ctx r o.buffer →
-                    ∀ d, (o.buffer, d) ∈ ctx.ap.resolved.loopCrops r →
-                      ∀ parBox eParBox, ctx.ap.scopeBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox →
-                        evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox →
-                        ∀ c : Coord, MathBuf.CoordInOptBox eParBox c →
-                          i' ≤ c.getD d 0 → c.getD d 0 ≤ i' + step - 1 → done1 o.buffer c := by
-                intro i' hi' f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParB c hcPar hLoI hHiI
-                simp only [List.mem_append, List.mem_singleton] at hi'
-                rcases hi' with hOldI | hEqI
-                · exact hPostR1.1 _ _ (hPrefDone i' hOldI f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParB c hcPar hLoI hHiI)
-                · subst i'
-                  obtain ⟨curBox, eCurBox, hCurB, hEvCurB, hD1⟩ := hPostR1.2 f hf hAf o ho hEsc
-                  obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
-                  have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-                  obtain ⟨parBox', hParB', _, hParSafe, hParBnd⟩ := ctx.ha.scopeBounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
-                  rw [hboM.2, hParB, Option.some.injEq] at hParB'; subst parBox'
-                  have hEvParR : evalPureBox ctx.opEnv.exprFns envR parBox = .ok eParBox :=
-                    (evalPureBox_agreeOn_scope hParSafe hEntR.hAgPar).trans hEvParB
-                  obtain ⟨_, hTiled, _, _, _⟩ :=
-                    ctx.ha.scopeBounds_rel_parent r hr1 hrLt sa hFind bo hboM.1 parBox curBox (hboM.2.symm ▸ hParB) (hboM.2.symm ▸ hCurB)
-                  obtain ⟨piv, hpiv, hCurEq⟩ := hTiled d (hboM.2.symm ▸ hdCrop)
-                  obtain ⟨_, hMapE⟩ := evalPureBox_getElem?_ok hEvParR
-                  obtain ⟨oiP, hGetE, hEvPiv⟩ := hMapE d piv hpiv
-                  have hNotInO : bo.sym ∉ ctx.spec.inputs := fun hin =>
-                    let ⟨_, _, _, hNoP⟩ := hv.inputs_valid bo.sym hin
-                    hNoP f hf o ho hboM.2.symm
-                  have hPivBnd := List.all_eq_true.mp (hParBnd hNotInO) piv (List.mem_of_getElem? hpiv)
-                  simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hPivBnd
-                  obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hPivBnd
-                  have ⟨pLo, pHi, hOiEq⟩ : ∃ pLo pHi, oiP = (some pLo, some pHi) := by
-                    unfold evalPureInterval at hEvPiv; rw [hL, hH] at hEvPiv
-                    cases h1 : evalPureInt ctx.opEnv.exprFns envR eL with | error _ => simp [h1, Except.map, bind, Except.bind] at hEvPiv | ok lo =>
-                    cases h2 : evalPureInt ctx.opEnv.exprFns envR eH with | error _ => simp [h1, h2, Except.map, bind, Except.bind] at hEvPiv | ok hi =>
-                    simp only [h1, h2, Except.map, bind, Except.bind, Except.ok.injEq] at hEvPiv
-                    exact ⟨lo, hi, hEvPiv.symm⟩
-                  subst oiP
-                  have hLVR : envR sa.loopVar = some (.int i) := hLvEq.symm ▸ hEntR.hLV
-                  have hStpR : evalPureInt ctx.opEnv.exprFns envR sa.step = .ok step := hEntR.hStep sa hFind
-                  have hTileSafe : IntervalSafe (fun _ => True) tile := by
-                    have hStP := exprSafe_mono (fun _ _ => trivial) hStSafe
-                    exact ⟨fun e he => by simp [tile] at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
-                           fun e he => by simp [tile] at he; subst he; exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStP.1], by simp [Expr.sub, Expr.add, exprHasNoBufField, hStP.2.1], fun _ _ => trivial⟩⟩
-                  have hEvTile := (evalTileInterval_ok (td := fun _ => true) (st := curSt) hStSafe.1 hLVR hStpR).2
-                  obtain ⟨hEvSet, hIffCur⟩ := evalPureBox_set_intersect hEvParR hpiv hGetE hTileSafe hEvTile
-                  rw [← hCurEq, hEvCurB, Except.ok.injEq] at hEvSet
-                  exact hD1 c (hEvSet ▸ (hIffCur c).mpr ⟨hcPar, hLoI, hHiI⟩)
-              obtain ⟨done', hInv', hMono', hAll', hLen'⟩ :=
-                ih (pref ++ [i]) done1 _ (by rw [hSplit]; simp) hInvPar1
-                  (fun v c h => hPostR1.1 v c (hMono v c h)) hPref1 hRestL
-              exact ⟨done', hInv', hMono', hAll', Nat.le_trans hLen1 hLen'⟩
-        obtain ⟨done', hInv', hMono', hAll', hLen'⟩ :=
-          hIterSound [] iters done st rfl hInvIn (fun _ _ h => h) (fun _ h => by simp at h) hLoopIters
-        refine ⟨done', hInv', ⟨hMono', ?_⟩, hLen'⟩
-        intro f hf hAf o ho hEsc
-        obtain ⟨hStPar, d, hdCrop⟩ := hv.escaping_tiled r hr1 hrLt f hf hAf o ho hEsc
-        obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
-        have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-        have hProdO : ctx.spec.findProducer? o.buffer = some f :=
-          (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, rfl⟩
-        have hAncParF : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) (ctx.ap.resolved.computeAt f.id) :=
-          LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)) hAf
-        -- Obtain `parBox, eParBox` from `hInvIn` (external output vs internal buffer).
-        obtain ⟨parBox, eParBox, hParB, hEvParB⟩ :
-            ∃ parBox eParBox, ctx.ap.scopeBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox ∧
-              evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox := by
-          by_cases hOutO : o.buffer ∈ ctx.spec.outputs
-          · obtain ⟨j, hj, hgj⟩ := List.getElem_of_mem hOutO
-            have hjB : j < ctx.outBufs.length := by have := ctx.hExt.2.2.1; omega
-            obtain ⟨_, _, _, _, _, _, _, _, _, hDom, _⟩ :=
-              hInvIn.hExtOut j o.buffer ctx.outBufs[j] (by rw [List.getElem?_eq_getElem hj, hgj]) (List.getElem?_eq_getElem hjB)
-            obtain ⟨parBox, eParBox, hParB, hEvParB, _⟩ := hDom ⟨f, hProdO, hAncParF⟩
-            exact ⟨parBox, eParBox, hParB, hEvParB⟩
-          · have hNotInO : bo.sym ∉ ctx.spec.inputs := fun hin =>
-              let ⟨_, _, _, hNoP⟩ := hv.inputs_valid bo.sym hin
-              hNoP f hf o ho hboM.2.symm
-            have hNotConstO : bo.constant.isNone = true := by
-              cases hcb : bo.constant with | none => rfl | some _ =>
-              exact absurd hboM.2.symm ((hv.buffers_disjoint_args_lets bo hboM.1).2.2 (by simp [hcb]) f hf o ho)
-            have hIntO : IsInternalBuf ctx.spec bo :=
-              ⟨hboM.1, hNotInO, hboM.2.symm ▸ hOutO, hNotConstO, by simp [hboM.2, hProdO]⟩
-            have hLvSome := hLCPar hr1 bo hIntO (hboM.2.symm ▸ hStPar)
-            cases hLv : live bo.sym with
-            | none => simp [hLv] at hLvSome
-            | some info =>
-              have hLP := hInvIn.hLiveProps bo info (hboM.2 ▸ hfbo) hLv
-              obtain ⟨parBox, eParBox, hParB, hEvParB, _⟩ :=
-                hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨f, hboM.2.symm ▸ hProdO, hAncParF⟩
-              exact ⟨parBox, eParBox, hboM.2 ▸ hParB, hEvParB⟩
-        refine ⟨parBox, eParBox, hParB, hEvParB, fun c hcPar => ?_⟩
-        obtain ⟨_, _, _, _, hDimLt, _⟩ := (hv.loopCrops_valid r hr1 hrLt).2.2 o.buffer d hdCrop
-        obtain ⟨parBox', hParB', hParLen, _, _⟩ := ctx.ha.scopeBounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
-        rw [hboM.2, hParB, Option.some.injEq] at hParB'; subst parBox'
-        have hdLtP : d < parBox.length := by
-          obtain ⟨_, b2, _, hfb2, hDimLt2, _⟩ := (hv.loopCrops_valid r hr1 hrLt).2.2 o.buffer d hdCrop
-          have hEqB : bo = b2 := Option.some.inj (hfbo.symm.trans hfb2)
-          rw [hParLen, hEqB]; exact hDimLt2
-        have hpiv : parBox[d]? = some parBox[d] := List.getElem?_eq_getElem hdLtP
-        obtain ⟨pLo, pHi, hEvPiv, hSubLB⟩ :=
-          ctx.ha.loopBounds_covers_crops r hr1 hrLt sa hFind o.buffer d hdCrop parBox parBox[d] hParB hpiv
-            ctx.opEnv.exprFns env iv.min iv.max (ctx.hRef.exprFns_eq ▸ hEvLBPure)
-        obtain ⟨oiP, hGetE, hEvPiv2⟩ := (evalPureBox_getElem?_ok hEvParB).2 d parBox[d] hpiv
-        rw [hEvPiv, Except.ok.injEq] at hEvPiv2; subst oiP
-        have hInPiv : OptIntervalContains (some pLo, some pHi) (c.getD d 0) :=
-          hcPar d (some pLo) (some pHi) hGetE
-        have hInLB := optIntervalSubset_contains hSubLB hInPiv
-        have hCont : iv.Contains (c.getD d 0) := ⟨hInLB.1 iv.min rfl, hInLB.2 iv.max rfl⟩
-        obtain ⟨iters', hIters', i, hiMem, hLoI, hHiI⟩ := loopIters_covers_interval hStepPos hCont
-        rw [hIters, Option.some.injEq] at hIters'; subst iters'
-        exact hAll' i hiMem f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParB c hcPar hLoI hHiI
+                        i' ≤ c.getD d 0 → c.getD d 0 ≤ i' + step - 1 → done1 o.buffer c := by
+              intro i' hi' f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParB c hcPar hLoI hHiI
+              obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
+              have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+              have hProdO : ctx.spec.findProducer? o.buffer = some f :=
+                (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, rfl⟩
+              have hAncParF : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) (ctx.ap.resolved.computeAt f.id) :=
+                LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)) hAf
+              -- Helper: `curBox` at `r` for `o.buffer` is `parBox.set d (intersect piv tile)`.
+              have hCurEval : ∀ curBox eCurBox, ctx.fp.curBoundsAt r o.buffer = some curBox →
+                  evalPureBox ctx.opEnv.exprFns envR curBox = .ok eCurBox →
+                  ∀ x : Coord, MathBuf.CoordInOptBox eCurBox x ↔
+                    MathBuf.CoordInOptBox eParBox x ∧ i ≤ x.getD d 0 ∧ x.getD d 0 ≤ i + step - 1 := by
+                intro curBox eCurBox hCurB hEvCurB
+                obtain ⟨parRaw, parBox', hParRaw, hParB', _, _, _, hParSafe, hParBnd⟩ :=
+                  ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
+                rw [hboM.2, hParB, Option.some.injEq] at hParB'; subst parBox'
+                obtain ⟨rawBox, curBox', hRawB, hCurB', _⟩ := ctx.hf.bounds_complete r hrLt bo hboM.1
+                rw [hboM.2, hCurB, Option.some.injEq] at hCurB'; subst curBox'
+                have hEvParR : evalPureBox ctx.opEnv.exprFns envR parBox = .ok eParBox :=
+                  (evalPureBox_agreeOn_foldScope hParSafe hEntR.hAgPar).trans hEvParB
+                obtain ⟨_, hTiled, _⟩ :=
+                  ctx.hf.bounds_rel_parent r hr1 hrLt sa sfi hFind hSfi bo hboM.1 parRaw parBox rawBox curBox
+                    hParRaw (hboM.2.symm ▸ hParB) hRawB (hboM.2.symm ▸ hCurB)
+                obtain ⟨_, piv, _, hpiv, _, hCurEq⟩ := hTiled d (hboM.2.symm ▸ hdCrop)
+                obtain ⟨_, hMapE⟩ := evalPureBox_getElem?_ok hEvParR
+                obtain ⟨oiP, hGetE, hEvPiv⟩ := hMapE d piv hpiv
+                have hNotInO : bo.sym ∉ ctx.spec.inputs := fun hin =>
+                  let ⟨_, _, _, hNoP⟩ := hv.inputs_valid bo.sym hin
+                  hNoP f hf o ho hboM.2.symm
+                have hPivBnd := List.all_eq_true.mp (hParBnd hNotInO).2 piv (List.mem_of_getElem? hpiv)
+                simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hPivBnd
+                obtain ⟨⟨eL, hL⟩, ⟨eH, hH⟩⟩ := hPivBnd
+                have ⟨pLo, pHi, hOiEq⟩ : ∃ pLo pHi, oiP = (some pLo, some pHi) := by
+                  unfold evalPureInterval at hEvPiv; rw [hL, hH] at hEvPiv
+                  cases h1 : evalPureInt ctx.opEnv.exprFns envR eL with | error _ => simp [h1, Except.map, bind, Except.bind] at hEvPiv | ok lo =>
+                  cases h2 : evalPureInt ctx.opEnv.exprFns envR eH with | error _ => simp [h1, h2, Except.map, bind, Except.bind] at hEvPiv | ok hi =>
+                  simp only [h1, h2, Except.map, bind, Except.bind, Except.ok.injEq] at hEvPiv
+                  exact ⟨lo, hi, hEvPiv.symm⟩
+                subst oiP
+                have hLVR : envR sa.loopVar = some (.int i) := hLvEq.symm ▸ hEntR.hLV
+                have hStpR : evalPureInt ctx.opEnv.exprFns envR sa.step = .ok step := (hEntR.hStep sa hFind).1
+                have hTileSafe : IntervalSafe (fun _ => True) tile := by
+                  have hStP := exprSafe_mono (fun _ _ => trivial) hStSafe
+                  exact ⟨fun e he => by simp [tile] at he; subst he; exact ⟨rfl, rfl, fun _ _ => trivial⟩,
+                         fun e he => by simp [tile] at he; subst he; exact ⟨by simp [Expr.sub, Expr.add, isPureExpr, hStP.1], by simp [Expr.sub, Expr.add, exprHasNoBufField, hStP.2.1], fun _ _ => trivial⟩⟩
+                have hEvTile := (evalTileInterval_ok (td := fun _ => true) (st := curSt) hStSafe.1 hLVR hStpR).2
+                obtain ⟨hEvSet, hIffCur⟩ := evalPureBox_set_intersect hEvParR hpiv hGetE hTileSafe hEvTile
+                rw [← hCurEq, hEvCurB, Except.ok.injEq] at hEvSet
+                exact fun x => by rw [hEvSet]; exact hIffCur x
+              simp only [List.mem_append, List.mem_singleton] at hi'
+              rcases hi' with hOldI | hEqI
+              · have hCurD := hPrefDone i' hOldI f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParB c hcPar hLoI hHiI
+                cases hLvO : live o.buffer with
+                | none => exact hPresStep.1 o.buffer c hLvO hCurD
+                | some infoPar =>
+                  obtain ⟨bo', hfb', hInt', _⟩ := hInvC.hLiveSound o.buffer infoPar hLvO
+                  rw [hfbo, Option.some.injEq] at hfb'; subst bo'
+                  have hSomeR : (liveR bo.sym).isSome = true := by rw [hEntR.hLiveDom, hboM.2, hLvO]; rfl
+                  cases hLvR : liveR bo.sym with
+                  | none => simp [hLvR] at hSomeR
+                  | some infoR =>
+                    obtain ⟨_, hDimsEq, _, _, _, hSubCur⟩ := hEntR.hLiveSameBase bo.sym infoPar infoR (hboM.2.symm ▸ hLvO) hLvR
+                    have hNotOut : o.buffer ∉ ctx.spec.outputs := hboM.2 ▸ hInt'.2.2.1
+                    rcases hEsc with hOut | ⟨g, hg, hCons, hNotAncG⟩
+                    · exact absurd hOut hNotOut
+                    · have hInjPar := hInvC.live_curBuf_inj_of_escapes hr1 hrLt (hboM.2 ▸ hfbo) (hboM.2.symm ▸ hLvO)
+                        (hboM.2.symm ▸ hProdO) hAf hg (hboM.2.symm ▸ hCons) hNotAncG
+                      have hLPPar := hInvC.hLiveProps bo infoPar (hboM.2 ▸ hfbo) (hboM.2.symm ▸ hLvO)
+                      have hLPR := hInvR.hLiveProps bo infoR (hboM.2 ▸ hfbo) hLvR
+                      obtain ⟨parBox0, eParBox0, hParB0, hEvParB0, hIffPar0, _⟩ :=
+                        hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨f, hboM.2.symm ▸ hProdO, hAncParF⟩
+                      rw [hboM.2, hParB, Option.some.injEq] at hParB0; subst parBox0
+                      rw [hEvParB, Except.ok.injEq] at hEvParB0; subst eParBox0
+                      obtain ⟨curBoxR, eCurBoxR, hCurBR, hEvCurBR, hIffCurR, _⟩ :=
+                        hLPR.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨f, hboM.2.symm ▸ hProdO, hAf⟩
+                      have hCInPar : infoPar.curBuf.ContainsCoord c := (hIffPar0 c).mpr hcPar
+                      have hDimLt : d < infoPar.curBuf.rank := by
+                        obtain ⟨_, b2, _, hfb2, hDL, _⟩ := (hv.loopCrops_valid r hr1 hrLt).2.2 o.buffer d hdCrop
+                        rw [hfbo, Option.some.injEq] at hfb2; subst b2
+                        rw [hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; exact hDL
+                      have hAllocLenPar : infoPar.allocDims.length = infoPar.curBuf.dims.length := by
+                        have h1 := hLPPar.2.2.2.1; have h2 := hLPPar.2.2.2.2.2.2.1.1
+                        have h3 := hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+                        have : infoPar.fullBuf.rank = infoPar.fullBuf.dims.length := rfl
+                        have : infoPar.curBuf.rank = infoPar.curBuf.dims.length := rfl
+                        rw [← h2]; omega
+                      have hCMPar : infoPar.curBuf.coordMap = CoordMap.identity infoPar.curBuf.dims.length := by
+                        have h3 := hLPPar.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+                        have : infoPar.curBuf.rank = infoPar.curBuf.dims.length := rfl
+                        rw [← this, h3]; exact hLPPar.2.2.2.2.2.2.2.2.1
+                      have hLtI := hPrefLtI i' hOldI
+                      exact hboM.2 ▸ hPostR1.1.2.2 bo infoR (hboM.2 ▸ hfbo) hLvR c (hboM.2.symm ▸ hCurD) (fun cW hcW hFold => by
+                        have hCWInPar : infoPar.curBuf.ContainsCoord cW := hSubCur cW hcW
+                        have hCWInCur := (hIffCurR cW).mp hcW
+                        have hCWGeI := ((hCurEval curBoxR eCurBoxR (hboM.2 ▸ hCurBR) hEvCurBR cW).mp hCWInCur).2.1
+                        rw [hDimsEq] at hFold
+                        have hFoldToA : foldCoord infoPar.allocDims (infoPar.curBuf.toAllocCoord c) =
+                            foldCoord infoPar.allocDims (infoPar.curBuf.toAllocCoord cW) := by
+                          rw [foldCoord_toAllocCoord_identity hAllocLenPar hCMPar c,
+                              foldCoord_toAllocCoord_identity hAllocLenPar hCMPar cW]
+                          exact hFold
+                        have hEqD := hInjPar c cW hCInPar hCWInPar hFoldToA d hDimLt
+                        omega)
+              · subst i'
+                obtain ⟨curBox, eCurBox, hCurB, hEvCurB, hD1⟩ := hPostR1.2.1 f hf hAf o ho hEsc
+                exact hD1 c ((hCurEval curBox eCurBox hCurB hEvCurB c).mpr ⟨hcPar, hLoI, hHiI⟩)
+            -- Update `hPrevRaw` for `pref ++ [i]` from `hPostR1.2.2`!
+            have hPrevRaw1 : ∀ pref' iPrev, pref ++ [i] = pref' ++ [iPrev] →
+                ∀ b ∈ ctx.spec.buffers, ∀ si, ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+                  ∀ rawB eRawPrev, ctx.fp.rawBoundsAt r b.sym = some rawB →
+                    evalPureBox ctx.opEnv.exprFns (loopEnv.set sa.loopVar (.int iPrev)) rawB = .ok eRawPrev →
+                    ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → done1 b.sym c := by
+              intro pref' iPrev hEqP b hb si hSl hSiR rawB eRawPrev hRaw hEvPrev c hc
+              have hIPrevEq : iPrev = i := by
+                have hLen : (pref ++ [i]).length = (pref' ++ [iPrev]).length := congrArg List.length hEqP
+                simp only [List.length_append, List.length_singleton] at hLen
+                have hG1 : (pref ++ [i])[pref.length]? = some i := by simp
+                have hG2 : (pref' ++ [iPrev])[pref'.length]? = some iPrev := by simp
+                rw [hEqP, show pref.length = pref'.length by omega, hG2, Option.some.injEq] at hG1
+                exact hG1
+              subst iPrev
+              obtain ⟨rawB', eRaw, hRaw', hEvRawR, hD1⟩ := hPostR1.2.2 b hb si hSl hSiR
+              rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+              obtain ⟨rawB'', _, hRaw'', _, _, _, hRawSafe, _, _⟩ := ctx.hf.bounds_complete r hrLt b hb
+              rw [hRaw, Option.some.injEq] at hRaw''; subst rawB''
+              have hAgI : ∀ w, OkVarAtFoldScope ctx.fp r w → (loopEnv.set sa.loopVar (.int i)) w = envR w := by
+                intro w hw
+                by_cases hEqLV : w = sa.loopVar
+                · subst w; simp [Env.set, hLvEq.symm ▸ hEntR.hLV]
+                · rw [Env.set_ne loopEnv _ hEqLV]; exact (hEntR.hAgR w hw (hLvEq ▸ hEqLV)).symm
+              have hEvEq : eRawPrev = eRaw :=
+                Except.ok.inj (hEvPrev.symm.trans ((evalPureBox_agreeOn_foldScope hRawSafe hAgI).trans hEvRawR))
+              exact hD1 c (hEvEq ▸ hc)
+            obtain ⟨done', hInv', hPres', hAll', hLen'⟩ :=
+              ih (pref ++ [i]) done1 _ (by rw [hSplit]; simp) hInvPar1 (hPres.trans hPresStep) hPref1 hPrevRaw1 hRestL
+            exact ⟨done', hInv', hPres', hAll', Nat.le_trans hLen1 hLen'⟩
+      obtain ⟨done', hInvLoop', hPres', hAll', hLen'⟩ :=
+        hIterSound [] iters done st rfl hInvLoop (DonePreserved.refl ctx r live done)
+          (fun _ h => by simp at h) (fun pref' iPrev h => by cases pref' <;> simp at h) hLoopIters
+      refine ⟨done', hDropInv done' st' hInvLoop', ⟨hPres', ?_⟩, hLen'⟩
+      intro f hf hAf o ho hEsc
+      obtain ⟨hStPar, d, hdCrop⟩ := hv.escaping_tiled r hr1 hrLt f hf hAf o ho hEsc
+      obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f hf o ho
+      have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
+      have hProdO : ctx.spec.findProducer? o.buffer = some f :=
+        (findProducer?_some_iff hv.all_out_bufs_nodup).mpr ⟨hf, o, ho, rfl⟩
+      have hAncParF : ctx.spec.loops.Ancestor (ctx.spec.loops.parentOf r) (ctx.ap.resolved.computeAt f.id) :=
+        LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _)) hAf
+      -- Obtain `parBox, eParBox` from `hInvLoop` (external output vs internal buffer).
+      obtain ⟨parBox, eParBox, hParB, hEvParBLoop⟩ :
+          ∃ parBox eParBox, ctx.fp.curBoundsAt (ctx.spec.loops.parentOf r) o.buffer = some parBox ∧
+            evalPureBox ctx.opEnv.exprFns loopEnv parBox = .ok eParBox := by
+        by_cases hOutO : o.buffer ∈ ctx.spec.outputs
+        · obtain ⟨j, hj, hgj⟩ := List.getElem_of_mem hOutO
+          have hjB : j < ctx.outBufs.length := by have := ctx.hExt.2.2.1; omega
+          obtain ⟨_, _, _, _, _, _, _, _, _, hDom, _⟩ :=
+            hInvLoop.hExtOut j o.buffer ctx.outBufs[j] (by rw [List.getElem?_eq_getElem hj, hgj]) (List.getElem?_eq_getElem hjB)
+          obtain ⟨parBox, eParBox, hParB, hEvParB, _⟩ := hDom ⟨f, hProdO, hAncParF⟩
+          exact ⟨parBox, eParBox, hParB, hEvParB⟩
+        · have hNotInO : bo.sym ∉ ctx.spec.inputs := fun hin =>
+            let ⟨_, _, _, hNoP⟩ := hv.inputs_valid bo.sym hin
+            hNoP f hf o ho hboM.2.symm
+          have hNotConstO : bo.constant.isNone = true := by
+            cases hcb : bo.constant with | none => rfl | some _ =>
+            exact absurd hboM.2.symm ((hv.buffers_disjoint_args_lets bo hboM.1).2.2 (by simp [hcb]) f hf o ho)
+          have hIntO : IsInternalBuf ctx.spec bo :=
+            ⟨hboM.1, hNotInO, hboM.2.symm ▸ hOutO, hNotConstO, by simp [hboM.2, hProdO]⟩
+          have hLvSome := hLCPar hr1 bo hIntO (hboM.2.symm ▸ hStPar)
+          cases hLv : live bo.sym with
+          | none => simp [hLv] at hLvSome
+          | some info =>
+            have hLP := hInvLoop.hLiveProps bo info (hboM.2 ▸ hfbo) hLv
+            obtain ⟨parBox, eParBox, hParB, hEvParB, _⟩ :=
+              hLP.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ⟨f, hboM.2.symm ▸ hProdO, hAncParF⟩
+            exact ⟨parBox, eParBox, hboM.2 ▸ hParB, hEvParB⟩
+      obtain ⟨_, parBox', _, hParB', _, hParLen, _, hParSafe, _⟩ :=
+        ctx.hf.bounds_complete (ctx.spec.loops.parentOf r) hParLt bo hboM.1
+      rw [hboM.2, hParB, Option.some.injEq] at hParB'; subst parBox'
+      have hEvParBEnv : evalPureBox ctx.opEnv.exprFns env parBox = .ok eParBox :=
+        (evalPureBox_agreeOn_foldScope hParSafe hAgLoop).symm.trans hEvParBLoop
+      refine ⟨parBox, eParBox, hParB, hEvParBEnv, fun c hcPar => ?_⟩
+      obtain ⟨_, b2, _, hfb2, hDimLt2, _⟩ := (hv.loopCrops_valid r hr1 hrLt).2.2 o.buffer d hdCrop
+      have hEqB : bo = b2 := Option.some.inj (hfbo.symm.trans hfb2)
+      have hdLtP : d < parBox.length := by rw [hParLen, hEqB]; exact hDimLt2
+      have hpiv : parBox[d]? = some parBox[d] := List.getElem?_eq_getElem hdLtP
+      obtain ⟨pLo, pHi, hEvPiv, hSubLB⟩ :=
+        hLBCov o.buffer d hdCrop parBox parBox[d] hParB hpiv ctx.opEnv.exprFns loopEnv iv.min iv.max hEvLBLoop
+      obtain ⟨oiP, hGetE, hEvPiv2⟩ := (evalPureBox_getElem?_ok hEvParBLoop).2 d parBox[d] hpiv
+      rw [hEvPiv, Except.ok.injEq] at hEvPiv2; subst oiP
+      have hInPiv : OptIntervalContains (some pLo, some pHi) (c.getD d 0) :=
+        hcPar d (some pLo) (some pHi) hGetE
+      have hInLB := optIntervalSubset_contains hSubLB hInPiv
+      have hCont : iv.Contains (c.getD d 0) := ⟨hInLB.1 iv.min rfl, hInLB.2 iv.max rfl⟩
+      obtain ⟨iters', hIters', i, hiMem, hLoI, hHiI⟩ := loopIters_covers_interval hStepPos hCont
+      rw [hIters, Option.some.injEq] at hIters'; subst iters'
+      exact hAll' i hiMem f hf hAf o ho hEsc d hdCrop parBox eParBox hParB hEvParBLoop c hcPar hLoI hHiI
 
 /-- Corollary of `makeLoop_sound`: soundness of the inner `body1` (scope-owned allocs + items)
     at scope `r`, used by `makeLoop_complete` to advance `SimInv` across loop iterations. -/
@@ -13766,29 +17449,30 @@ theorem makeLoop_body1_sound {ctx : SimCtx} (fuel : Nat) (r : LoopRef)
     (hInv : SimInv ctx r env live done st)
     (hLBS : LiveBeforeScope ctx r live)
     (hPre : ScopePreDone ctx r env done [])
+    (hSlide : SlideCarryInv ctx r env done [])
     (hEv : EvalStmt ctx.rtEnv env st
-      ((scopeOwnedNodes ctx.ap r).foldr emitBufferDecl
+      ((scopeOwnedNodes ctx.ap r).foldr (emitBufferDecl ctx.fp)
         (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map fun item =>
           match item with
-          | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.ap sf | none => .nop
-          | .childLoop childRef => makeLoop ctx.ap fuel childRef)))
+          | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.fp sf | none => .nop
+          | .childLoop childRef => makeLoop ctx.fp fuel childRef)))
       (.ok st')) :
     ∃ done' : DonePred,
       SimInv ctx r env live done' st' ∧
-      ScopePostDone ctx r env done done' ∧
+      ScopePostDone ctx r live env done done' ∧
       st.heap.allocs.length ≤ st'.heap.allocs.length := by
   have hv := ctx.ha.resolved_valid
   let itemFn : ScopeItem → Stmt := fun item =>
     match item with
-    | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.ap sf | none => .nop
-    | .childLoop childRef => makeLoop ctx.ap fuel childRef
+    | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.fp sf | none => .nop
+    | .childLoop childRef => makeLoop ctx.fp fuel childRef
   obtain ⟨hOwnedNd, hOwnedCov⟩ := scopeOwnedNodes_props (ctx := ctx) (r := r)
   have hNoneOwned : ∀ n ∈ scopeOwnedNodes ctx.ap r, live n.sym = none := by
     intro n hn
     obtain ⟨_, _, hbSym, hStEq, _⟩ := mem_scopeOwnedNodes_props hrLt hn
     exact hbSym ▸ hLBS.2 n.expr (hbSym ▸ hStEq)
-  apply scopeOwnedNodes_sound (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInv hPre _ hEv
-  intro env_f live_f done_in st_in st_out hInvF hPreF _ hLvOut hLvIn _ _ hEvItems
+  apply scopeOwnedNodes_sound (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInv hPre hSlide _ hEv
+  intro env_f live_f done_in st_in st_out hInvF hPreF hSlideF _ hLvOut hLvIn _ _ hEvItems
   have hLCF : LiveComplete ctx r live_f := by
     intro b hInt hStAnc
     by_cases hStEq : ctx.ap.resolved.storeAt b.sym = r
@@ -13805,22 +17489,24 @@ theorem makeLoop_body1_sound {ctx : SimCtx} (fuel : Nat) (r : LoopRef)
       ctx.ap.resolved.scopeItems r = pref ++ suff →
       SimInv ctx r env_f live_f curDone curSt →
       ScopePreDone ctx r env_f curDone pref →
-      (∀ v c, done_in v c → curDone v c) →
+      SlideCarryInv ctx r env_f curDone pref →
+      DonePreserved ctx r live_f done_in curDone →
       EvalStmts ctx.rtEnv env_f curSt (suff.map itemFn) (.ok st_out) →
       ∃ done_out,
         SimInv ctx r env_f live_f done_out st_out ∧
-        ScopePostDone ctx r env_f done_in done_out ∧
+        ScopePostDone ctx r live_f env_f done_in done_out ∧
         curSt.heap.allocs.length ≤ st_out.heap.allocs.length by
-    exact this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF (fun _ _ h => h) hEvItems
+    exact this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF hSlideF
+      (DonePreserved.refl ctx r live_f done_in) hEvItems
   intro pref suff
   induction suff generalizing pref with
   | nil =>
-    intro curDone curSt hSplit hInvC hPreC hMono hEvS
+    intro curDone curSt hSplit hInvC hPreC _ hPres hEvS
     cases hEvS
     rw [List.append_nil] at hSplit
-    exact ⟨curDone, hInvC, (hSplit ▸ hPreC).to_scopePostDone hrLt hMono, Nat.le_refl _⟩
+    exact ⟨curDone, hInvC, (hSplit ▸ hPreC).to_scopePostDone hrLt hPres, Nat.le_refl _⟩
   | cons it rest ih =>
-    intro curDone curSt hSplit hInvC hPreC hMono hEvS
+    intro curDone curSt hSplit hInvC hPreC hSlideC hPres hEvS
     cases hEvS with
     | cons_ok hIt hRest =>
       have hItMem : it ∈ ctx.ap.resolved.scopeItems r := by rw [hSplit]; simp
@@ -13836,10 +17522,10 @@ theorem makeLoop_body1_sound {ctx : SimCtx} (fuel : Nat) (r : LoopRef)
           hOrigEq.symm ▸ hPreC.to_preFuncInputsDone hrLt hfMem hSplit
         obtain ⟨done1, hInv1, hPost1, hLen1⟩ :=
           emitFunc_sound hInvC hLCF hsfMem (hOrigEq.symm ▸ hCompF) hPreF' hIt
-        have hPre1 := hPreC.step_directFunc hfMem (hOrigEq ▸ hPost1)
+        obtain ⟨hPre1, hSlide1⟩ := hPreC.step_directFunc hInvC hLCF hfMem hSplit hSlideC (hOrigEq ▸ hPost1)
         obtain ⟨done_out, hInvO, hPostO, hLenO⟩ :=
-          ih (pref ++ [.directFunc f.id]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1
-            (fun v c h => hPost1.1 v c (hMono v c h)) hRest
+          ih (pref ++ [.directFunc f.id]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
+            (hPres.trans hPost1.1) hRest
         exact ⟨done_out, hInvO, hPostO, Nat.le_trans hLen1 hLenO⟩
       | childLoop c =>
         obtain ⟨hc1, hcLt, hParC⟩ := hItSnd
@@ -13853,14 +17539,18 @@ theorem makeLoop_body1_sound {ctx : SimCtx} (fuel : Nat) (r : LoopRef)
           makeLoop_sound fuel c hcLt hFuelC (hParC.symm ▸ hInvC)
             (fun hc0 => absurd hc0 (Nat.ne_of_gt hc1)) (fun _ => hParC.symm ▸ hLCF) hPreC' hIt
         rw [hParC] at hInv1 hPost1
-        have hPre1 := hPreC.step_childLoop hPost1
+        obtain ⟨hPre1, hSlide1⟩ := hPreC.step_childLoop hInvC hLCF hc1 hcLt hParC hSplit hSlideC hPost1
+        have hPresC : DonePreserved ctx r live_f curDone done1 :=
+          DonePreserved.lift_parent (LoopNest.Ancestor.step (Nat.ne_of_gt hc1) (hParC.symm ▸ LoopNest.Ancestor.refl r))
+            (fun _ => rfl) (fun _ _ _ h1 h2 => by rw [h1, Option.some.injEq] at h2; subst h2; exact ⟨rfl, fun _ h => h⟩)
+            hPost1.1
         obtain ⟨done_out, hInvO, hPostO, hLenO⟩ :=
-          ih (pref ++ [.childLoop c]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1
-            (fun v c h => hPost1.1 v c (hMono v c h)) hRest
+          ih (pref ++ [.childLoop c]) done1 _ (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
+            (hPres.trans hPresC) hRest
         exact ⟨done_out, hInvO, hPostO, Nat.le_trans hLen1 hLenO⟩
 
 /-- **Main Scope Recursion Completeness (`makeLoop_complete`)**:
-    under `CompleteCtx`, `makeLoop ap fuel r` always evaluates cleanly to `.ok st'`. -/
+    under `CompleteCtx`, `makeLoop fp fuel r` always evaluates cleanly to `.ok st'`. -/
 theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
     ∀ (fuel : Nat) (r : LoopRef) {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState},
       r < ctx.spec.loops.size →
@@ -13869,30 +17559,32 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
       (r = 0 → LiveBeforeScope ctx 0 live) →
       (1 ≤ r → LiveComplete ctx (ctx.spec.loops.parentOf r) live) →
       ScopePreDone ctx r env done [] →
-      ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (makeLoop ctx.ap fuel r) (.ok st')
+      ∃ st' : RuntimeState, EvalStmt ctx.rtEnv env st (makeLoop ctx.fp fuel r) (.ok st')
   | 0, r, _, _, _, _, _, hFuel, _, _, _, _ => by omega
   | fuel + 1, r, env, live, done, st, hrLt, hFuel, hInvIn, hLBS0, hLCPar, hPreIn => by
     have hv := ctx.ha.resolved_valid
+    have hSpec := ctx.ha.spec_eq
     let itemFn : ScopeItem → Stmt := fun item =>
       match item with
-      | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.ap sf | none => .nop
-      | .childLoop childRef => makeLoop ctx.ap fuel childRef
+      | .directFunc fid => match ctx.ap.findSanFunc? fid with | some sf => emitFunc ctx.fp sf | none => .nop
+      | .childLoop childRef => makeLoop ctx.fp fuel childRef
     have hBody1Complete : ∀ (env_r : Env) (live_r : LiveMap) (done_r : DonePred) (st_r : RuntimeState),
         SimInv ctx r env_r live_r done_r st_r →
         LiveBeforeScope ctx r live_r →
         ScopePreDone ctx r env_r done_r [] →
+        SlideCarryInv ctx r env_r done_r [] →
         ∃ st_o : RuntimeState,
           EvalStmt ctx.rtEnv env_r st_r
-            ((scopeOwnedNodes ctx.ap r).foldr emitBufferDecl (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn)))
+            ((scopeOwnedNodes ctx.ap r).foldr (emitBufferDecl ctx.fp) (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn)))
             (.ok st_o) := by
-      intro env_r live_r done_r st_r hInvR hLBSR hPreR
+      intro env_r live_r done_r st_r hInvR hLBSR hPreR hSlideR
       obtain ⟨hOwnedNd, hOwnedCov⟩ := scopeOwnedNodes_props (ctx := ctx) (r := r)
       have hNoneOwned : ∀ n ∈ scopeOwnedNodes ctx.ap r, live_r n.sym = none := by
         intro n hn
         obtain ⟨_, _, hbSym, hStEq, _⟩ := mem_scopeOwnedNodes_props hrLt hn
         exact hbSym ▸ hLBSR.2 n.expr (hbSym ▸ hStEq)
-      apply scopeOwnedNodes_complete cctx (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInvR hPreR
-      intro env_f live_f done_in st_in hInvF hPreF _ hLvOut hLvIn _ _
+      apply scopeOwnedNodes_complete cctx (scopeOwnedNodes ctx.ap r) (fun _ h => h) hOwnedNd hNoneOwned hInvR hPreR hSlideR
+      intro env_f live_f done_in st_in hInvF hPreF hSlideF _ hLvOut hLvIn _ _
       have hLCF : LiveComplete ctx r live_f := by
         intro b hInt hStAnc
         by_cases hStEq : ctx.ap.resolved.storeAt b.sym = r
@@ -13908,16 +17600,17 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
           ctx.ap.resolved.scopeItems r = pref ++ suff →
           SimInv ctx r env_f live_f curDone curSt →
           ScopePreDone ctx r env_f curDone pref →
+          SlideCarryInv ctx r env_f curDone pref →
           ∃ st_out : RuntimeState, EvalStmts ctx.rtEnv env_f curSt (suff.map itemFn) (.ok st_out) by
-        obtain ⟨st_out, hEvS⟩ := this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF
+        obtain ⟨st_out, hEvS⟩ := this [] (ctx.ap.resolved.scopeItems r) done_in st_in rfl hInvF hPreF hSlideF
         exact ⟨st_out, (evalStmt_mkBlock_iff ..).mpr hEvS⟩
       intro pref suff
       induction suff generalizing pref with
       | nil =>
-        intro _ curSt _ _ _
+        intro _ curSt _ _ _ _
         exact ⟨curSt, EvalStmts.nil _ _⟩
       | cons it rest ih =>
-        intro curDone curSt hSplit hInvC hPreC
+        intro curDone curSt hSplit hInvC hPreC hSlideC
         have hItMem : it ∈ ctx.ap.resolved.scopeItems r := by rw [hSplit]; simp
         have hItSnd := hv.scopeItems_sound r hrLt it hItMem
         cases it with
@@ -13929,8 +17622,8 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
             hOrigEq.symm ▸ hPreC.to_preFuncInputsDone hrLt hfMem hSplit
           obtain ⟨st1, hEv1⟩ := emitFunc_complete cctx hInvC hLCF hsfMem (hOrigEq.symm ▸ hCompF) hPreF'
           obtain ⟨done1, hInv1, hPost1, _⟩ := emitFunc_sound hInvC hLCF hsfMem (hOrigEq.symm ▸ hCompF) hPreF' hEv1
-          have hPre1 := hPreC.step_directFunc hfMem (hOrigEq ▸ hPost1)
-          obtain ⟨st_out, hEvRest⟩ := ih (pref ++ [.directFunc f.id]) done1 st1 (by rw [hSplit]; simp) hInv1 hPre1
+          obtain ⟨hPre1, hSlide1⟩ := hPreC.step_directFunc hInvC hLCF hfMem hSplit hSlideC (hOrigEq ▸ hPost1)
+          obtain ⟨st_out, hEvRest⟩ := ih (pref ++ [.directFunc f.id]) done1 st1 (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
           exact ⟨st_out, EvalStmts.cons_ok (by dsimp only [itemFn]; rw [hFindSf]; exact hEv1) hEvRest⟩
         | childLoop c =>
           obtain ⟨hc1, hcLt, hParC⟩ := hItSnd
@@ -13944,25 +17637,32 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
           obtain ⟨done1, hInv1, hPost1, _⟩ := makeLoop_sound fuel c hcLt hFuelC (hParC.symm ▸ hInvC)
             (fun hc0 => absurd hc0 (Nat.ne_of_gt hc1)) (fun _ => hParC.symm ▸ hLCF) hPreC' hEv1
           rw [hParC] at hInv1 hPost1
-          have hPre1 := hPreC.step_childLoop hPost1
-          obtain ⟨st_out, hEvRest⟩ := ih (pref ++ [.childLoop c]) done1 st1 (by rw [hSplit]; simp) hInv1 hPre1
+          obtain ⟨hPre1, hSlide1⟩ := hPreC.step_childLoop hInvC hLCF hc1 hcLt hParC hSplit hSlideC hPost1
+          obtain ⟨st_out, hEvRest⟩ := ih (pref ++ [.childLoop c]) done1 st1 (by rw [hSplit]; simp) hInv1 hPre1 hSlide1
           exact ⟨st_out, EvalStmts.cons_ok hEv1 hEvRest⟩
     -- Dispatch `r = 0` vs `r ≥ 1`!
     by_cases hr0 : r = 0
     · subst hr0
       simp only [makeLoop, beq_self_eq_true, ↓reduceIte]
-      exact hBody1Complete env live done st hInvIn (hLBS0 rfl) hPreIn
+      exact hBody1Complete env live done st hInvIn (hLBS0 rfl) hPreIn (fun h => absurd h (by decide))
     · have hr1 : 1 ≤ r := Nat.pos_of_ne_zero hr0
       have hne0 : (r == 0) = false := beq_false_of_ne hr0
-      obtain ⟨sa, node, hFind, hGetNode, _, hLvEq, hStSafe, hMwSafe, hLBSafe, _, hEvEq⟩ :=
+      obtain ⟨sa, node, hFind, hGetNode, _, hLvEq, hStSafe, hMwSafe, _, _, hEvEq⟩ :=
         ctx.ha.scopes_complete r hr1 hrLt
-      simp only [makeLoop, hne0, Bool.false_eq_true, ↓reduceIte, hFind]
+      obtain ⟨sfi, sa', hSfi, hSa', _, _, _, hLBSafe, hLBBnd, _⟩ :=
+        ctx.hf.scopeFolds_complete r hr1 hrLt
+      rw [hFind, Option.some.injEq] at hSa'; subst sa'
+      simp only [makeLoop, hne0, Bool.false_eq_true, ↓reduceIte, hFind, hSfi]
       set tile : IntervalExpr := ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
-      set body1 := (scopeOwnedNodes ctx.ap r).foldr emitBufferDecl (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn))
-      set body2 := emitLoopCrops ctx.ap r body1
+      set body1 := (scopeOwnedNodes ctx.ap r).foldr (emitBufferDecl ctx.fp) (Stmt.mkBlock ((ctx.ap.resolved.scopeItems r).map itemFn))
+      set body2 := emitLoopCrops ctx.fp r body1
       set body3 := (ctx.ap.resolved.loopCrops r).foldr (fun (buf, dim) acc => .cropDim buf buf dim tile acc) body2
-      set loopStmt : Stmt := .loop sa.loopVar sa.maxWorkers sa.loopBounds (some sa.step) body3
-      -- Evaluate `sa.step > 0`, `sa.maxWorkers`, and `sa.loopBounds`!
+      set loopStmt : Stmt := .loop sa.loopVar sa.maxWorkers sfi.loopBounds (some sa.step) body3
+      set withOrigMin : Stmt :=
+        match sfi.origMinVar? with
+        | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] loopStmt false false none
+        | none => loopStmt
+      -- Evaluate `sa.step > 0`, `sa.maxWorkers`, and `sfi.loopBounds` in `env`!
       rw [loopNest_get?_eq hr1] at hGetNode
       obtain ⟨⟨step, hEvStpRoot, hStepPos⟩, ⟨mw, hEvMwRoot⟩⟩ := cctx.hLoopsPure node (List.mem_of_getElem? hGetNode)
       obtain ⟨hStpEq, hMwEq⟩ := hEvEq ctx.hSan
@@ -13970,29 +17670,95 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
         (evalPureInt_agreeOn_scope hStSafe hInvIn.hAg0).trans (hStpEq.trans hEvStpRoot)
       have hEvMw : evalPureInt ctx.opEnv.exprFns env sa.maxWorkers = .ok mw :=
         (evalPureInt_agreeOn_scope hMwSafe hInvIn.hAg0).trans (hMwEq.trans hEvMwRoot)
-      obtain ⟨lbLo, lbHi, hEvLB⟩ := cctx.evalLoopBounds_ok hr1 hrLt hFind hInvIn
-      have hEvMwSt : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) env st sa.maxWorkers = .ok (mw, st) := by
+      obtain ⟨lbLo, lbHi, hEvLB⟩ := cctx.evalLoopBounds_ok hr1 hrLt hSfi hInvIn
+      have hParLtR := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
+      have hParLt : ctx.spec.loops.parentOf r < ctx.spec.loops.size := Nat.lt_trans hParLtR hrLt
+      have hNotAncPar : ¬ ctx.spec.loops.Ancestor r (ctx.spec.loops.parentOf r) := by
+        intro hA; exact Nat.not_le.mpr hParLtR (LoopNest.Ancestor_le hv.tree_wf hParLt hA)
+      -- Set up `loopEnv` (with optional `origMinVar ↦ lbLo`) and lifting wrapper `hLiftOMV`!
+      have hSetupOMV : ∃ loopEnv : Env,
+          (∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → loopEnv w = env w) ∧
+          SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live done st ∧
+          (∀ mv, sfi.origMinVar? = some mv → loopEnv mv = some (.int lbLo)) ∧
+          (∀ st', EvalStmt ctx.rtEnv loopEnv st loopStmt (.ok st') →
+            EvalStmt ctx.rtEnv env st withOrigMin (.ok st')) := by
+        cases hOmv : sfi.origMinVar? with
+        | none =>
+          exact ⟨env, fun _ _ => rfl, hInvIn, fun _ hm => by simp at hm,
+            fun _ hL => by simpa [withOrigMin, hOmv] using hL⟩
+        | some mv =>
+          have hAgPar : ∀ w, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) w → (env.set mv (.int lbLo)) w = env w :=
+            fun w hw => Env.set_ne env _ (origMinVar_ne_of_okVarAtFoldScope_not_anc ctx.hf hr1 hrLt hParLt hNotAncPar hSfi hOmv hw)
+          obtain ⟨eMin, hEMin⟩ : ∃ eMin, sfi.loopBounds.min = some eMin := by
+            simp only [isBoundedInterval, Bool.and_eq_true, Option.isSome_iff_exists] at hLBBnd; exact hLBBnd.1
+          have hEMinSafe := hLBSafe.1 eMin hEMin
+          have hEvMinInt : evalPureInt ctx.opEnv.exprFns env eMin = .ok lbLo := by
+            have hL0 := hEvLB
+            unfold evalPureInterval at hL0; rw [hEMin] at hL0
+            cases h1 : evalPureInt ctx.opEnv.exprFns env eMin with
+            | error _ => simp [h1, bind, Except.bind, Except.map] at hL0
+            | ok v1 =>
+              simp only [h1, bind, Except.bind, Except.map] at hL0
+              cases h2 : sfi.loopBounds.max with
+              | none => simp [h2] at hL0
+              | some eMax =>
+                cases h3 : evalPureInt ctx.opEnv.exprFns env eMax with
+                | error _ => simp [h2, h3] at hL0
+                | ok v2 => simp only [h2, h3, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at hL0; exact hL0.1 ▸ rfl
+          have hEvMinExpr : evalExpr ctx.rtEnv.exprFns (fun _ => true) env st eMin = .ok (.int lbLo, st) := by
+            rw [ctx.hRef.exprFns_eq]
+            exact evalExpr_of_evalPureInt hEMinSafe.1 hEvMinInt
+          refine ⟨env.set mv (.int lbLo), hAgPar, hInvIn.set_origMinVar hr1 hrLt hSfi hOmv lbLo,
+            fun mv' hm' => by simp only [Option.some.injEq] at hm'; subst mv'; simp [Env.set], fun st' hL => ?_⟩
+          simp only [withOrigMin, hOmv]
+          have hEvLets : evalLetExprBindings ctx.rtEnv.exprFns (fun _ => true) env st
+              [(mv, sfi.loopBounds.min.getD (.const 0))] = .ok (env.set mv (.int lbLo), st) := by
+            simp [evalLetExprBindings, hEMin, hEvMinExpr, bind, Except.bind]
+          exact EvalStmt.let_stmt hEvLets (by simpa [applyLetEnv] using hL)
+      obtain ⟨loopEnv, hAgLoop, hInvLoop, hBindOMVLoop, hLiftOMV⟩ := hSetupOMV
+      have hAg0Loop : ∀ w, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 w → loopEnv w = env w :=
+        fun w hw0 => hAgLoop w (okVarAtFoldScope_mono hSpec (LoopNest.root_ancestor hv.tree_wf hParLt)
+          ((okVarAtFoldScope_zero_iff ctx.hf).mpr hw0))
+      have hEvStpLoop : evalPureInt ctx.opEnv.exprFns loopEnv sa.step = .ok step :=
+        (evalPureInt_agreeOn_scope hStSafe hAg0Loop).trans hEvStp
+      have hEvMwLoop : evalPureInt ctx.opEnv.exprFns loopEnv sa.maxWorkers = .ok mw :=
+        (evalPureInt_agreeOn_scope hMwSafe hAg0Loop).trans hEvMw
+      have hEvLBLoop : evalPureInterval ctx.opEnv.exprFns loopEnv sfi.loopBounds = .ok (some lbLo, some lbHi) :=
+        (evalPureInterval_agreeOn_foldScope hLBSafe hAgLoop).trans hEvLB
+      have hLBParLoop : ∀ sfi', ctx.fp.findScopeFold? r = some sfi' →
+          ∃ lbLo' lbHi', evalPureInterval ctx.opEnv.exprFns loopEnv sfi'.loopBounds = .ok (some lbLo', some lbHi') ∧
+            ∀ mv, sfi'.origMinVar? = some mv → loopEnv mv = some (.int lbLo') := by
+        intro sfi' hF'; rw [hSfi, Option.some.injEq] at hF'; subst sfi'
+        exact ⟨lbLo, lbHi, hEvLBLoop, hBindOMVLoop⟩
+      have hEvMwSt : evalIntExpr ctx.rtEnv.exprFns (fun _ => true) loopEnv st sa.maxWorkers = .ok (mw, st) := by
         rw [ctx.hRef.exprFns_eq]
-        exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hMwSafe.1).mpr ⟨hEvMw, rfl⟩
-      have hEvLBSt : evalIntervalExpr ctx.rtEnv.exprFns (fun _ => true) env st sa.loopBounds = .ok (⟨lbLo, lbHi⟩, st) := by
+        exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hMwSafe.1).mpr ⟨hEvMwLoop, rfl⟩
+      have hEvLBSt : evalIntervalExpr ctx.rtEnv.exprFns (fun _ => true) loopEnv st sfi.loopBounds = .ok (⟨lbLo, lbHi⟩, st) := by
         rw [ctx.hRef.exprFns_eq]
-        exact (evalIntervalExpr_of_pure_ok_iff (intervalSafe_true_of_scope hLBSafe)).mpr ⟨hEvLB, rfl⟩
-      have hEvStpSt : evalOptIntExpr ctx.rtEnv.exprFns (fun _ => true) env st (some sa.step) 1 = .ok (step, st) := by
+        exact (evalIntervalExpr_of_pure_ok_iff (intervalSafe_true_of_foldScope hLBSafe)).mpr ⟨hEvLBLoop, rfl⟩
+      have hEvStpSt : evalOptIntExpr ctx.rtEnv.exprFns (fun _ => true) loopEnv st (some sa.step) 1 = .ok (step, st) := by
         rw [ctx.hRef.exprFns_eq]
-        exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hStSafe.1).mpr ⟨hEvStp, rfl⟩
+        exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hStSafe.1).mpr ⟨hEvStpLoop, rfl⟩
       obtain ⟨iters, hIters, _⟩ := mem_loopIters_pos (iv := ⟨lbLo, lbHi⟩) hStepPos 0
-      obtain ⟨hLCNNd, hLCNDisj, hCovOut, hCovInt⟩ := loopCropNodes_cover_props hr1 hrLt hInvIn
-      -- Execute all iterations in `iters`!
-      have hExecIters : ∀ (suff : List Int) (curDone : DonePred) (curSt : RuntimeState),
-          SimInv ctx (ctx.spec.loops.parentOf r) env live curDone curSt →
-          (∀ v c, done v c → curDone v c) →
-          ∃ st' : RuntimeState, EvalLoopIters ctx.rtEnv env curSt sa.loopVar body3 suff (.ok st') := by
-        intro suff
-        induction suff with
-        | nil => intro _ curSt _ _; exact ⟨curSt, EvalLoopIters.nil ..⟩
+      obtain ⟨hLCNNd, hLCNDisj, hCovOut, hCovInt⟩ := loopCropNodes_cover_props hr1 hrLt hInvLoop
+      -- Execute all iterations in `iters`, maintaining `DonePreserved` and `hPrevRaw`!
+      have hExecIters : ∀ (pref suff : List Int) (curDone : DonePred) (curSt : RuntimeState),
+          iters = pref ++ suff →
+          SimInv ctx (ctx.spec.loops.parentOf r) loopEnv live curDone curSt →
+          DonePreserved ctx r live done curDone →
+          (∀ pref' iPrev, pref = pref' ++ [iPrev] →
+            ∀ b ∈ ctx.spec.buffers, ∀ si, ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+              ∀ rawB eRawPrev, ctx.fp.rawBoundsAt r b.sym = some rawB →
+                evalPureBox ctx.opEnv.exprFns (loopEnv.set sa.loopVar (.int iPrev)) rawB = .ok eRawPrev →
+                ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → curDone b.sym c) →
+          ∃ st' : RuntimeState, EvalLoopIters ctx.rtEnv loopEnv curSt sa.loopVar body3 suff (.ok st') := by
+        intro pref suff
+        induction suff generalizing pref with
+        | nil => intro _ curSt _ _ _ _; exact ⟨curSt, EvalLoopIters.nil ..⟩
         | cons i rest ih =>
-          intro curDone curSt hInvC hMono
-          have hEnt0 := EnterLoopInv.init hr1 hrLt hFind hInvC (hLCPar hr1) i hEvStp
+          intro curDone curSt hSplit hInvC hPres hPrevRaw
+          obtain ⟨hIEq, hLbLeI, _, hPrevEq⟩ := loopIters_split_props hStepPos hIters hSplit
+          have hEnt0 := EnterLoopInv.init hr1 hrLt hFind hInvC (hLCPar hr1) i hEvStpLoop hStepPos hLBParLoop
           obtain ⟨envC, liveC, hEntC, hIffC⟩ :=
             loopCrops_enter_iff hFind (ctx.ap.resolved.loopCrops r) (fun _ h => h)
               (hv.loopCrops_valid r hr1 hrLt).2.1 (fun _ _ => by simp) hEnt0
@@ -14008,34 +17774,108 @@ theorem makeLoop_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) :
             simp only [List.append_nil]; exact ⟨hCovOut, hCovInt⟩
           obtain ⟨hInvR, hLBSR⟩ := hEntR.to_simInv hAllCov
           have hPreR : ScopePreDone ctx r envR curDone [] := by
-            have hPreC := hPreIn.mono_done hMono
+            have hPreC := hPreIn.preserve_done_nil hrLt
+              (fun v info hLv => let ⟨b, hfb, _, _⟩ := hInvIn.hLiveSound v info hLv; ⟨b, hfb⟩) hPres
             refine ⟨fun _ _ _ _ _ hM => by simp at hM, ?_⟩
             intro a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
             obtain ⟨ob, eob, hOb, hEvOb, hD⟩ := hPreC.2 a ha hne hAr c_r hcr f₁ hf₁ hAf₁ it₁ hit₁ hIdx o ho hE
             obtain ⟨bo, hfbo, _⟩ := hv.funcs_outputs_valid f₁ hf₁ o ho
             have hboM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfbo
-            obtain ⟨ob', hOb', _, hSafe, _⟩ := ctx.ha.scopeBounds_complete a ha bo hboM.1
-            rw [hboM.2, hOb, Option.some.injEq] at hOb'; subst ob'
+            have hSafe := scopeDoneBoundsAt_safe ctx.hf ha hboM.1 (hboM.2 ▸ hOb)
             have hAncPar : ctx.spec.loops.Ancestor a (ctx.spec.loops.parentOf r) :=
               (LoopNest.Ancestor_parentOf_of_ne hne hAr).2
-            have hAgA : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer a v → envR v = env v :=
-              fun v hvA => hEntR.hAgPar v (okVarAtScope_mono hAncPar hvA)
-            exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_scope hSafe hAgA).trans hEvOb, hD⟩
-          obtain ⟨st1, hEvBody1⟩ := hBody1Complete envR liveR curDone curSt hInvR hLBSR hPreR
+            have hAgA : ∀ v, OkVarAtFoldScope ctx.fp a v → envR v = env v := fun v hvA =>
+              (hEntR.hAgPar v (okVarAtFoldScope_mono hSpec hAncPar hvA)).trans
+                (hAgLoop v (okVarAtFoldScope_mono hSpec hAncPar hvA))
+            exact ⟨ob, eob, hOb, (evalPureBox_agreeOn_foldScope hSafe hAgA).trans hEvOb, hD⟩
+          have hSlideR : SlideCarryInv ctx r envR curDone [] := by
+            intro _ sa' sfi' lbLo' lbHi' stepVal' i' hSa' hSfi' hEvLB' hEvStp' _ hLV'
+            rw [hFind, Option.some.injEq] at hSa'; subst sa'
+            rw [hSfi, Option.some.injEq] at hSfi'; subst sfi'
+            have hIEq' : i' = i := by
+              have h1 : envR sa.loopVar = some (.int i) := hLvEq.symm ▸ hEntR.hLV
+              rw [h1, Option.some.injEq, RuntimeVal.int.injEq] at hLV'; exact hLV'.symm
+            subst i'
+            have hStepEq' : stepVal' = step := by
+              have h1 := (hEntR.hStep sa hFind).1
+              rw [h1, Except.ok.injEq] at hEvStp'; exact hEvStp'.symm
+            subst stepVal'
+            have hLBEq' : lbLo' = lbLo := by
+              have h1 : evalPureInterval ctx.opEnv.exprFns envR sfi.loopBounds = .ok (some lbLo, some lbHi) :=
+                (evalPureInterval_agreeOn_foldScope hLBSafe hEntR.hAgPar).trans hEvLBLoop
+              rw [h1, Except.ok.injEq, Prod.mk.injEq, Option.some.injEq] at hEvLB'
+              exact hEvLB'.1.symm
+            subst lbLo'
+            refine ⟨hLbLeI, fun hLbLt b hb si hSl hSiR _ rawB eRawPrev hRaw hEvPrev c hc => ?_⟩
+            have hPrefNeNil : pref ≠ [] := by
+              intro hNil; subst hNil; simp at hIEq; omega
+            obtain ⟨pref', iPrev, hPrefEq⟩ : ∃ pref' iPrev, pref = pref' ++ [iPrev] := by
+              cases hRev : pref.reverse with
+              | nil => exact absurd (List.reverse_eq_nil_iff.mp hRev) hPrefNeNil
+              | cons last revRest =>
+                refine ⟨revRest.reverse, last, ?_⟩
+                have := congrArg List.reverse hRev
+                simpa using this
+            have hPrevVal : iPrev = i - step := hPrevEq pref' iPrev hPrefEq
+            obtain ⟨rawB', _, hRaw', _, _, _, hRawSafe, _, _⟩ := ctx.hf.bounds_complete r hrLt b hb
+            rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+            have hAgPrev : ∀ w, OkVarAtFoldScope ctx.fp r w →
+                (loopEnv.set sa.loopVar (.int iPrev)) w = (envR.set sa.loopVar (.int (i - step))) w := by
+              intro w hw
+              by_cases hEqLV : w = sa.loopVar
+              · subst w; simp [Env.set, hPrevVal]
+              · rw [Env.set_ne loopEnv _ hEqLV, Env.set_ne envR _ hEqLV]
+                exact (hEntR.hAgR w hw (hLvEq ▸ hEqLV)).symm
+            exact hPrevRaw pref' iPrev hPrefEq b hb si hSl hSiR rawB eRawPrev hRaw
+              ((evalPureBox_agreeOn_foldScope hRawSafe hAgPrev).trans hEvPrev) c hc
+          obtain ⟨st1, hEvBody1⟩ := hBody1Complete envR liveR curDone curSt hInvR hLBSR hPreR hSlideR
           have hEvBody2 := hLiftR (.ok st1) hEvBody1
           have hEvBody3 := (hIffC (.ok st1)).mpr hEvBody2
-          obtain ⟨done1, hInvR1, hPostR1, _⟩ := makeLoop_body1_sound fuel r hrLt hFuel hInvR hLBSR hPreR hEvBody1
+          obtain ⟨done1, hInvR1, hPostR1, _⟩ := makeLoop_body1_sound fuel r hrLt hFuel hInvR hLBSR hPreR hSlideR hEvBody1
           have hInvPar1 := hInvR1.backToParent hEntR
-          obtain ⟨st', hRest⟩ := ih done1 st1 hInvPar1 (fun v c h => hPostR1.1 v c (hMono v c h))
+          have hPresStep : DonePreserved ctx r live curDone done1 :=
+            DonePreserved.lift_parent (LoopNest.Ancestor.refl r) hEntR.hLiveDom
+              (fun v iA iR hA hR => let ⟨_, hD, _, _, _, hSub⟩ := hEntR.hLiveSameBase v iA iR hA hR; ⟨hD, hSub⟩)
+              hPostR1.1
+          have hPrevRaw1 : ∀ pref' iPrev, pref ++ [i] = pref' ++ [iPrev] →
+              ∀ b ∈ ctx.spec.buffers, ∀ si, ctx.fp.slideInfoOf b.sym = some si → si.loopRef = r →
+                ∀ rawB eRawPrev, ctx.fp.rawBoundsAt r b.sym = some rawB →
+                  evalPureBox ctx.opEnv.exprFns (loopEnv.set sa.loopVar (.int iPrev)) rawB = .ok eRawPrev →
+                  ∀ c : Coord, MathBuf.CoordInOptBox eRawPrev c → done1 b.sym c := by
+            intro pref' iPrev hEqP b hb si hSl hSiR rawB eRawPrev hRaw hEvPrev c hc
+            have hIPrevEq : iPrev = i := by
+              have hLen : (pref ++ [i]).length = (pref' ++ [iPrev]).length := congrArg List.length hEqP
+              simp only [List.length_append, List.length_singleton] at hLen
+              have hG1 : (pref ++ [i])[pref.length]? = some i := by simp
+              have hG2 : (pref' ++ [iPrev])[pref'.length]? = some iPrev := by simp
+              rw [hEqP, show pref.length = pref'.length by omega, hG2, Option.some.injEq] at hG1
+              exact hG1
+            subst iPrev
+            obtain ⟨rawB', eRaw, hRaw', hEvRawR, hD1⟩ := hPostR1.2.2 b hb si hSl hSiR
+            rw [hRaw, Option.some.injEq] at hRaw'; subst rawB'
+            obtain ⟨rawB'', _, hRaw'', _, _, _, hRawSafe, _, _⟩ := ctx.hf.bounds_complete r hrLt b hb
+            rw [hRaw, Option.some.injEq] at hRaw''; subst rawB''
+            have hAgI : ∀ w, OkVarAtFoldScope ctx.fp r w → (loopEnv.set sa.loopVar (.int i)) w = envR w := by
+              intro w hw
+              by_cases hEqLV : w = sa.loopVar
+              · subst w; simp [Env.set, hLvEq.symm ▸ hEntR.hLV]
+              · rw [Env.set_ne loopEnv _ hEqLV]; exact (hEntR.hAgR w hw (hLvEq ▸ hEqLV)).symm
+            have hEvEq : eRawPrev = eRaw :=
+              Except.ok.inj (hEvPrev.symm.trans ((evalPureBox_agreeOn_foldScope hRawSafe hAgI).trans hEvRawR))
+            exact hD1 c (hEvEq ▸ hc)
+          obtain ⟨st', hRest⟩ := ih (pref ++ [i]) done1 st1 (by rw [hSplit]; simp) hInvPar1
+            (hPres.trans hPresStep) hPrevRaw1
           exact ⟨st', EvalLoopIters.cons_ok hEvBody3 hRest⟩
-      obtain ⟨st', hEvIters⟩ := hExecIters iters done st hInvIn (fun _ _ h => h)
-      have hEvLoop : EvalStmt ctx.rtEnv env st loopStmt (.ok st') :=
+      obtain ⟨st', hEvIters⟩ := hExecIters [] iters done st rfl hInvLoop (DonePreserved.refl ctx r live done)
+        (fun pref' iPrev h => by cases pref' <;> simp at h)
+      have hEvLoop : EvalStmt ctx.rtEnv loopEnv st loopStmt (.ok st') :=
         EvalStmt.loop hEvMwSt hEvLBSt hEvStpSt hIters hEvIters
+      have hEvOMV : EvalStmt ctx.rtEnv env st withOrigMin (.ok st') := hLiftOMV st' hEvLoop
       by_cases hStat : isStaticPosConst sa.step = true
       · simp only [hStat, ↓reduceIte]
-        exact ⟨st', hEvLoop⟩
+        exact ⟨st', hEvOMV⟩
       · simp only [hStat, Bool.false_eq_true, ↓reduceIte]
-        refine ⟨st', (evalStmt_mkBlock_ok_snoc_iff (xs := [.check (.lt (.const 0) sa.step)]) (body := loopStmt)).mpr ⟨st, ?_, hEvLoop⟩⟩
+        refine ⟨st', (evalStmt_mkBlock_ok_snoc_iff (xs := [.check (.lt (.const 0) sa.step)]) (body := withOrigMin)).mpr ⟨st, ?_, hEvOMV⟩⟩
         rw [evalStmts_singleton_iff]
         have hPureC : isPureExpr (.lt (.const 0) sa.step) = true := by simp [Expr.lt, isPureExpr, hStSafe.1]
         have hC0 : evalPureInt ctx.opEnv.exprFns env (.const 0) = .ok 0 := by
@@ -14143,18 +17983,18 @@ private theorem foldl_set_buf_preserves {vs : List Var} {bs : List BufferVal} {e
   exact hPres (vs.zip bs) e0 (fun p hp heq => hnot (heq ▸ (List.of_mem_zip hp).1))
 
 /-- External buffer lookups in `setupPipelineEnv` (which equals the pre-`lets` env of `buildSpecEnv`). -/
-theorem setupPipelineEnv_lookupBuf_in_out {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap)
+theorem setupPipelineEnv_lookupBuf_in_out {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp)
     {argVals : List Int} {inBufs outBufs : List BufferVal}
     (hInLen : inBufs.length = spec.inputs.length)
     (hOutLen : outBufs.length = spec.outputs.length) :
-    let setupEnv := setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs
+    let setupEnv := setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs
     (∀ (i : Nat) (v : Var) (ib : BufferVal),
       spec.inputs[i]? = some v → inBufs[i]? = some ib → setupEnv.lookupBuf v = some ib) ∧
     (∀ (j : Nat) (v : Var) (ob : BufferVal),
       spec.outputs[j]? = some v → outBufs[j]? = some ob → setupEnv.lookupBuf v = some ob) := by
-  have hv := ha.resolved_valid
-  have hSpec := ha.spec_eq
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
   have hNd := hv.ext_nodup
   obtain ⟨hNdAI, hNdO, hDisjAIO⟩ := List.nodup_append.mp hNd
   obtain ⟨_, hNdI, _⟩ := List.nodup_append.mp hNdAI
@@ -14244,20 +18084,20 @@ theorem evalLetExprBindings_pure_foldlM {fnEnv : PureExprEnv} {td : TaskId → B
         exact (evalLetExprBindings_pure_foldlM rest hpRest).mpr ⟨hFold, rfl⟩
 
 /-- Layer `s7` (`defineSpecLets`): exact bidirectional bridge from `setupPipelineEnv` to `rootEnv`. -/
-theorem defineSpecLets_iff {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap)
+theorem defineSpecLets_iff {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp)
     {opEnv : OpEnv} {rtEnv : RuntimeOpEnv} (hRef : rtEnv.Refines opEnv spec)
     {argVals : List Int} {inBufs outBufs : List BufferVal} {rootEnv : Env}
     (hRoot : buildSpecEnv opEnv.exprFns spec argVals inBufs outBufs = .ok rootEnv)
     {body : Stmt} {st : RuntimeState} {out : EvalOutcome} :
-    EvalStmt rtEnv (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st
+    EvalStmt rtEnv (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st
       (defineSpecLets spec body) out ↔
     EvalStmt rtEnv rootEnv st body out := by
-  have hv := ha.resolved_valid
-  have hSpec := ha.spec_eq
+  have hv := hf.base_valid.resolved_valid
+  have hSpec := hf.base_valid.spec_eq
   have hFoldRoot : spec.lets.foldlM
       (fun e (v, ex) => do let rv ← evalPureExpr opEnv.exprFns e ex; .ok (e.set v rv))
-      (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) = .ok rootEnv := by
+      (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) = .ok rootEnv := by
     simpa [buildSpecEnv, setupPipelineEnv, emitPipeline, hSpec] using hRoot
   unfold defineSpecLets
   cases hEmp : spec.lets.isEmpty with
@@ -14268,7 +18108,7 @@ theorem defineSpecLets_iff {spec : PipelineSpec} {ap : AnalyzedPipeline}
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     have hEvalLets : evalLetExprBindings rtEnv.exprFns (fun _ => true)
-        (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st spec.lets = .ok (rootEnv, st) := by
+        (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st spec.lets = .ok (rootEnv, st) := by
       rw [hRef.exprFns_eq]
       exact (evalLetExprBindings_pure_foldlM spec.lets hv.lets_pure).mpr ⟨hFoldRoot, rfl⟩
     constructor
@@ -14305,20 +18145,20 @@ theorem s8_checkBuffers_sound {spec : PipelineSpec} {rtEnv : RuntimeOpEnv}
       subst st1; exact hBody
 
 /-- Layer `s8` completeness: structural buffer checks pass under `ExternalInputsValid`. -/
-theorem s8_checkBuffers_complete {spec : PipelineSpec} {ap : AnalyzedPipeline}
-    (ha : AnalyzedValid spec ap) {opEnv : OpEnv} {rtEnv : RuntimeOpEnv}
+theorem s8_checkBuffers_complete {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {opEnv : OpEnv} {rtEnv : RuntimeOpEnv}
     {argVals : List Int} {inBufs outBufs : List BufferVal} {st₀ st₁ : RuntimeState}
     (hExt : ExternalInputsValid opEnv spec argVals inBufs outBufs st₀.heap)
     {s7 : Stmt}
-    (hBody : EvalStmt rtEnv (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st₀ s7 (.ok st₁)) :
-    EvalStmt rtEnv (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st₀
+    (hBody : EvalStmt rtEnv (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st₀ s7 (.ok st₁)) :
+    EvalStmt rtEnv (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st₀
       (if spec.options.noChecks then s7
        else
          let bChecks := (spec.inputs ++ spec.outputs).flatMap (checkBufferStmts spec)
          if bChecks.isEmpty then s7 else Stmt.mkBlock (bChecks ++ [s7])) (.ok st₁) := by
-  have hv := ha.resolved_valid
+  have hv := hf.base_valid.resolved_valid
   obtain ⟨_, hInLen, hOutLen, _, _, _, _, _, _, _, _, ρ, _, hSatIn, hSatOut⟩ := hExt
-  obtain ⟨hLkIn, hLkOut⟩ := setupPipelineEnv_lookupBuf_in_out ha hInLen hOutLen
+  obtain ⟨hLkIn, hLkOut⟩ := setupPipelineEnv_lookupBuf_in_out hf hInLen hOutLen
   by_cases hNC : spec.options.noChecks = true
   · simp only [hNC, ↓reduceIte]; exact hBody
   · simp only [hNC, Bool.false_eq_true, ↓reduceIte]
@@ -14327,7 +18167,7 @@ theorem s8_checkBuffers_complete {spec : PipelineSpec} {ap : AnalyzedPipeline}
     · apply evalStmt_mkBlock_ok_snoc_iff.mpr
       refine ⟨st₀, ?_, hBody⟩
       suffices ∀ (vs : List Var), (∀ v ∈ vs, v ∈ spec.inputs ∨ v ∈ spec.outputs) →
-          EvalStmts rtEnv (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st₀
+          EvalStmts rtEnv (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st₀
             (vs.flatMap (checkBufferStmts spec)) (.ok st₀) from
         this (spec.inputs ++ spec.outputs) (fun v hvM => List.mem_append.mp hvM)
       intro vs hvs
@@ -14819,7 +18659,7 @@ theorem ext_ranks_and_nsa {spec : PipelineSpec} {sched : ResolvedSchedule}
   rw [hDimEq] at hF
   exact Or.inr hF
 
-/-- Initial simulation invariants at root scope `r = 0` immediately before `makeLoop ap (size + 1) 0`. -/
+/-- Initial simulation invariants at root scope `r = 0` immediately before `makeLoop fp (size + 1) 0`. -/
 theorem init_simInv_root (ctx : SimCtx) {env3 : Env}
     (hAg0 : ∀ v, OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0 v → env3 v = ctx.sanEnv v)
     (hHoist : ∀ p ∈ ctx.ap.hoistedScalars,
@@ -14871,7 +18711,8 @@ theorem init_simInv_root (ctx : SimCtx) {env3 : Env}
     have hEvSan := hEvRootOut ctx.hSan hLkRoot
     have hRk := ctx.hOutRank j v b ob0 hvj hfb hob0
     refine ⟨box, (List.range b.dims.length).map fun d => (some (ob0.dim d).min, some (ob0.dim d).max),
-      hBox, (evalPureBox_agreeOn_scope hSafe hAg0).trans hEvSan, fun c => ?_⟩
+      by simpa [FoldedPipeline.curBoundsAt, AnalyzedPipeline.scopeBoundsAt] using hBox,
+      (evalPureBox_agreeOn_scope hSafe hAg0).trans hEvSan, fun c => ?_⟩
     constructor
     · intro hc d lo? hi? hd
       rw [List.getElem?_map] at hd
@@ -14912,7 +18753,7 @@ theorem rootPost_to_outputsMatchFunctional (ctx : SimCtx) {env3 : Env} {done' : 
     (hExtOutLk : ∀ (j : Nat) (v : Var) (ob : BufferVal),
       ctx.spec.outputs[j]? = some v → ctx.outBufs[j]? = some ob → env3.lookupBuf v = some ob)
     (hInv1 : SimInv ctx 0 env3 (fun _ => none) done' st₁)
-    (hPost : ChildLoopPostDone ctx 0 0 env3 (fun _ _ => False) done') :
+    (hPost : ChildLoopPostDone ctx 0 0 (fun _ => none) env3 (fun _ _ => False) done') :
     OutputsMatchFunctional ctx.opEnv ctx.spec ctx.argVals ctx.inBufs ctx.outBufs ctx.st₀.heap st₁.heap ∧
     HeapFrame ctx.outBufs ctx.st₀.heap st₁.heap := by
   have hv := ctx.ha.resolved_valid
@@ -14968,20 +18809,28 @@ theorem rootPost_to_outputsMatchFunctional (ctx : SimCtx) {env3 : Env} {done' : 
     functional semantics `EvalFuncGraph` and satisfies `HeapFrame`. -/
 theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
   intro spec pipe _hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ st₁ hExt hEvalPipe
-  obtain ⟨sched, ap, _hRes, hAna, _hv0, ha, rfl⟩ := buildPipeline_ok_inv hBuild
+  obtain ⟨sched, ap, fp, _hRes, hAna, _hSlide, _hv0, ha, hf, rfl⟩ := buildPipeline_ok_inv hBuild
+  have hBaseEq : fp.base = ap := by
+    unfold slideAndFold at _hSlide
+    simp only [bind, Except.bind] at _hSlide
+    split at _hSlide; · cases _hSlide
+    split at _hSlide; · cases _hSlide
+    simp only [Except.ok.injEq] at _hSlide
+    rw [← _hSlide]
+  subst hBaseEq
   have hv := ha.resolved_valid
   have hSpec := ha.spec_eq
   obtain ⟨_, _, _, hEvS8⟩ := hEvalPipe
   have ⟨_, hInLen, hOutLen, _, _, _, _, _, _, _, _, rootEnv, hRootEnv, _, _⟩ := hExt
   obtain ⟨hInRank, hOutRank, hOutNsa⟩ := ext_ranks_and_nsa hv hExt
   -- Peel `s8` → `s7` → `s6` → `s5` → `s4` → `s3` → `s2` → `s1` → `s0`.
-  have hEvS8' : EvalStmt rtEnv (setupPipelineEnv (emitPipeline ap) argVals inBufs outBufs) st₀
-      (let s0 := makeLoop ap (spec.loops.size + 1) 0
-       let s1 := emitExtCopyCoverChecks ap s0
-       let s2 := addInputChecks ap s1
-       let s3 := defineConstants ap s2
-       let s4 := defineHoistedScalars ap s3
-       let s5 := ap.sanitizer.defineReplacements s4
+  have hEvS8' : EvalStmt rtEnv (setupPipelineEnv (emitPipeline fp) argVals inBufs outBufs) st₀
+      (let s0 := makeLoop fp (spec.loops.size + 1) 0
+       let s1 := emitExtCopyCoverChecks fp.base s0
+       let s2 := addInputChecks fp.base s1
+       let s3 := defineConstants fp.base s2
+       let s4 := defineHoistedScalars fp.base s3
+       let s5 := fp.base.sanitizer.defineReplacements s4
        let s6 :=
          if spec.options.noChecks then s5
          else
@@ -14994,13 +18843,13 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
        else
          let bChecks := (spec.inputs ++ spec.outputs).flatMap (checkBufferStmts spec)
          if bChecks.isEmpty then s7 else Stmt.mkBlock (bChecks ++ [s7])) (.ok st₁) := by
-    have hBodyEq : (emitPipeline ap).body =
-      (let s0 := makeLoop ap (spec.loops.size + 1) 0
-       let s1 := emitExtCopyCoverChecks ap s0
-       let s2 := addInputChecks ap s1
-       let s3 := defineConstants ap s2
-       let s4 := defineHoistedScalars ap s3
-       let s5 := ap.sanitizer.defineReplacements s4
+    have hBodyEq : (emitPipeline fp).body =
+      (let s0 := makeLoop fp (spec.loops.size + 1) 0
+       let s1 := emitExtCopyCoverChecks fp.base s0
+       let s2 := addInputChecks fp.base s1
+       let s3 := defineConstants fp.base s2
+       let s4 := defineHoistedScalars fp.base s3
+       let s5 := fp.base.sanitizer.defineReplacements s4
        let s6 :=
          if spec.options.noChecks then s5
          else
@@ -15013,29 +18862,29 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
        else
          let bChecks := (spec.inputs ++ spec.outputs).flatMap (checkBufferStmts spec)
          if bChecks.isEmpty then s7 else Stmt.mkBlock (bChecks ++ [s7])) := by
-      unfold emitPipeline; rw [hSpec]
+      unfold emitPipeline; dsimp only; rw [hSpec]
     rw [← hBodyEq]; exact hEvS8
   have hEvS7 := s8_checkBuffers_sound hEvS8'
-  have hEvS6 := (defineSpecLets_iff ha hRef hRootEnv).mp hEvS7
+  have hEvS6 := (defineSpecLets_iff hf hRef hRootEnv).mp hEvS7
   have hEvS5 := s6_checkConstraints_sound hv hEvS6
   obtain ⟨sanEnv, hSan, hSanAgRoot, hEvS4⟩ := defineReplacements_sound ha hRef hEvS5
   obtain ⟨env4, hEnv4AgSan, hHoisted4, hEvS3⟩ := defineHoistedScalars_sound ha hRef hEvS4
-  obtain ⟨env3, hEnv3Pres, hConst3, hIffS3⟩ := defineConstants_iff ha st₀ (addInputChecks ap (emitExtCopyCoverChecks ap (makeLoop ap (spec.loops.size + 1) 0)))
+  obtain ⟨env3, hEnv3Pres, hConst3, hIffS3⟩ := defineConstants_iff ha st₀ (addInputChecks fp.base (emitExtCopyCoverChecks fp.base (makeLoop fp (spec.loops.size + 1) 0)))
   have hEvS2 := (hIffS3 (.ok st₁)).mp hEvS3
   have hEvS1 := addInputChecks_sound ha hEvS2
   -- Key environment preservation properties on `env3`.
-  have hAg0 : ∀ v, OkVarAtScope spec ap.resolved ap.sanitizer 0 v → env3 v = sanEnv v := by
+  have hAg0 : ∀ v, OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0 v → env3 v = sanEnv v := by
     intro v hv0
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b, hbC, hbSym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hbC
       exact hv0.2.1 (List.mem_map.mpr ⟨b, (List.mem_filter.mp hbC).1, hbSym⟩)
     exact (hEnv3Pres v hNotC).trans (hEnv4AgSan v hv0.1)
-  have hHoist3 : ∀ p ∈ ap.hoistedScalars,
+  have hHoist3 : ∀ p ∈ fp.base.hoistedScalars,
       ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val ∧ env3 p.1 = some (.int val) := by
     intro p hp
     obtain ⟨val, hEv, hP4⟩ := hHoisted4 p hp
-    have hNotC : p.1 ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : p.1 ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b, hbC, hbSym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hbC
       have hLt := (mem_buffers_sym_lt_nextVarId hv (List.mem_filter.mp hbC).1).2
@@ -15048,14 +18897,14 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
     intro i v ib hvi hib
     obtain ⟨b, hfb, hConstNone, _⟩ := hv.inputs_valid v (List.mem_of_getElem? hvi)
     have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b', hb'C, hb'Sym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hb'C
       have hbEq : b' = b := Option.some.inj
         (((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨(List.mem_filter.mp hb'C).1, hb'Sym⟩).symm.trans hfb)
       have hIsSome := (List.mem_filter.mp hb'C).2
       rw [hbEq] at hIsSome; cases hcb : b.constant <;> simp [hcb] at hConstNone hIsSome
-    have hvLtInit : v.id < ap.sanitizer.initVarId := by
+    have hvLtInit : v.id < fp.base.sanitizer.initVarId := by
       have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
       rw [hbM.2] at hLt; rw [ha.san_init]; exact hLt
     have hEqV : env3 v = rootEnv v :=
@@ -15066,14 +18915,14 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
     intro j v ob hvj hob
     obtain ⟨b, hfb, hConstNone, _⟩ := hv.outputs_valid v (List.mem_of_getElem? hvj)
     have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b', hb'C, hb'Sym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hb'C
       have hbEq : b' = b := Option.some.inj
         (((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨(List.mem_filter.mp hb'C).1, hb'Sym⟩).symm.trans hfb)
       have hIsSome := (List.mem_filter.mp hb'C).2
       rw [hbEq] at hIsSome; cases hcb : b.constant <;> simp [hcb] at hConstNone hIsSome
-    have hvLtInit : v.id < ap.sanitizer.initVarId := by
+    have hvLtInit : v.id < fp.base.sanitizer.initVarId := by
       have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
       rw [hbM.2] at hLt; rw [ha.san_init]; exact hLt
     have hEqV : env3 v = rootEnv v :=
@@ -15081,7 +18930,7 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
     simpa [Env.lookupBuf, hEqV] using buildSpecEnv_lookupBuf_out hv hOutLen hRootEnv j v ob hvj hob
   obtain ⟨hChecksRt, hEvS0⟩ := emitExtCopyCoverChecks_sound ha (hRef.exprFns_eq.symm ▸ hSan) hAg0 hExtIn3
     (buildSpecEnv_lookupBuf_out hv hOutLen hRootEnv) hOutRank hEvS1
-  have hChecks : RootChecksOk ap opEnv.exprFns sanEnv inBufs outBufs := hRef.exprFns_eq ▸ hChecksRt
+  have hChecks : RootChecksOk fp.base opEnv.exprFns sanEnv inBufs outBufs := hRef.exprFns_eq ▸ hChecksRt
   -- Construct witness `valMap` via `buildWitnessValMap_valid` using hoisted call scalars!
   have hCallScalars : ∀ f ∈ spec.funcs, ∀ opId scalarExprs attrs,
       f.kind = .call opId scalarExprs attrs →
@@ -15114,8 +18963,8 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
   obtain ⟨hValMap, hWitnessDims⟩ := buildWitnessValMap_valid hv hRef hInLen hCallScalars
   let ctx : SimCtx :=
     { spec := spec
-      ap := ap
-      ha := ha
+      fp := fp
+      hf := hf
       opEnv := opEnv
       rtEnv := rtEnv
       hRef := hRef
@@ -15132,14 +18981,14 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
       hOutRank := hOutRank
       hOutNsa := hOutNsa
       hChecks := hChecks
-      valMap := buildWitnessValMap opEnv spec ap.resolved rootEnv inBufs st₀.heap
+      valMap := buildWitnessValMap opEnv spec fp.base.resolved rootEnv inBufs st₀.heap
       hValMap := hValMap
       hIntDom := fun b hInt => by
         cases hProd : spec.findProducer? b.sym with
         | none => have := hInt.2.2.2.2; simp [hProd] at this
         | some f =>
-          obtain ⟨hf, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
-          obtain ⟨mb, hmb, hDimsNil⟩ := hWitnessDims f hf o ho
+          obtain ⟨hfM, o, ho, hoEq⟩ := (findProducer?_some_iff hv.all_out_bufs_nodup).mp hProd
+          obtain ⟨mb, hmb, hDimsNil⟩ := hWitnessDims f hfM o ho
           exact ⟨mb, hoEq ▸ hmb, fun _ _ _ _ c _ _ _ hd => by simp [hDimsNil] at hd⟩
       hHoisted := fun p hp => let ⟨val, hEv, _⟩ := hHoisted4 p hp; ⟨val, hEv⟩ }
   obtain ⟨hInv0, hLBS0, hPre0⟩ := init_simInv_root ctx hAg0 hHoist3 hExtIn3 hExtOut3 hConst3
@@ -15154,9 +19003,17 @@ theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
     evaluates cleanly to `.ok st₁` with outputs matching `EvalFuncGraph` and `HeapFrame`. -/
 theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
   intro spec pipe hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ hExt hSuff
-  obtain ⟨sched, ap, _hRes, hAna, _hv0, ha, rfl⟩ := buildPipeline_ok_inv hBuild
-  have hResEq : ap.resolved = sched := analyzePipeline_resolved_eq hAna
-  have hRun : analyzePipeline spec ap.resolved = .ok ap := hResEq.symm ▸ hAna
+  obtain ⟨sched, ap, fp, _hRes, hAna, hSlide, _hv0, ha, hf, rfl⟩ := buildPipeline_ok_inv hBuild
+  have hBaseEq : fp.base = ap := by
+    unfold slideAndFold at hSlide
+    simp only [bind, Except.bind] at hSlide
+    split at hSlide; · cases hSlide
+    split at hSlide; · cases hSlide
+    simp only [Except.ok.injEq] at hSlide
+    rw [← hSlide]
+  subst hBaseEq
+  have hResEq : fp.base.resolved = sched := analyzePipeline_resolved_eq hAna
+  have hRun : analyzePipeline spec fp.base.resolved = .ok fp.base := hResEq.symm ▸ hAna
   have hv := ha.resolved_valid
   have hSpec := ha.spec_eq
   have ⟨hArgLen, hInLen, hOutLen, _, _, _, _, _, _, _, _, rootEnv0, hRootEnv0, hSatIn0, hSatOut0⟩ := hExt
@@ -15180,7 +19037,7 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
         rw [hLk, Option.some.injEq] at hLkJ; subst ob
         exact (hReqOuts j v outBufs[j] hvj hob).2 d iv hd
       backward_closed := hReqClosed
-      padded_cov := fun f hf copyOp hKind => (hCopyPure f hf copyOp true hKind).2 rfl }
+      padded_cov := fun f hfM copyOp hKind => (hCopyPure f hfM copyOp true hKind).2 rfl }
   have hValMap : ValMapValid opEnv spec rootEnv inBufs st₀.heap valMap := ⟨hVMIn, hVMConst, hVMFuncs⟩
   -- Build `sanEnv` (layer `s5`), `env4` (layer `s4`), `env3` (layer `s3`).
   have hExtBufRoot : ∀ v ∈ spec.inputs ++ spec.outputs, ∃ b, rootEnv.lookupBuf v = some b := by
@@ -15196,7 +19053,7 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
         (by rw [List.getElem?_eq_getElem hj, hgj]) (List.getElem?_eq_getElem hjB)⟩
   obtain ⟨sanEnv, hSan, hSanAgRoot, hLiftS5⟩ := defineReplacements_complete ha hRef st₀ hExtBufRoot
   -- Every hoisted scalar evaluates in `sanEnv` from `FuncSatisfied`!
-  have hHoistAllEval : ∀ p ∈ ap.hoistedScalars, ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val := by
+  have hHoistAllEval : ∀ p ∈ fp.base.hoistedScalars, ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val := by
     intro p hp
     obtain ⟨_, _, _, sf, hsf, ⟨opId, origScalars, attrs, hKind⟩, hp2Mem⟩ := ha.hoisted_ids_range p hp
     obtain ⟨hOrigMem, _, _, hCallP, _⟩ := ha.sanFuncs_props sf hsf
@@ -15206,7 +19063,6 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
     obtain ⟨_, scalars, _, hEvOrig, _⟩ := hSat
     have hEvSan : sf.scalars.mapM (evalPureInt opEnv.exprFns sanEnv) = .ok scalars :=
       (hMapMEq hSan).trans hEvOrig
-    -- Extract evaluation of `p.2 ∈ sf.scalars` from `mapM = .ok scalars`!
     suffices ∀ (es : List Expr) (vs : List Int), es.mapM (evalPureInt opEnv.exprFns sanEnv) = .ok vs →
         ∀ e ∈ es, ∃ val : Int, evalPureInt opEnv.exprFns sanEnv e = .ok val from
       this sf.scalars scalars hEvSan p.2 hp2Mem
@@ -15227,20 +19083,20 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
           · exact ih vr h2 e' he'R
   obtain ⟨env4, hEnv4AgSan, hHoisted4, hLiftS4⟩ := defineHoistedScalars_complete ha hRef st₀ hHoistAllEval
   obtain ⟨env3, hEnv3Pres, hConst3, hIffS3⟩ :=
-    defineConstants_iff ha st₀ (addInputChecks ap (emitExtCopyCoverChecks ap (makeLoop ap (spec.loops.size + 1) 0)))
+    defineConstants_iff ha st₀ (addInputChecks fp.base (emitExtCopyCoverChecks fp.base (makeLoop fp (spec.loops.size + 1) 0)))
   -- Key environment preservation properties on `env3` (same as soundness).
-  have hAg0 : ∀ v, OkVarAtScope spec ap.resolved ap.sanitizer 0 v → env3 v = sanEnv v := by
+  have hAg0 : ∀ v, OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0 v → env3 v = sanEnv v := by
     intro v hv0
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b, hbC, hbSym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hbC
       exact hv0.2.1 (List.mem_map.mpr ⟨b, (List.mem_filter.mp hbC).1, hbSym⟩)
     exact (hEnv3Pres v hNotC).trans (hEnv4AgSan v hv0.1)
-  have hHoist3 : ∀ p ∈ ap.hoistedScalars,
+  have hHoist3 : ∀ p ∈ fp.base.hoistedScalars,
       ∃ val : Int, evalPureInt opEnv.exprFns sanEnv p.2 = .ok val ∧ env3 p.1 = some (.int val) := by
     intro p hp
     obtain ⟨val, hEv, hP4⟩ := hHoisted4 p hp
-    have hNotC : p.1 ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : p.1 ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b, hbC, hbSym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hbC
       have hLt := (mem_buffers_sym_lt_nextVarId hv (List.mem_filter.mp hbC).1).2
@@ -15253,14 +19109,14 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
     intro i v ib hvi hib
     obtain ⟨b, hfb, hConstNone, _⟩ := hv.inputs_valid v (List.mem_of_getElem? hvi)
     have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b', hb'C, hb'Sym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hb'C
       have hbEq : b' = b := Option.some.inj
         (((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨(List.mem_filter.mp hb'C).1, hb'Sym⟩).symm.trans hfb)
       have hIsSome := (List.mem_filter.mp hb'C).2
       rw [hbEq] at hIsSome; cases hcb : b.constant <;> simp [hcb] at hConstNone hIsSome
-    have hvLtInit : v.id < ap.sanitizer.initVarId := by
+    have hvLtInit : v.id < fp.base.sanitizer.initVarId := by
       have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
       rw [hbM.2] at hLt; rw [ha.san_init]; exact hLt
     have hEqV : env3 v = rootEnv v :=
@@ -15271,14 +19127,14 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
     intro j v ob hvj hob
     obtain ⟨b, hfb, hConstNone, _⟩ := hv.outputs_valid v (List.mem_of_getElem? hvj)
     have hbM := (findBuffer?_eq_some_iff hv.buf_syms_nodup).mp hfb
-    have hNotC : v ∉ ap.constants.map (·.sym) := fun hm => by
+    have hNotC : v ∉ fp.base.constants.map (·.sym) := fun hm => by
       obtain ⟨b', hb'C, hb'Sym⟩ := List.mem_map.mp hm
       rw [ha.constants_eq] at hb'C
       have hbEq : b' = b := Option.some.inj
         (((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨(List.mem_filter.mp hb'C).1, hb'Sym⟩).symm.trans hfb)
       have hIsSome := (List.mem_filter.mp hb'C).2
       rw [hbEq] at hIsSome; cases hcb : b.constant <;> simp [hcb] at hConstNone hIsSome
-    have hvLtInit : v.id < ap.sanitizer.initVarId := by
+    have hvLtInit : v.id < fp.base.sanitizer.initVarId := by
       have hLt := (mem_buffers_sym_lt_nextVarId hv hbM.1).2
       rw [hbM.2] at hLt; rw [ha.san_init]; exact hLt
     have hEqV : env3 v = rootEnv v :=
@@ -15289,13 +19145,13 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
       ∀ inp ∈ f.inputs,
         (∃ b, evalPureBox opEnv.exprFns rootEnv inp.outputCrop = .ok b) ∧
         (∀ s? ∈ inp.outputSlice, ∀ e, s? = some e → ∃ v, evalPureInt opEnv.exprFns rootEnv e = .ok v) :=
-    fun f hf copyOp isPadded hKind inp hinp =>
-      let hP := (hCopyPure f hf copyOp isPadded hKind).1 inp hinp
+    fun f hfM copyOp isPadded hKind inp hinp =>
+      let hP := (hCopyPure f hfM copyOp isPadded hKind).1 inp hinp
       ⟨hP.2.1, hP.2.2.1⟩
   have hNopExtCov := emitExtCopyCoverChecks_complete ha hRun hRef hSan hAg0 hInLen hOutLen hOutMBLen
     hExtIn3 (buildSpecEnv_lookupBuf_out hv hOutLen hRootEnv) hOutRank hReq hValMap hOutAgree
     hInCov hConstCov hDef hOutDef hCopyPureExt (EvalStmt.nop env3 st₀)
-  have hChecks : RootChecksOk ap opEnv.exprFns sanEnv inBufs outBufs :=
+  have hChecks : RootChecksOk fp.base opEnv.exprFns sanEnv inBufs outBufs :=
     hRef.exprFns_eq ▸ (emitExtCopyCoverChecks_sound ha (hRef.exprFns_eq.symm ▸ hSan) hAg0 hExtIn3
       (buildSpecEnv_lookupBuf_out hv hOutLen hRootEnv) hOutRank hNopExtCov).1
   -- Derive `hIntDom` from `analyze_mono_reqBox` + `hDef`!
@@ -15311,8 +19167,8 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
   have h0Lt : 0 < spec.loops.size := by unfold LoopNest.size; omega
   let ctx : SimCtx :=
     { spec := spec
-      ap := ap
-      ha := ha
+      fp := fp
+      hf := hf
       opEnv := opEnv
       rtEnv := rtEnv
       hRef := hRef
@@ -15354,6 +19210,7 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
       hHoisted := hHoistAllEval }
   let cctx : CompleteCtx ctx :=
     { hRun := hRun
+      hSlide := hSlide
       outMathBufs := outMathBufs
       reqBox := reqBox
       hOutMBLen := hOutMBLen
@@ -15380,18 +19237,18 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
   have hEvS4 := hLiftS4 hEvS3
   have hEvS5 := hLiftS5 hEvS4
   have hEvS6 := s6_checkConstraints_complete hv hRef hInLen hOutLen hRootEnv hSatIn0 hSatOut0 hEvS5
-  have hEvS7 := (defineSpecLets_iff ha hRef hRootEnv).mpr hEvS6
-  have hEvS8 := s8_checkBuffers_complete ha hExt hEvS7
-  have hEvalPipe : EvalPipeline rtEnv (emitPipeline ap) argVals inBufs outBufs st₀ (.ok st₁) := by
+  have hEvS7 := (defineSpecLets_iff hf hRef hRootEnv).mpr hEvS6
+  have hEvS8 := s8_checkBuffers_complete hf hExt hEvS7
+  have hEvalPipe : EvalPipeline rtEnv (emitPipeline fp) argVals inBufs outBufs st₀ (.ok st₁) := by
     refine ⟨by simp [emitPipeline, hSpec, hArgLen], by simp [emitPipeline, hSpec, hInLen],
       by simp [emitPipeline, hSpec, hOutLen], ?_⟩
-    have hBodyEq : (emitPipeline ap).body =
-      (let s0 := makeLoop ap (spec.loops.size + 1) 0
-       let s1 := emitExtCopyCoverChecks ap s0
-       let s2 := addInputChecks ap s1
-       let s3 := defineConstants ap s2
-       let s4 := defineHoistedScalars ap s3
-       let s5 := ap.sanitizer.defineReplacements s4
+    have hBodyEq : (emitPipeline fp).body =
+      (let s0 := makeLoop fp (spec.loops.size + 1) 0
+       let s1 := emitExtCopyCoverChecks fp.base s0
+       let s2 := addInputChecks fp.base s1
+       let s3 := defineConstants fp.base s2
+       let s4 := defineHoistedScalars fp.base s3
+       let s5 := fp.base.sanitizer.defineReplacements s4
        let s6 :=
          if spec.options.noChecks then s5
          else
@@ -15404,9 +19261,9 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
        else
          let bChecks := (spec.inputs ++ spec.outputs).flatMap (checkBufferStmts spec)
          if bChecks.isEmpty then s7 else Stmt.mkBlock (bChecks ++ [s7])) := by
-      unfold emitPipeline; rw [hSpec]
+      unfold emitPipeline; dsimp only; rw [hSpec]
     rw [hBodyEq]; exact hEvS8
-  obtain ⟨hMatch, hFrame⟩ := buildPipeline_sound spec (emitPipeline ap) hWF hBuild opEnv rtEnv hRef
+  obtain ⟨hMatch, hFrame⟩ := buildPipeline_sound spec (emitPipeline fp) hWF hBuild opEnv rtEnv hRef
     argVals inBufs outBufs st₀ st₁ hExt hEvalPipe
   exact ⟨st₁, hEvalPipe, hMatch, hFrame⟩
 

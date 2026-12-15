@@ -36,6 +36,8 @@ public import Slinky.Builder.Sanitize
 public import Slinky.Builder.Bounds
 public import Slinky.Builder.Resolve
 public import Slinky.Builder.Analyze
+public import Slinky.Builder.Affine
+public import Slinky.Builder.SlideFold
 public import Slinky.Builder.Emit
 public import Slinky.Builder.ViewLemmas
 public import Slinky.Builder.Soundness

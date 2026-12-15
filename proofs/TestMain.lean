@@ -38,7 +38,19 @@ public def main : IO UInt32 := do
     ("BuildPipeline.Nested2DTiled (compiled 2D nested LoopNest ly/lx with place & store)",
       Slinky.Examples.BuildPipelineTests.runNested2DTiledBuildTest),
     ("BuildPipeline.NegativeRejections (rejects cyclic DAGs and invalid schedules)",
-      Slinky.Examples.BuildPipelineTests.runNegativeRejectionTests)
+      Slinky.Examples.BuildPipelineTests.runNegativeRejectionTests),
+    ("BuildPipeline.StencilSlideFold (emits foldFactor=3 + warmup shift min-2 + exact output)",
+      Slinky.Examples.BuildPipelineTests.runStencilSlideFoldBuildTest),
+    ("BuildPipeline.DisjointTileFold (emits foldFactor=3 on store(tmp, root) disjoint tiles)",
+      Slinky.Examples.BuildPipelineTests.runDisjointTileFoldBuildTest),
+    ("BuildPipeline.CoupledDimGuards (skips unsound sliding on multi-output & coupled-dim producers)",
+      Slinky.Examples.BuildPipelineTests.runCoupledDimGuardBuildTest),
+    ("BuildPipeline.ZeroElemSizeNoFold (leaves elemSize=0 buffer unfolded)",
+      Slinky.Examples.BuildPipelineTests.runZeroElemSizeNoFoldBuildTest),
+    ("BuildPipeline.SymbolicStepSlide (emits origMinVar letStmt + select fallback for symbolic step)",
+      Slinky.Examples.BuildPipelineTests.runSymbolicStepSlideBuildTest),
+    ("BuildPipeline.UserFoldFactor (accepts widened foldFactor=4, rejects too-small foldFactor=2)",
+      Slinky.Examples.BuildPipelineTests.runUserFoldFactorBuildTest)
   ]
   let mut failed : Nat := 0
   for (name, ok) in checks do

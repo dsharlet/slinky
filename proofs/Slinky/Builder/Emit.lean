@@ -20,6 +20,7 @@ public import Slinky.Builder.Sanitize
 public import Slinky.Builder.Bounds
 public import Slinky.Builder.Resolve
 public import Slinky.Builder.Analyze
+public import Slinky.Builder.SlideFold
 
 @[expose] public section
 
@@ -35,15 +36,16 @@ def inputSymForUse (ap : AnalyzedPipeline) (sym : Var) : Var :=
   | none => sym
 
 /-- Emit a single copy edge (`cropBuffer` inputCrop → `cropBuffer` outputCrop →
-    `sliceBuffer` outputSlice → `copyStmt`) using fresh view symbols strictly above `ap.nextVarId`. -/
-def emitCopyEdge (ap : AnalyzedPipeline) (copyOp : Option CopyOpId)
+    `sliceBuffer` outputSlice → `copyStmt`) using fresh view symbols strictly above `fp.nextVarId`. -/
+def emitCopyEdge (fp : FoldedPipeline) (copyOp : Option CopyOpId)
     (o : FuncOutput) (sinp : SanitizedFuncInput) (padSym? : Option Var) : Stmt :=
+  let ap := fp.base
   let src0 := inputSymForUse ap sinp.orig.buffer
   let dst0 := o.buffer
   let pad? := padSym?.map (inputSymForUse ap)
-  let srcView : Var := ⟨ap.nextVarId⟩
-  let dstCropView : Var := ⟨ap.nextVarId + 1⟩
-  let dstSliceView : Var := ⟨ap.nextVarId + 2⟩
+  let srcView : Var := ⟨fp.nextVarId⟩
+  let dstCropView : Var := ⟨fp.nextVarId + 1⟩
+  let dstSliceView : Var := ⟨fp.nextVarId + 2⟩
   let dstRank := (ap.spec.findBuffer? o.buffer).map (·.dims.length) |>.getD 0
   let hasInCrop := !edgeInputCropImplied o dstRank sinp.orig
   let hasOutCrop := sinp.outputCrop.any (fun iv => iv.min.isSome || iv.max.isSome)
@@ -63,10 +65,10 @@ def emitCopyEdge (ap : AnalyzedPipeline) (copyOp : Option CopyOpId)
   else s2
 
 /-- Emit a single `SanitizedFunc` (`callStmt` with hoisted scalar refs, or `copyStmt` / block). -/
-def emitFunc (ap : AnalyzedPipeline) (sf : SanitizedFunc) : Stmt :=
+def emitFunc (fp : FoldedPipeline) (sf : SanitizedFunc) : Stmt :=
   match sf.orig.kind with
   | .call opId _ attrs =>
-    let inSyms := sf.inputs.map (fun sinp => inputSymForUse ap sinp.orig.buffer)
+    let inSyms := sf.inputs.map (fun sinp => inputSymForUse fp.base sinp.orig.buffer)
     let outSyms := sf.orig.outputs.map (·.buffer)
     let scalarRefs := sf.scalarVars.map (fun (v, _) => Expr.var v)
     .callStmt opId inSyms outSyms scalarRefs attrs
@@ -75,21 +77,26 @@ def emitFunc (ap : AnalyzedPipeline) (sf : SanitizedFunc) : Stmt :=
     | [o] =>
       if isPadded then
         match sf.inputs with
-        | [srcInp, padInp] => emitCopyEdge ap copyOp o srcInp (some padInp.orig.buffer)
+        | [srcInp, padInp] => emitCopyEdge fp copyOp o srcInp (some padInp.orig.buffer)
         | _ => .nop
       else
-        Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge ap copyOp o sinp none)
+        Stmt.mkBlock (sf.inputs.map fun sinp => emitCopyEdge fp copyOp o sinp none)
     | _ => .nop
 
-/-- Wrap `body` with `allocate` (and optional `cloneBuffer` for `uncroppedSym`) for an
-    internal buffer `n` owned at its `storeAt` scope. -/
-def emitBufferDecl (n : BufferNode) (body : Stmt) : Stmt :=
+/-- Wrap `body` with `allocate` (emitting Stage 3a ring-buffer `foldFactor`s and raw allocation
+    bounds) and optional `cloneBuffer` for `uncroppedSym` for an internal buffer `n` owned at
+    its `storeAt` scope. -/
+def emitBufferDecl (fp : FoldedPipeline) (n : BufferNode) (body : Stmt) : Stmt :=
   let withClone :=
     match n.uncroppedSym with
     | some u => .cloneBuffer u n.sym body
     | none => body
+  let allocBox := (fp.rawBoundsAt n.storeAt n.sym).getD n.allocBounds
   let allocDims : List DimExpr :=
-    n.allocBounds.map fun iv => { bounds := iv, stride := none, foldFactor := none }
+    (allocBox.zipIdx).map fun (iv, d) =>
+      { bounds := iv
+        stride := none
+        foldFactor := (fp.dimFoldAt n.sym d).map (fun fi => Expr.const fi.factor) }
   .allocate n.sym n.expr.storage n.elemSize allocDims withClone
 
 /-- Internal buffers owned at scope `r` that need an `allocate` declaration. -/
@@ -113,10 +120,10 @@ def loopCropNodes (ap : AnalyzedPipeline) (r : LoopRef) : List BufferNode :=
     | none => false
 
 /-- Wrap `body` in `cropBuffer` statements for all untiled internal buffers produced in `r`
-    and stored strictly outside `r`. -/
-def emitLoopCrops (ap : AnalyzedPipeline) (r : LoopRef) (body : Stmt) : Stmt :=
-  (loopCropNodes ap r).foldr (fun n acc =>
-    match ap.scopeBoundsAt r n.sym with
+    and stored strictly outside `r`, using Stage 3a slid production bounds `fp.curBoundsAt r`. -/
+def emitLoopCrops (fp : FoldedPipeline) (r : LoopRef) (body : Stmt) : Stmt :=
+  (loopCropNodes fp.base r).foldr (fun n acc =>
+    match fp.curBoundsAt r n.sym with
     | some curBox => .cropBuffer n.sym n.sym curBox acc
     | none => acc) body
 
@@ -126,36 +133,42 @@ def isStaticPosConst : Expr → Bool
   | _ => false
 
 /-- Recursively emit scope `r` (`0` = root, `r ≥ 1` = loop node) with fuel `fuel`. -/
-def makeLoop (ap : AnalyzedPipeline) : Nat → LoopRef → Stmt
+def makeLoop (fp : FoldedPipeline) : Nat → LoopRef → Stmt
   | 0, _ => .nop
   | fuel + 1, r =>
+    let ap := fp.base
     let itemStmts := (ap.resolved.scopeItems r).map fun item =>
       match item with
       | .directFunc fid =>
         match ap.findSanFunc? fid with
-        | some sf => emitFunc ap sf
+        | some sf => emitFunc fp sf
         | none => .nop
       | .childLoop childRef =>
-        makeLoop ap fuel childRef
+        makeLoop fp fuel childRef
     let body0 := Stmt.mkBlock itemStmts
-    let body1 := (scopeOwnedNodes ap r).foldr emitBufferDecl body0
+    let body1 := (scopeOwnedNodes ap r).foldr (emitBufferDecl fp) body0
     if r == 0 then
       body1
     else
-      match ap.findScope? r with
-      | none => body1
-      | some sa =>
+      match ap.findScope? r, fp.findScopeFold? r with
+      | some sa, some sfi =>
         let tile : IntervalExpr :=
           ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
-        let body2 := emitLoopCrops ap r body1
+        let body2 := emitLoopCrops fp r body1
         let body3 := (ap.resolved.loopCrops r).foldr
           (fun (buf, dim) acc => .cropDim buf buf dim tile acc) body2
         let loopStmt : Stmt :=
-          .loop sa.loopVar sa.maxWorkers sa.loopBounds (some sa.step) body3
+          .loop sa.loopVar sa.maxWorkers sfi.loopBounds (some sa.step) body3
+        let withOrigMin : Stmt :=
+          match sfi.origMinVar? with
+          | some mv =>
+            .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] loopStmt false false none
+          | none => loopStmt
         if isStaticPosConst sa.step then
-          loopStmt
+          withOrigMin
         else
-          Stmt.mkBlock [.check (.lt (.const 0) sa.step), loopStmt]
+          Stmt.mkBlock [.check (.lt (.const 0) sa.step), withOrigMin]
+      | _, _ => body1
 
 /-! ### Runtime Check Expressions -/
 
@@ -345,10 +358,11 @@ def defineSpecLets (spec : PipelineSpec) (body : Stmt) : Stmt :=
   if spec.lets.isEmpty then body
   else .letStmt spec.lets body false false none
 
-/-- Emit the complete imperative `Pipeline` from an analyzed Stage 2 `AnalyzedPipeline`. -/
-def emitPipeline (ap : AnalyzedPipeline) : Pipeline :=
+/-- Emit the complete imperative `Pipeline` from a Stage 3a `FoldedPipeline`. -/
+def emitPipeline (fp : FoldedPipeline) : Pipeline :=
+  let ap := fp.base
   let spec := ap.spec
-  let s0 := makeLoop ap (spec.loops.size + 1) 0
+  let s0 := makeLoop fp (spec.loops.size + 1) 0
   let s1 := emitExtCopyCoverChecks ap s0
   let s2 := addInputChecks ap s1
   let s3 := defineConstants ap s2
@@ -373,24 +387,28 @@ def emitPipeline (ap : AnalyzedPipeline) : Pipeline :=
     body := s8 }
 
 /-- **Verified DAG-Based `build_pipeline`**:
-    Stage 1 (`resolveSchedule`) → Stage 2 (`analyzePipeline`) → Stage 4 (`emitPipeline`). -/
+    Stage 1 (`resolveSchedule`) → Stage 2 (`analyzePipeline`) → Stage 3a (`slideAndFold`) →
+    Stage 4 (`emitPipeline`). -/
 def buildPipeline (spec : PipelineSpec) : Except BuildError Pipeline := do
   let sched ← resolveSchedule spec
   let ap ← analyzePipeline spec sched
-  .ok (emitPipeline ap)
+  let fp ← slideAndFold ap
+  .ok (emitPipeline fp)
 
 /-! ### Top-Level Stage Composition Lemma -/
 
-/-- Whenever `buildPipeline spec = .ok pipe`, Stages 1 and 2 both succeeded and their full
-    invariant bundles (`ResolvedValid` and `AnalyzedValid`) hold on the emitted `pipe`. -/
+/-- Whenever `buildPipeline spec = .ok pipe`, Stages 1, 2, and 3a all succeeded and their full
+    invariant bundles (`ResolvedValid`, `AnalyzedValid`, `FoldedValid`) hold on the emitted `pipe`. -/
 theorem buildPipeline_ok_inv {spec : PipelineSpec} {pipe : Pipeline}
     (h : buildPipeline spec = .ok pipe) :
-    ∃ (sched : ResolvedSchedule) (ap : AnalyzedPipeline),
+    ∃ (sched : ResolvedSchedule) (ap : AnalyzedPipeline) (fp : FoldedPipeline),
       resolveSchedule spec = .ok sched ∧
       analyzePipeline spec sched = .ok ap ∧
+      slideAndFold ap = .ok fp ∧
       ResolvedValid spec sched ∧
       AnalyzedValid spec ap ∧
-      pipe = emitPipeline ap := by
+      FoldedValid spec fp ∧
+      pipe = emitPipeline fp := by
   unfold buildPipeline at h
   simp only [bind, Except.bind] at h
   cases hRes : resolveSchedule spec with
@@ -400,10 +418,15 @@ theorem buildPipeline_ok_inv {spec : PipelineSpec} {pipe : Pipeline}
     cases hAna : analyzePipeline spec sched with
     | error _ => simp [hAna] at h
     | ok ap =>
-      simp only [hAna, Except.ok.injEq] at h
-      have hv := resolveSchedule_valid hRes
-      have ha := analyzePipeline_valid hv hAna
-      exact ⟨sched, ap, rfl, hAna, hv, ha, h.symm⟩
+      simp only [hAna] at h
+      cases hSlide : slideAndFold ap with
+      | error _ => simp [hSlide] at h
+      | ok fp =>
+        simp only [hSlide, Except.ok.injEq] at h
+        have hv := resolveSchedule_valid hRes
+        have ha := analyzePipeline_valid hv hAna
+        have hf := slideAndFold_valid ha hSlide
+        exact ⟨sched, ap, fp, rfl, hAna, hSlide, hv, ha, hf, h.symm⟩
 
 /-! ### `Stmt.mkBlock` & `EvalStmts` Structural Lemmas -/
 
