@@ -1534,7 +1534,16 @@ class pure_dims_remover : public stmt_mutator {
     std::vector<dim_bounds_info> dims;
     // Ancestor symbol for untouched dims whose bounds were not overridden by a crop/transpose/slice.
     var base_sym;
+    // Static rank when known (dims >= known_rank are implicit broadcasts [0, 0]).
+    int known_rank = -1;
   };
+
+  static sliceable_dims implicit_broadcast_mask(int known_rank) {
+    if (known_rank < 0 || known_rank >= 64) return {};
+    sliceable_dims mask;
+    mask.set();
+    return mask << known_rank;
+  }
 
   symbol_map<buf_info> symbol_to_info_;
   bounds_map expr_bounds_;
@@ -1559,6 +1568,7 @@ class pure_dims_remover : public stmt_mutator {
   static buf_info make_info_from_dims(span<dim_expr> dims) {
     buf_info info;
     info.dims.resize(dims.size());
+    info.known_rank = static_cast<int>(dims.size());
     for (std::size_t i = 0; i < dims.size(); ++i) {
       if (i < 64 && is_extent_one(dims[i])) {
         info.sliceable.set(i);
@@ -1862,6 +1872,7 @@ public:
       if (const constant_buffer* cb = p.second.as<constant_buffer>()) {
         buf_info info;
         info.dims.resize(cb->value->rank);
+        info.known_rank = static_cast<int>(cb->value->rank);
         for (std::size_t dim = 0; dim < cb->value->rank; ++dim) {
           const slinky::dim& d = cb->value->dim(dim);
           interval_expr b{expr(d.min()), expr(d.max())};
@@ -1894,6 +1905,7 @@ public:
     const buf_info& src_info = src_opt ? *src_opt : empty_info;
     buf_info info;
     info.dims.resize(op->dims.size());
+    info.known_rank = static_cast<int>(op->dims.size());
     for (std::size_t dim = 0; dim < op->dims.size(); ++dim) {
       int src_dim = op->dims[dim];
       if (src_dim >= 0 && src_dim < 64) {
@@ -1918,6 +1930,9 @@ public:
     buf_info info;
     info.sliceable = erase_dim(src_info.sliceable, op->dim);
     info.dims = src_info.dims;
+    info.known_rank = (src_info.known_rank >= 0 && op->dim >= 0 && op->dim < src_info.known_rank)
+                          ? src_info.known_rank - 1
+                          : src_info.known_rank;
     if (op->dim >= 0 && static_cast<std::size_t>(op->dim) < info.dims.size()) {
       info.dims.erase(info.dims.begin() + op->dim);
     }
@@ -1932,11 +1947,15 @@ public:
     buf_info info;
     info.sliceable = src_info.sliceable;
     info.dims = src_info.dims;
+    info.known_rank = src_info.known_rank;
     for (int dim = static_cast<int>(std::min(info.sliceable.size(), op->at.size())) - 1; dim >= 0; --dim) {
       if (op->at[dim].defined()) {
         info.sliceable = erase_dim(info.sliceable, dim);
         if (static_cast<std::size_t>(dim) < info.dims.size()) {
           info.dims.erase(info.dims.begin() + dim);
+        }
+        if (info.known_rank > dim) {
+          --info.known_rank;
         }
       }
     }
@@ -1952,8 +1971,10 @@ public:
     // Intersect sliceable batch offsets across all participating outputs first so
     // non-sliceable calls bail out with zero heap allocations.
     int primary_out = -1;
-    sliceable_dims sliceable_batches;
-    sliceable_batches.set();
+    sliceable_dims explicit_out_batches;
+    sliceable_dims full_out_batches;
+    explicit_out_batches.set();
+    full_out_batches.set();
     for (std::size_t o = 0; o < op->outputs.size(); ++o) {
       const int mr = op->attrs->output_min_rank(o);
       if (mr >= 64) continue;
@@ -1961,19 +1982,56 @@ public:
         primary_out = static_cast<int>(o);
       }
       if (!op->outputs[o].defined()) {
-        sliceable_batches.reset();
+        explicit_out_batches.reset();
+        full_out_batches.reset();
         break;
       }
       const std::optional<buf_info>& out_info = symbol_to_info_.lookup(op->outputs[o]);
-      if (!out_info || out_info->sliceable.none()) {
-        sliceable_batches.reset();
+      if (!out_info) {
+        explicit_out_batches.reset();
+        full_out_batches.reset();
         break;
       }
-      sliceable_batches &= (out_info->sliceable >> mr);
-      if (sliceable_batches.none()) break;
+      explicit_out_batches &= (out_info->sliceable >> mr);
+      full_out_batches &= ((out_info->sliceable | implicit_broadcast_mask(out_info->known_rank)) >> mr);
+      if (full_out_batches.none()) break;
     }
 
-    if (primary_out < 0 || sliceable_batches.none()) {
+    if (primary_out < 0 || full_out_batches.none()) {
+      set_result(op);
+      return;
+    }
+
+    // For batch offsets where at least one output relies on implicit trailing
+    // broadcasts (dim >= known_rank), only slice if every participating input
+    // also proves that dim is sliceable or implicit broadcast, and at least one
+    // participating operand has an explicit extent-1 dim to remove.
+    sliceable_dims extra_batches = full_out_batches & ~explicit_out_batches;
+    if (extra_batches.any()) {
+      sliceable_dims any_explicit;
+      for (std::size_t o = 0; o < op->outputs.size(); ++o) {
+        const int mr = op->attrs->output_min_rank(o);
+        if (mr >= 64 || !op->outputs[o].defined()) continue;
+        const std::optional<buf_info>& out_info = symbol_to_info_.lookup(op->outputs[o]);
+        if (out_info) any_explicit |= (out_info->sliceable >> mr);
+      }
+      for (std::size_t i = 0; i < op->inputs.size(); ++i) {
+        const int mr = op->attrs->input_min_rank(i);
+        if (mr >= 64 || !op->inputs[i].defined()) continue;
+        const std::optional<buf_info>& in_info = symbol_to_info_.lookup(op->inputs[i]);
+        if (!in_info) {
+          extra_batches.reset();
+          break;
+        }
+        any_explicit |= (in_info->sliceable >> mr);
+        extra_batches &= ((in_info->sliceable | implicit_broadcast_mask(in_info->known_rank)) >> mr);
+        if (extra_batches.none()) break;
+      }
+      extra_batches &= any_explicit;
+    }
+
+    const sliceable_dims sliceable_batches = explicit_out_batches | extra_batches;
+    if (sliceable_batches.none()) {
       set_result(op);
       return;
     }
@@ -2000,8 +2058,6 @@ public:
       }
     }
 
-    const var primary_var = op->outputs[primary_out];
-    const int primary_mr = op->attrs->output_min_rank(primary_out);
     int max_batch = -1;
     for (int b = 63; b >= 0; --b) {
       if (sliceable_batches.test(b)) {
@@ -2014,15 +2070,27 @@ public:
       return;
     }
 
-    auto make_slices_for = [&](int mr) {
-      std::vector<expr> slices(mr + max_batch + 1);
-      for (int b = 0; b <= max_batch; ++b) {
-        if (sliceable_batches.test(b)) {
-          slices[mr + b] = buffer_min(primary_var, primary_mr + b);
+    auto batch_coord = [&](int b) -> expr {
+      for (std::size_t o = 0; o < op->outputs.size(); ++o) {
+        const int mr = op->attrs->output_min_rank(o);
+        if (mr >= 64 || !op->outputs[o].defined()) continue;
+        const std::optional<buf_info>& o_info = symbol_to_info_.lookup(op->outputs[o]);
+        if (!o_info || o_info->known_rank < 0 || mr + b < o_info->known_rank) {
+          return buffer_min(op->outputs[o], mr + b);
         }
       }
-      while (!slices.empty() && !slices.back().defined()) {
-        slices.pop_back();
+      return expr(0);
+    };
+
+    auto make_slices_for = [&](int mr, int known_rank) {
+      std::vector<expr> slices;
+      for (int b = 0; b <= max_batch; ++b) {
+        if (!sliceable_batches.test(b)) continue;
+        if (known_rank >= 0 && mr + b >= known_rank) continue;
+        if (static_cast<int>(slices.size()) <= mr + b) {
+          slices.resize(mr + b + 1);
+        }
+        slices[mr + b] = batch_coord(b);
       }
       return slices;
     };
@@ -2041,14 +2109,22 @@ public:
       const int mr = op->attrs->output_min_rank(o);
       var v = op->outputs[o];
       if (mr < 64 && v.defined() && mark_sliced(v)) {
-        result = slice_buffer::make(v, v, make_slices_for(mr), result);
+        const std::optional<buf_info>& v_info = symbol_to_info_.lookup(v);
+        std::vector<expr> slices = make_slices_for(mr, v_info ? v_info->known_rank : -1);
+        if (!slices.empty()) {
+          result = slice_buffer::make(v, v, std::move(slices), result);
+        }
       }
     }
     for (std::size_t i = 0; i < op->inputs.size(); ++i) {
       const int mr = op->attrs->input_min_rank(i);
       var v = op->inputs[i];
       if (mr < 64 && v.defined() && mark_sliced(v)) {
-        result = slice_buffer::make(v, v, make_slices_for(mr), result);
+        const std::optional<buf_info>& v_info = symbol_to_info_.lookup(v);
+        std::vector<expr> slices = make_slices_for(mr, v_info ? v_info->known_rank : -1);
+        if (!slices.empty()) {
+          result = slice_buffer::make(v, v, std::move(slices), result);
+        }
       }
     }
     set_result(result);

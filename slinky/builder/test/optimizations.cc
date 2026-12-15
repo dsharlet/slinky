@@ -309,6 +309,57 @@ TEST(optimizations, remove_pure_dims) {
                             slice_buffer::make(x, x, {expr{}, expr{}, expr{}, buffer_min(y, 2)},
                                 slice_buffer::make(y, y, {expr{}, expr{}, buffer_min(y, 2)}, call)))));
   }
+
+  {
+    // Rank-0 outputs (implicit trailing broadcasts) slice explicit extent-1 input dims at 0,
+    // without slicing higher non-extent-1 dims (e.g. a trailing [0, 1] min/max dim) or wrapping rank-0 outputs.
+    stmt call = dummy_call({x}, {y, z}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+        allocate::make(z, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(x, memory_type::heap, 4,
+                {{interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 1}}}, call)));
+    stmt result = remove_pure_dims(s);
+    ASSERT_THAT(result,
+        matches(allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(z, memory_type::heap, 4, span<dim_expr>{},
+                allocate::make(x, memory_type::heap, 4,
+                    {{interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 1}}},
+                    slice_buffer::make(x, x, {expr{}, 0, 0}, call))))));
+  }
+
+  {
+    // Unknown-rank external input must NOT be sliced when output only has implicit trailing broadcasts.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{}, call);
+    ASSERT_THAT(remove_pure_dims(s), matches(s));
+  }
+
+  {
+    // Lower-rank input is skipped when sliced batch dims are >= its known_rank.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 1});
+    stmt s = allocate::make(x, memory_type::heap, 4, std::vector<dim_expr>{{interval_expr{0, 7}}},
+        allocate::make(
+            y, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}}, call));
+    ASSERT_THAT(remove_pure_dims(s),
+        matches(allocate::make(x, memory_type::heap, 4, std::vector<dim_expr>{{interval_expr{0, 7}}},
+            allocate::make(y, memory_type::heap, 4,
+                {{interval_expr{0, 7}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}},
+                slice_buffer::make(y, y, {expr{}, buffer_min(y, 1), buffer_min(y, 2)}, call)))));
+  }
+
+  {
+    // Mixed rank-0 output and non-zero-min extent-1 output uses the explicit output's buffer_min coordinate.
+    stmt call = dummy_call({x}, {y, z}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+        allocate::make(z, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+            allocate::make(x, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}}, call)));
+    ASSERT_THAT(remove_pure_dims(s),
+        matches(allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(z, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+                allocate::make(x, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+                    slice_buffer::make(x, x, {expr{}, buffer_min(z, 1)},
+                        slice_buffer::make(z, z, {expr{}, buffer_min(z, 1)}, call)))))));
+  }
 }
 
 TEST(optimizations, optimize_symbols) {
