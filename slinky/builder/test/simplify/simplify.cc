@@ -885,6 +885,161 @@ TEST(simplify, constant_buffer) {
                   let_stmt::make(y, constant_buffer::make(zero_int16x2), dummy_call({x, y}, {z})))),
       matches(let_stmt::make(
           {{x, constant_buffer::make(zero_int)}, {y, constant_buffer::make(zero_int16x2)}}, dummy_call({x, y}, {z}))));
+
+  // Trailing broadcast dims are stripped from constant_buffer, enabling deduplication with a scalar.
+  slinky::dim trailing_bcast[] = {dim::broadcast(), dim::broadcast()};
+  auto zero_int_bcast = raw_buffer::make(2, 4, trailing_bcast);
+  std::memset(zero_int_bcast->base, 0, 4);
+  ASSERT_THAT(simplify(let_stmt::make(x, constant_buffer::make(zero_int),
+                  let_stmt::make(y, constant_buffer::make(zero_int_bcast), dummy_call({x, y}, {z})))),
+      matches(let_stmt::make(x, constant_buffer::make(zero_int), dummy_call({x, x}, {z}))));
+
+  // Non-trailing broadcast dims are preserved, while trailing ones are stripped.
+  slinky::dim mixed_dims[] = {dim::broadcast(), {0, 3, 4, dim::unfolded}, dim::broadcast()};
+  auto mixed_buf = raw_buffer::make(3, 4, mixed_dims);
+  for (int i = 0; i < 4; ++i)
+    reinterpret_cast<int32_t*>(mixed_buf->base)[i] = i + 10;
+  slinky::dim expected_mixed_dims[] = {dim::broadcast(), {0, 3, 4, dim::unfolded}};
+  auto expected_mixed_buf = raw_buffer::make(2, 4, expected_mixed_dims);
+  std::memcpy(expected_mixed_buf->base, mixed_buf->base, 16);
+  ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(mixed_buf), dummy_call({b0}, {}))),
+      matches(let_stmt::make(b0, constant_buffer::make(expected_mixed_buf), dummy_call({b0}, {}))));
+
+  // Transpose of a constant_buffer folds into a constant_buffer (dropping leading broadcast dim).
+  slinky::dim vec4_dims[] = {{0, 3, 4, dim::unfolded}};
+  auto expected_vec4 = raw_buffer::make(1, 4, vec4_dims);
+  std::memcpy(expected_vec4->base, mixed_buf->base, 16);
+  ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(mixed_buf),
+                  transpose::make(b1, b0, std::vector<int>{1}, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_vec4), dummy_call({b1}, {}))));
+
+  // Transpose inserting a broadcast dim in the middle folds cleanly (trailing new_dim dropped).
+  slinky::dim ins_dims[] = {dim::broadcast(), {0, 3, 4, dim::unfolded}};
+  auto expected_ins = raw_buffer::make(2, 4, ins_dims);
+  std::memcpy(expected_ins->base, expected_vec4->base, 16);
+  ASSERT_THAT(
+      simplify(let_stmt::make(b0, constant_buffer::make(expected_vec4),
+          transpose::make(b1, b0, std::vector<int>{transpose::new_dim, 0, transpose::new_dim}, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_ins), dummy_call({b1}, {}))));
+
+  // Slice of a constant_buffer with constant index folds into a constant_buffer.
+  slinky::dim mat_dims[] = {{0, 3, 4, dim::unfolded}, {0, 2, 16, dim::unfolded}};
+  auto mat_buf = raw_buffer::make(2, 4, mat_dims);
+  for (int i = 0; i < 12; ++i)
+    reinterpret_cast<int32_t*>(mat_buf->base)[i] = i;
+  auto expected_row1 = raw_buffer::make(1, 4, vec4_dims);
+  for (int i = 0; i < 4; ++i)
+    reinterpret_cast<int32_t*>(expected_row1->base)[i] = 4 + i;
+  ASSERT_THAT(
+      simplify(let_stmt::make(b0, constant_buffer::make(mat_buf), slice_dim::make(b1, b0, 1, 1, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_row1), dummy_call({b1}, {}))));
+
+  // Slice of a non-trailing broadcast dim on a constant_buffer drops that dim.
+  ASSERT_THAT(simplify(let_stmt::make(
+                  b0, constant_buffer::make(mixed_buf), slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_vec4), dummy_call({b1}, {}))));
+
+  // Out-of-bounds constant slice sets base to nullptr.
+  auto expected_oob = raw_buffer::make(1, 4, vec4_dims);
+  expected_oob->base = nullptr;
+  ASSERT_THAT(
+      simplify(let_stmt::make(b0, constant_buffer::make(mat_buf), slice_dim::make(b1, b0, 1, 5, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_oob), dummy_call({b1}, {}))));
+
+  // Dynamic slice does not fold, and clears constant info so downstream transpose does not falsely fold.
+  ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(mat_buf),
+                  slice_dim::make(b1, b0, 1, x,
+                      transpose::make(b2, b1, std::vector<int>{transpose::new_dim, 0}, dummy_call({b2}, {}))))),
+      matches(let_stmt::make(b0, constant_buffer::make(mat_buf),
+          slice_dim::make(
+              b1, b0, 1, x, transpose::make(b2, b1, std::vector<int>{transpose::new_dim, 0}, dummy_call({b2}, {}))))));
+
+  // Constant crop used by a copy_stmt folds into a cropped constant_buffer.
+  slinky::dim cropped_dims[] = {{1, 2, 4, dim::unfolded}, {0, 2, 16, dim::unfolded}};
+  auto expected_cropped = raw_buffer::make(2, 4, cropped_dims);
+  for (int y_i = 0; y_i < 3; ++y_i) {
+    for (int x_i = 1; x_i <= 2; ++x_i) {
+      expected_cropped->at<int32_t>(x_i, y_i) = mat_buf->at<int32_t>(x_i, y_i);
+    }
+  }
+  ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(mat_buf),
+                  crop_dim::make(b1, b0, 0, {1, 2}, copy_stmt::make(nullptr, b1, {}, b2, std::vector<var>{}, var())))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_cropped),
+          copy_stmt::make(nullptr, b1, {}, b2, std::vector<var>{}, var()))));
+
+  // Constant crop used only as a call input still substitutes the source buffer without folding.
+  ASSERT_THAT(simplify(let_stmt::make(
+                  b0, constant_buffer::make(mat_buf), crop_dim::make(b1, b0, 0, {1, 2}, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b0, constant_buffer::make(mat_buf), dummy_call({b0}, {}))));
+
+  // Dynamic crop does not fold and clears constant info for downstream transpose.
+  ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(mat_buf),
+                  crop_dim::make(b1, b0, 0, {0, x},
+                      transpose::make(b2, b1, std::vector<int>{1, 0},
+                          copy_stmt::make(nullptr, b2, {}, b3, std::vector<var>{}, var()))))),
+      matches(let_stmt::make(b0, constant_buffer::make(mat_buf),
+          crop_dim::make(b1, b0, 0, {expr(), x},
+              transpose::make(
+                  b2, b1, std::vector<int>{1, 0}, copy_stmt::make(nullptr, b2, {}, b3, std::vector<var>{}, var()))))));
+
+  // Chained crop -> slice -> transpose on a constant_buffer collapses to a single constant_buffer.
+  auto make_chained = [&](stmt leaf) {
+    return let_stmt::make(b0, constant_buffer::make(mat_buf),
+        crop_dim::make(b1, b0, 0, {1, 3},
+            slice_dim::make(
+                b2, b1, 1, 2, transpose::make(b3, b2, std::vector<int>{transpose::new_dim, 0}, std::move(leaf)))));
+  };
+  stmt chained = make_chained(dummy_call({b3}, {}));
+  stmt chained_simplified = simplify(chained);
+  slinky::dim chained_dims[] = {dim::broadcast(), {1, 3, 4, dim::unfolded}};
+  auto expected_chained = raw_buffer::make(2, 4, chained_dims);
+  for (int x_i = 1; x_i <= 3; ++x_i) {
+    expected_chained->at<int32_t>(0, x_i) = mat_buf->at<int32_t>(x_i, 2);
+  }
+  ASSERT_THAT(
+      chained_simplified, matches(let_stmt::make(b3, constant_buffer::make(expected_chained), dummy_call({b3}, {}))));
+
+  // Verify evaluation equivalence between original and simplified chained crop -> slice -> transpose,
+  // and that the derived constant buffer shares the underlying backing pointer without copying data.
+  raw_buffer_ptr orig_eval, simp_eval;
+  void* orig_base = nullptr;
+  void* simp_base = nullptr;
+  auto make_capture = [](raw_buffer_ptr& out, void*& raw_base) {
+    return call_stmt::make(
+        [&](const call_stmt* op, eval_context& c) -> index_t {
+          const raw_buffer* buf = reinterpret_cast<const raw_buffer*>(c.lookup(op->inputs[0]));
+          raw_base = buf->base;
+          out = buf->base ? raw_buffer::make_copy(*buf) : nullptr;
+          return 0;
+        },
+        std::vector<var>{b3}, std::vector<var>{}, {}, {});
+  };
+  eval_context ctx;
+  ctx.reserve(std::max({b0.id, b1.id, b2.id, b3.id}) + 1);
+  evaluate(make_chained(make_capture(orig_eval, orig_base)), ctx);
+  evaluate(simplify(make_chained(make_capture(simp_eval, simp_base))), ctx);
+  ASSERT_NE(orig_eval, nullptr);
+  ASSERT_NE(simp_eval, nullptr);
+  ASSERT_EQ(orig_base, simp_base);
+  ASSERT_EQ(orig_eval->rank, simp_eval->rank);
+  for (std::size_t d = 0; d < orig_eval->rank; ++d) {
+    ASSERT_EQ(orig_eval->dims[d], simp_eval->dims[d]);
+  }
+  for (int x_i = 1; x_i <= 3; ++x_i) {
+    ASSERT_EQ(orig_eval->at<int32_t>(0, x_i), simp_eval->at<int32_t>(0, x_i));
+  }
+
+  // Folded dim constant slice uses flat_offset_bytes (modulo fold_factor).
+  slinky::dim folded_dims[] = {{0, 3, 4, dim::unfolded}, {0, 5, 16, /*fold_factor=*/2}};
+  auto folded_buf = raw_buffer::make(2, 4, folded_dims);
+  for (int i = 0; i < 8; ++i)
+    reinterpret_cast<int32_t*>(folded_buf->base)[i] = 100 + i;
+  auto expected_folded_slice = raw_buffer::make(1, 4, vec4_dims);
+  for (int i = 0; i < 4; ++i)
+    reinterpret_cast<int32_t*>(expected_folded_slice->base)[i] = 104 + i;
+  ASSERT_THAT(simplify(let_stmt::make(
+                  b0, constant_buffer::make(folded_buf), slice_dim::make(b1, b0, 1, 3, dummy_call({b1}, {})))),
+      matches(let_stmt::make(b1, constant_buffer::make(expected_folded_slice), dummy_call({b1}, {}))));
 }
 
 TEST(simplify, slice_of_crop) {
@@ -922,17 +1077,18 @@ TEST(simplify, slice_of_crop) {
                   slice_buffer::make(b1, b0, {expr(), z}, dummy_call({b1}, {})))),
       matches(allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, x)}}, dummy_call({b0}, {}))));
 
-  // Slicing a dimension known to be broadcast is a no-op.
+  // Slicing a non-trailing broadcast dimension removes it (shifting higher dims down),
+  // with the slice coordinate simplified to 0.
   ASSERT_THAT(simplify(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
                   slice_dim::make(b1, b0, 0, y, dummy_call({b1}, {})))),
-      matches(allocate::make(
-          b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}}, dummy_call({b0}, {}))));
+      matches(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
+          slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})))));
 
-  // Broadcast dim is skipped, non-broadcast dim is kept.
+  // Non-trailing broadcast dim coordinate simplifies to 0 while non-broadcast dim is kept.
   ASSERT_THAT(simplify(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
                   slice_buffer::make(b1, b0, {y, z}, dummy_call({b1}, {})))),
       matches(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
-          slice_dim::make(b1, b0, 1, z, dummy_call({b1}, {})))));
+          slice_buffer::make(b1, b0, {0, z}, dummy_call({b1}, {})))));
 }
 
 TEST(simplify, crop) {
@@ -1091,12 +1247,15 @@ TEST(simplify, make_buffer) {
       matches(allocate::make(b0, memory_type::heap, 4, {{{0, 10}, {}, {}}, {{0, 20}, {}, {}}, {{0, 30}, {}, {}}},
           transpose::make(b1, b0, std::vector<int>{0, 1}, dummy_call({}, {b0, b1})))));
 
-  // Truncating a constant buffer.
+  // Truncating a constant buffer whose dims are all trailing broadcasts collapses to a rank-0 constant buffer.
   const dim const_dims[] = {dim::broadcast(), dim::broadcast()};
   auto const_buffer = slinky::raw_buffer::make(/*rank=*/2, /*elem_size=*/1, const_dims);
+  std::memset(const_buffer->base, 0, 1);
+  auto expected_rank0 = slinky::raw_buffer::make(/*rank=*/0, /*elem_size=*/1, nullptr);
+  std::memset(expected_rank0->base, 0, 1);
   ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(const_buffer),
                   make_buffer::make(b1, buffer_at(b0, 0, 0), 1, std::vector<dim_expr>{}, body))),
-      matches(let_stmt::make(b0, constant_buffer::make(const_buffer), transpose::make_truncate(b1, b0, 0, body))));
+      matches(let_stmt::make(b0, constant_buffer::make(expected_rank0), dummy_call({}, {b0}))));
 
   // The same buffer
   ASSERT_THAT(simplify(allocate::make(b0, memory_type::heap, 4, {{{0, 255}, {}, {}}, {{0, 0}, {}, {}}},
