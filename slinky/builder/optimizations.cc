@@ -1312,21 +1312,40 @@ stmt implement_copy(const copy_stmt* op, node_context& ctx) {
   var dst = ctx.insert_unique(ctx.name(op->dst) + ".sliced");
   call_stmt::attributes copy_attrs;
   copy_attrs.name = "copy";
-  var args[] = {op->src, dst, op->pad};
-  stmt result = call_stmt::make(
-      [impl = op->impl](const call_stmt* op, const eval_context& ctx) -> index_t {
-        // TODO: This passes the src buffer as an output, not an input, because slinky thinks the bounds of inputs
-        // don't matter. But in this case, they do...
-        const raw_buffer* src_buf = ctx.lookup_buffer(op->outputs[0]);
-        const raw_buffer* dst_buf = ctx.lookup_buffer(op->outputs[1]);
-        const raw_buffer* pad_buf = op->outputs[2].defined() ? ctx.lookup_buffer(op->outputs[2]) : &no_padding;
-        assert(src_buf);
-        assert(dst_buf);
-        assert(pad_buf);
-        impl(*src_buf, *dst_buf, *pad_buf);
-        return 0;
-      },
-      span<var>{}, args, {}, std::move(copy_attrs));
+  stmt result;
+  if (!op->pad.defined()) {
+    // Unpadded copy requires dst to be in bounds of src, so extent-1 batch dims
+    // on dst can safely be sliced off both src and dst.
+    copy_attrs.min_rank = 0;
+    var inputs[] = {op->src};
+    var outputs[] = {dst};
+    result = call_stmt::make(
+        [impl = op->impl](const call_stmt* op, const eval_context& ctx) -> index_t {
+          const raw_buffer* src_buf = ctx.lookup_buffer(op->inputs[0]);
+          const raw_buffer* dst_buf = ctx.lookup_buffer(op->outputs[0]);
+          assert(src_buf);
+          assert(dst_buf);
+          impl(*src_buf, *dst_buf, no_padding);
+          return 0;
+        },
+        inputs, outputs, {}, std::move(copy_attrs));
+  } else {
+    var args[] = {op->src, dst, op->pad};
+    result = call_stmt::make(
+        [impl = op->impl](const call_stmt* op, const eval_context& ctx) -> index_t {
+          // TODO: This passes the src buffer as an output, not an input, because slinky thinks the bounds of inputs
+          // don't matter. But in this case, they do...
+          const raw_buffer* src_buf = ctx.lookup_buffer(op->outputs[0]);
+          const raw_buffer* dst_buf = ctx.lookup_buffer(op->outputs[1]);
+          const raw_buffer* pad_buf = ctx.lookup_buffer(op->outputs[2]);
+          assert(src_buf);
+          assert(dst_buf);
+          assert(pad_buf);
+          impl(*src_buf, *dst_buf, *pad_buf);
+          return 0;
+        },
+        span<var>{}, args, {}, std::move(copy_attrs));
+  }
 
   std::vector<expr> src_x = to_vector(op->src_x);
   std::vector<var> dst_x = to_vector(op->dst_x);
@@ -1498,15 +1517,27 @@ stmt insert_early_free(const stmt& s) {
 namespace {
 
 class pure_dims_remover : public stmt_mutator {
-  // Track dimensions of buffers that are provably one.
+  // Track dimensions of buffers that are provably non-empty with extent 1.
   using sliceable_dims = std::bitset<64>;
-  symbol_map<sliceable_dims> symbol_to_sliceable_dims_;
 
-  static sliceable_dims single_dim(int d) {
-    sliceable_dims ret;
-    ret.set(d);
-    return ret;
-  }
+  struct dim_bounds_info {
+    // Guaranteed inner bounds: at runtime buffer_min <= inner.min and inner.max <= buffer_max.
+    interval_expr inner;
+    // Exact bounds when known (from allocate/make_buffer/check ==).
+    interval_expr exact;
+    // True if this dim was modified by a crop (so it no longer inherits untouched bounds from base_sym).
+    bool cropped = false;
+  };
+
+  struct buf_info {
+    sliceable_dims sliceable;
+    std::vector<dim_bounds_info> dims;
+    // Ancestor symbol for untouched dims whose bounds were not overridden by a crop/transpose/slice.
+    var base_sym;
+  };
+
+  symbol_map<buf_info> symbol_to_info_;
+  bounds_map expr_bounds_;
 
   static sliceable_dims erase_dim(sliceable_dims src_sd, int d) {
     sliceable_dims sd = {};
@@ -1525,135 +1556,499 @@ class pure_dims_remover : public stmt_mutator {
   }
   static bool is_extent_one(const dim_expr& d) { return is_extent_one(d.bounds); }
 
-  template <typename T>
-  static sliceable_dims find_sliceable(span<T> dims) {
-    sliceable_dims result = {};
+  static buf_info make_info_from_dims(span<dim_expr> dims) {
+    buf_info info;
+    info.dims.resize(dims.size());
     for (std::size_t i = 0; i < dims.size(); ++i) {
-      if (is_extent_one(dims[i])) {
-        result.set(i);
+      if (i < 64 && is_extent_one(dims[i])) {
+        info.sliceable.set(i);
+      }
+      info.dims[i].inner = dims[i].bounds;
+      info.dims[i].exact = dims[i].bounds;
+    }
+    return info;
+  }
+
+  static bool match_buffer_bound(const expr& e, buffer_field field, var& buf, int& dim) {
+    const variable* v = e.as<variable>();
+    if (!v || v->field != field || v->dim < 0 || v->dim >= 64) return false;
+    buf = v->sym;
+    dim = v->dim;
+    return true;
+  }
+
+  static expr combine_max(const expr& a, const expr& b) {
+    if (a.same_as(b) || match(a, b)) return a;
+    if (auto ca = as_constant(a), cb = as_constant(b); ca && cb) {
+      return *ca >= *cb ? a : b;
+    }
+    return max(a, b);
+  }
+
+  static expr combine_min(const expr& a, const expr& b) {
+    if (a.same_as(b) || match(a, b)) return a;
+    if (auto ca = as_constant(a), cb = as_constant(b); ca && cb) {
+      return *ca <= *cb ? a : b;
+    }
+    return min(a, b);
+  }
+
+  bool prove_le_fast(const expr& a, const expr& b) const {
+    if (a.same_as(b) || match(a, b)) return true;
+    if (auto ca = as_constant(a), cb = as_constant(b); ca && cb) {
+      return *ca <= *cb;
+    }
+    if (auto vb = as_variable(b)) {
+      if (const std::optional<interval_expr>& bi = expr_bounds_.lookup(*vb)) {
+        if (bi->min.defined() && !bi->min.same_as(b)) {
+          if (a.same_as(bi->min) || match(a, bi->min)) return true;
+          if (auto ca = as_constant(a), cm = as_constant(bi->min); ca && cm && *ca <= *cm) return true;
+        }
       }
     }
-    return result;
+    if (auto va = as_variable(a)) {
+      if (const std::optional<interval_expr>& ai = expr_bounds_.lookup(*va)) {
+        if (ai->max.defined() && !ai->max.same_as(a)) {
+          if (ai->max.same_as(b) || match(ai->max, b)) return true;
+          if (auto cm = as_constant(ai->max), cb = as_constant(b); cm && cb && *cm <= *cb) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool prove_le(const expr& a, const expr& b) const { return prove_le_fast(a, b) || prove_true(a <= b, expr_bounds_); }
+
+  bool is_point_in_bounds(var src, const buf_info& src_info, int d, const expr& pt) const {
+    const dim_bounds_info* di = static_cast<std::size_t>(d) < src_info.dims.size() ? &src_info.dims[d] : nullptr;
+    const bool untouched = !di || !di->cropped;
+    const bool has_base = untouched && src_info.base_sym.defined() && src_info.base_sym != src;
+
+    bool min_ok = (di && di->inner.min.defined() && prove_le_fast(di->inner.min, pt));
+    if (!min_ok) {
+      const expr src_min = buffer_min(src, d);
+      min_ok = prove_le_fast(src_min, pt) || (has_base && prove_le_fast(buffer_min(src_info.base_sym, d), pt)) ||
+               (di && di->inner.min.defined() && prove_true(di->inner.min <= pt, expr_bounds_)) ||
+               prove_true(src_min <= pt, expr_bounds_) ||
+               (has_base && prove_true(buffer_min(src_info.base_sym, d) <= pt, expr_bounds_));
+    }
+    if (!min_ok) return false;
+
+    bool max_ok = (di && di->inner.max.defined() && prove_le_fast(pt, di->inner.max));
+    if (!max_ok) {
+      const expr src_max = buffer_max(src, d);
+      max_ok = prove_le_fast(pt, src_max) || (has_base && prove_le_fast(pt, buffer_max(src_info.base_sym, d))) ||
+               (di && di->inner.max.defined() && prove_true(pt <= di->inner.max, expr_bounds_)) ||
+               prove_true(pt <= src_max, expr_bounds_) ||
+               (has_base && prove_true(pt <= buffer_max(src_info.base_sym, d), expr_bounds_));
+    }
+    return max_ok;
+  }
+
+  void apply_crop_dim(var src, const buf_info& src_info, int d, const interval_expr& crop_bounds, buf_info& out) const {
+    if (d < 0 || d >= 64) return;
+    if (!crop_bounds.min.defined() && !crop_bounds.max.defined()) return;
+    if (static_cast<std::size_t>(d) >= out.dims.size()) {
+      out.dims.resize(d + 1);
+    }
+    dim_bounds_info& di = out.dims[d];
+    di.cropped = true;
+
+    if (is_extent_one(crop_bounds)) {
+      const expr& pt = crop_bounds.min;
+      if (is_point_in_bounds(src, src_info, d, pt)) {
+        out.sliceable.set(d);
+        di.inner = {pt, pt};
+        di.exact = {pt, pt};
+      } else {
+        out.sliceable.reset(d);
+        di.inner = {};
+        di.exact = {};
+      }
+      return;
+    }
+
+    if (out.sliceable.test(d)) {
+      const expr pt = di.exact.min.defined() ? di.exact.min : buffer_min(src, d);
+      const bool min_ok = !crop_bounds.min.defined() || prove_le(crop_bounds.min, pt);
+      const bool max_ok = !crop_bounds.max.defined() || prove_le(pt, crop_bounds.max);
+      if (!min_ok || !max_ok) {
+        out.sliceable.reset(d);
+      }
+    }
+    if (crop_bounds.min.defined()) {
+      const bool shared = di.exact.min.same_as(di.inner.min);
+      if (di.inner.min.defined()) {
+        di.inner.min = combine_max(di.inner.min, crop_bounds.min);
+      }
+      if (shared) {
+        di.exact.min = di.inner.min;
+      } else if (di.exact.min.defined()) {
+        di.exact.min = combine_max(di.exact.min, crop_bounds.min);
+      }
+    }
+    if (crop_bounds.max.defined()) {
+      const bool shared = di.exact.max.same_as(di.inner.max);
+      if (di.inner.max.defined()) {
+        di.inner.max = combine_min(di.inner.max, crop_bounds.max);
+      }
+      if (shared) {
+        di.exact.max = di.inner.max;
+      } else if (di.exact.max.defined()) {
+        di.exact.max = combine_min(di.exact.max, crop_bounds.max);
+      }
+    }
+  }
+
+  void learn_from_check(const expr& c, std::vector<scoped_value_in_symbol_map<buf_info>>& scoped_infos) {
+    if (!c.defined()) return;
+    if (const logical_and* a = c.as<logical_and>()) {
+      learn_from_check(a->a, scoped_infos);
+      learn_from_check(a->b, scoped_infos);
+      return;
+    }
+    auto update_info = [&](var buf, auto fn) {
+      buf_info info = symbol_to_info_.lookup(buf, buf_info{});
+      fn(info);
+      scoped_infos.push_back(set_value_in_scope(symbol_to_info_, buf, std::move(info)));
+    };
+    if (const equal* eq = c.as<equal>()) {
+      var b1, b2;
+      int d1 = -1, d2 = -1;
+      if ((match_buffer_bound(eq->a, buffer_field::min, b1, d1) &&
+              match_buffer_bound(eq->b, buffer_field::max, b2, d2)) ||
+          (match_buffer_bound(eq->a, buffer_field::max, b1, d1) &&
+              match_buffer_bound(eq->b, buffer_field::min, b2, d2))) {
+        if (b1 == b2 && d1 == d2) {
+          update_info(b1, [d1](buf_info& info) { info.sliceable.set(d1); });
+        }
+        return;
+      }
+      auto handle_eq_bound = [&](buffer_field field, const expr& lhs, const expr& rhs) -> bool {
+        var b;
+        int d = -1;
+        if (!match_buffer_bound(lhs, field, b, d)) return false;
+        update_info(b, [field, d, &rhs](buf_info& info) {
+          if (static_cast<std::size_t>(d) >= info.dims.size()) info.dims.resize(d + 1);
+          dim_bounds_info& di = info.dims[d];
+          if (field == buffer_field::min) {
+            di.exact.min = rhs;
+            di.inner.min = rhs;
+          } else {
+            di.exact.max = rhs;
+            di.inner.max = rhs;
+          }
+          if (di.exact.min.defined() && di.exact.max.defined() && match(di.exact.min, di.exact.max)) {
+            info.sliceable.set(d);
+          }
+        });
+        return true;
+      };
+      if (handle_eq_bound(buffer_field::min, eq->a, eq->b)) return;
+      if (handle_eq_bound(buffer_field::min, eq->b, eq->a)) return;
+      if (handle_eq_bound(buffer_field::max, eq->a, eq->b)) return;
+      handle_eq_bound(buffer_field::max, eq->b, eq->a);
+    } else if (const less_equal* le = c.as<less_equal>()) {
+      var b;
+      int d = -1;
+      if (match_buffer_bound(le->a, buffer_field::min, b, d)) {
+        update_info(b, [d, val = le->b](buf_info& info) {
+          if (static_cast<std::size_t>(d) >= info.dims.size()) info.dims.resize(d + 1);
+          info.dims[d].inner.min = val;
+        });
+      }
+      if (match_buffer_bound(le->b, buffer_field::max, b, d)) {
+        update_info(b, [d, val = le->a](buf_info& info) {
+          if (static_cast<std::size_t>(d) >= info.dims.size()) info.dims.resize(d + 1);
+          info.dims[d].inner.max = val;
+        });
+      }
+    } else if (const less* lt = c.as<less>()) {
+      var b;
+      int d = -1;
+      if (match_buffer_bound(lt->a, buffer_field::min, b, d)) {
+        update_info(b, [d, val = lt->b - 1](buf_info& info) {
+          if (static_cast<std::size_t>(d) >= info.dims.size()) info.dims.resize(d + 1);
+          info.dims[d].inner.min = val;
+        });
+      }
+      if (match_buffer_bound(lt->b, buffer_field::max, b, d)) {
+        update_info(b, [d, val = lt->a + 1](buf_info& info) {
+          if (static_cast<std::size_t>(d) >= info.dims.size()) info.dims.resize(d + 1);
+          info.dims[d].inner.max = val;
+        });
+      }
+    }
   }
 
 public:
   pure_dims_remover() = default;
 
-  void visit(const crop_dim* op) override {
-    if (!is_extent_one(op->bounds)) {
-      return stmt_mutator::visit(op);
+  void visit(const block* op) override {
+    std::vector<scoped_value_in_symbol_map<buf_info>> scoped_infos;
+    std::vector<stmt> stmts;
+    stmts.reserve(op->stmts.size());
+    bool changed = false;
+    for (const stmt& s : op->stmts) {
+      stmt mutated = mutate(s);
+      changed = changed || !mutated.same_as(s);
+      if (const check* chk = mutated.as<check>()) {
+        learn_from_check(chk->condition, scoped_infos);
+      }
+      stmts.push_back(std::move(mutated));
     }
-    auto sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    sd.set(op->dim);
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    if (!changed) {
+      set_result(op);
+    } else {
+      set_result(block::make(std::move(stmts)));
+    }
+  }
+
+  void visit(const loop* op) override {
+    const auto step_c = as_constant(op->step);
+    const bool pos_step = !op->step.defined() || (step_c ? *step_c > 0 : prove_true(op->step > 0, expr_bounds_));
+    if (op->bounds.min.defined() && op->bounds.max.defined() && pos_step) {
+      auto s = set_value_in_scope(expr_bounds_, op->sym, op->bounds);
+      stmt_mutator::visit(op);
+    } else {
+      stmt_mutator::visit(op);
+    }
+  }
+
+  void visit(const crop_dim* op) override {
+    static const buf_info empty_info;
+    const std::optional<buf_info>& src_opt = symbol_to_info_.lookup(op->src);
+    const buf_info& src_info = src_opt ? *src_opt : empty_info;
+    buf_info info = src_info;
+    if (!info.base_sym.defined()) {
+      info.base_sym = op->src;
+    }
+    apply_crop_dim(op->src, src_info, op->dim, op->bounds, info);
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const crop_buffer* op) override {
-    sliceable_dims sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    sd |= find_sliceable(op->bounds);
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    static const buf_info empty_info;
+    const std::optional<buf_info>& src_opt = symbol_to_info_.lookup(op->src);
+    const buf_info& src_info = src_opt ? *src_opt : empty_info;
+    buf_info info = src_info;
+    if (!info.base_sym.defined()) {
+      info.base_sym = op->src;
+    }
+    for (std::size_t d = 0; d < op->bounds.size(); ++d) {
+      apply_crop_dim(op->src, src_info, static_cast<int>(d), op->bounds[d], info);
+    }
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const allocate* op) override {
-    sliceable_dims sd = find_sliceable(op->dims);
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    buf_info info = make_info_from_dims(op->dims);
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const make_buffer* op) override {
-    sliceable_dims sd = find_sliceable(op->dims);
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    buf_info info = make_info_from_dims(op->dims);
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const let_stmt* op) override {
-    std::vector<scoped_value_in_symbol_map<sliceable_dims>> scoped_sds;
+    std::vector<scoped_value_in_symbol_map<buf_info>> scoped_infos;
+    std::vector<scoped_value_in_symbol_map<interval_expr>> scoped_exprs;
     for (const auto& p : op->lets) {
       if (const constant_buffer* cb = p.second.as<constant_buffer>()) {
-        sliceable_dims sd = {};
+        buf_info info;
+        info.dims.resize(cb->value->rank);
         for (std::size_t dim = 0; dim < cb->value->rank; ++dim) {
-          if (cb->value->dim(dim).extent() == 1) {
-            sd.set(dim);
+          const slinky::dim& d = cb->value->dim(dim);
+          interval_expr b{expr(d.min()), expr(d.max())};
+          info.dims[dim].inner = b;
+          info.dims[dim].exact = b;
+          if (dim < 64 && d.extent() == 1) {
+            info.sliceable.set(dim);
           }
         }
-        scoped_sds.push_back(set_value_in_scope(symbol_to_sliceable_dims_, p.first, sd));
+        scoped_infos.push_back(set_value_in_scope(symbol_to_info_, p.first, std::move(info)));
+      } else if (p.second.defined()) {
+        scoped_exprs.push_back(set_value_in_scope(expr_bounds_, p.first, interval_expr{p.second, p.second}));
       }
     }
     stmt_mutator::visit(op);
   }
 
   void visit(const clone_buffer* op) override {
-    sliceable_dims sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    buf_info info = symbol_to_info_.lookup(op->src, buf_info{});
+    if (!info.base_sym.defined()) {
+      info.base_sym = op->src;
+    }
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const transpose* op) override {
-    sliceable_dims src_sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    sliceable_dims sd = {};
+    static const buf_info empty_info;
+    const std::optional<buf_info>& src_opt = symbol_to_info_.lookup(op->src);
+    const buf_info& src_info = src_opt ? *src_opt : empty_info;
+    buf_info info;
+    info.dims.resize(op->dims.size());
     for (std::size_t dim = 0; dim < op->dims.size(); ++dim) {
       int src_dim = op->dims[dim];
-      sd[dim] = src_sd[src_dim];
+      if (src_dim >= 0 && src_dim < 64) {
+        if (dim < 64) info.sliceable[dim] = src_info.sliceable[src_dim];
+        if (static_cast<std::size_t>(src_dim) < src_info.dims.size()) {
+          info.dims[dim] = src_info.dims[src_dim];
+        } else {
+          var base = src_info.base_sym.defined() ? src_info.base_sym : op->src;
+          info.dims[dim].inner = {buffer_min(base, src_dim), buffer_max(base, src_dim)};
+        }
+        info.dims[dim].cropped = true;
+      }
     }
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const slice_dim* op) override {
-    sliceable_dims src_sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    sliceable_dims sd = erase_dim(src_sd, op->dim);
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    static const buf_info empty_info;
+    const std::optional<buf_info>& src_opt = symbol_to_info_.lookup(op->src);
+    const buf_info& src_info = src_opt ? *src_opt : empty_info;
+    buf_info info;
+    info.sliceable = erase_dim(src_info.sliceable, op->dim);
+    info.dims = src_info.dims;
+    if (op->dim >= 0 && static_cast<std::size_t>(op->dim) < info.dims.size()) {
+      info.dims.erase(info.dims.begin() + op->dim);
+    }
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const slice_buffer* op) override {
-    sliceable_dims sd = symbol_to_sliceable_dims_.lookup(op->src, {});
-    for (int dim = std::min(sd.size(), op->at.size()) - 1; dim >= 0; --dim) {
+    static const buf_info empty_info;
+    const std::optional<buf_info>& src_opt = symbol_to_info_.lookup(op->src);
+    const buf_info& src_info = src_opt ? *src_opt : empty_info;
+    buf_info info;
+    info.sliceable = src_info.sliceable;
+    info.dims = src_info.dims;
+    for (int dim = static_cast<int>(std::min(info.sliceable.size(), op->at.size())) - 1; dim >= 0; --dim) {
       if (op->at[dim].defined()) {
-        sd = erase_dim(sd, dim);
+        info.sliceable = erase_dim(info.sliceable, dim);
+        if (static_cast<std::size_t>(dim) < info.dims.size()) {
+          info.dims.erase(info.dims.begin() + dim);
+        }
       }
     }
-    auto s = set_value_in_scope(symbol_to_sliceable_dims_, op->sym, sd);
+    auto s = set_value_in_scope(symbol_to_info_, op->sym, std::move(info));
     stmt_mutator::visit(op);
   }
 
   void visit(const call_stmt* op) override {
-    if (op->attrs->min_rank == std::numeric_limits<int>::max()) {
+    if (!op->attrs->has_min_rank()) {
       return set_result(stmt{op});
     }
 
-    sliceable_dims sliceable = -1;
-    for (var i : op->outputs) {
-      sliceable &= symbol_to_sliceable_dims_.lookup(i, {});
+    // Intersect sliceable batch offsets across all participating outputs first so
+    // non-sliceable calls bail out with zero heap allocations.
+    int primary_out = -1;
+    sliceable_dims sliceable_batches;
+    sliceable_batches.set();
+    for (std::size_t o = 0; o < op->outputs.size(); ++o) {
+      const int mr = op->attrs->output_min_rank(o);
+      if (mr >= 64) continue;
+      if (primary_out < 0) {
+        primary_out = static_cast<int>(o);
+      }
+      if (!op->outputs[o].defined()) {
+        sliceable_batches.reset();
+        break;
+      }
+      const std::optional<buf_info>& out_info = symbol_to_info_.lookup(op->outputs[o]);
+      if (!out_info || out_info->sliceable.none()) {
+        sliceable_batches.reset();
+        break;
+      }
+      sliceable_batches &= (out_info->sliceable >> mr);
+      if (sliceable_batches.none()) break;
     }
 
-    std::vector<expr> slices(sliceable.size());
-    for (int d = slices.size() - 1; d >= op->attrs->min_rank; --d) {
-      if (sliceable.test(d)) {
-        slices[d] = buffer_min(op->outputs.front(), d);
-      }
-    }
-    // Remove trailing slices we didn't set.
-    while (!slices.empty() && !slices.back().defined()) {
-      slices.pop_back();
-    }
-    if (slices.empty()) {
+    if (primary_out < 0 || sliceable_batches.none()) {
       set_result(op);
       return;
     }
 
-    stmt result{op};
-    std::set<var> sliced;
-    for (var i : op->outputs) {
-      if (sliced.insert(i).second) {
-        result = slice_buffer::make(i, i, slices, result);
+    // Verify any repeated var across inputs/outputs agrees on min_rank.
+    std::vector<std::pair<var, int>> seen;
+    seen.reserve(op->outputs.size() + op->inputs.size());
+    auto check_var_min_rank = [&](var v, int mr) -> bool {
+      if (!v.defined()) return true;
+      for (const auto& p : seen) {
+        if (p.first == v) return p.second == mr;
+      }
+      seen.emplace_back(v, mr);
+      return true;
+    };
+    for (std::size_t o = 0; o < op->outputs.size(); ++o) {
+      if (!check_var_min_rank(op->outputs[o], op->attrs->output_min_rank(o))) {
+        return set_result(op);
       }
     }
-    for (var i : op->inputs) {
-      if (sliced.insert(i).second) {
-        result = slice_buffer::make(i, i, slices, result);
+    for (std::size_t i = 0; i < op->inputs.size(); ++i) {
+      if (!check_var_min_rank(op->inputs[i], op->attrs->input_min_rank(i))) {
+        return set_result(op);
+      }
+    }
+
+    const var primary_var = op->outputs[primary_out];
+    const int primary_mr = op->attrs->output_min_rank(primary_out);
+    int max_batch = -1;
+    for (int b = 63; b >= 0; --b) {
+      if (sliceable_batches.test(b)) {
+        max_batch = b;
+        break;
+      }
+    }
+    if (max_batch < 0) {
+      set_result(op);
+      return;
+    }
+
+    auto make_slices_for = [&](int mr) {
+      std::vector<expr> slices(mr + max_batch + 1);
+      for (int b = 0; b <= max_batch; ++b) {
+        if (sliceable_batches.test(b)) {
+          slices[mr + b] = buffer_min(primary_var, primary_mr + b);
+        }
+      }
+      while (!slices.empty() && !slices.back().defined()) {
+        slices.pop_back();
+      }
+      return slices;
+    };
+
+    stmt result{op};
+    std::vector<var> sliced;
+    sliced.reserve(seen.size());
+    auto mark_sliced = [&](var v) -> bool {
+      for (var s : sliced) {
+        if (s == v) return false;
+      }
+      sliced.push_back(v);
+      return true;
+    };
+    for (std::size_t o = 0; o < op->outputs.size(); ++o) {
+      const int mr = op->attrs->output_min_rank(o);
+      var v = op->outputs[o];
+      if (mr < 64 && v.defined() && mark_sliced(v)) {
+        result = slice_buffer::make(v, v, make_slices_for(mr), result);
+      }
+    }
+    for (std::size_t i = 0; i < op->inputs.size(); ++i) {
+      const int mr = op->attrs->input_min_rank(i);
+      var v = op->inputs[i];
+      if (mr < 64 && v.defined() && mark_sliced(v)) {
+        result = slice_buffer::make(v, v, make_slices_for(mr), result);
       }
     }
     set_result(result);

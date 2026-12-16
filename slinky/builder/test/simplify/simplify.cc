@@ -1193,6 +1193,20 @@ TEST(simplify, crop) {
           crop_dim::make(b1, b0, 1, {w, u}, dummy_call({}, {b1})))));
 }
 
+TEST(simplify, slice_dedup) {
+  // Self-shadowing no-op truncate after slice_dim (as produced by make_buffer -> slice + make_truncate)
+  // must drop the truncate without entering a cyclic self-substitution for the symbol.
+  ASSERT_THAT(
+      simplify(allocate::make(b0, memory_type::heap, 1, {{bounds(0, x), 1, expr()}, {bounds(0, y), x + 1, expr()}},
+          slice_dim::make(b1, b0, 1, 0, transpose::make_truncate(b1, b1, 1, dummy_call({b1}, {}))))),
+      matches(allocate::make(b0, memory_type::heap, 1, {{bounds(0, x), 1, expr()}, {bounds(0, y), x + 1, expr()}},
+          slice_dim::make(b1, b0, 1, 0, dummy_call({b1}, {})))));
+
+  // Identical nested slice_dim reuses the outer sliced buffer.
+  ASSERT_THAT(simplify(slice_dim::make(b1, b0, 0, x, slice_dim::make(b2, b0, 0, x, dummy_call({}, {b1, b2})))),
+      matches(slice_dim::make(b1, b0, 0, x, dummy_call({}, {b1, b1}))));
+}
+
 TEST(simplify, make_buffer) {
   stmt body = dummy_call({}, {b1});
   auto make_slice = [body](var sym, var src, std::vector<expr> at, std::vector<dim_expr> dims) {
