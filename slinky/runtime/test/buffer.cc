@@ -136,6 +136,21 @@ TEST(raw_buffer, make_copy) {
   }
 }
 
+TEST(buffer, copy_small_n_backward) {
+  for (std::size_t n = 0; n <= 6; ++n) {
+    // Shift right in-place (overlapping dst > src, as in shadowed slice_dim restore).
+    std::vector<int> buf(n + 2, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+      buf[i] = static_cast<int>(i + 10);
+    }
+    internal::copy_small_n_backward(buf.data(), n, buf.data() + 1);
+    for (std::size_t i = 0; i < n; ++i) {
+      ASSERT_EQ(buf[i + 1], static_cast<int>(i + 10)) << "n=" << n << " i=" << i;
+    }
+    ASSERT_EQ(buf[n + 1], -1);
+  }
+}
+
 TEST(buffer, buffer) {
   buffer<int, 2> buf({10, 20});
 

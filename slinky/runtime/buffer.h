@@ -545,10 +545,10 @@ void copy_small_n(const T* src, std::size_t n, T* dst) {
 template <typename T>
 void copy_small_n_backward(const T* src, std::size_t n, T* dst) {
   switch (n) {
-  case 4: *(--dst) = *(--src);
-  case 3: *(--dst) = *(--src);
-  case 2: *(--dst) = *(--src);
-  case 1: *(--dst) = *(--src);
+  case 4: dst[3] = src[3];
+  case 3: dst[2] = src[2];
+  case 2: dst[1] = src[1];
+  case 1: dst[0] = src[0];
   case 0: return;
   default: std::copy_backward(src, src + n, dst + n); return;
   }
