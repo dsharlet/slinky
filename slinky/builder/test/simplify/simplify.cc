@@ -1209,6 +1209,16 @@ TEST(simplify, slice_dedup) {
   // Identical nested slice_dim reuses the outer sliced buffer.
   ASSERT_THAT(simplify(slice_dim::make(b1, b0, 0, x, slice_dim::make(b2, b0, 0, x, dummy_call({}, {b1, b2})))),
       matches(slice_dim::make(b1, b0, 0, x, dummy_call({}, {b1, b1}))));
+
+  // Self-shadowing nested slices slice subsequent dimensions and must NOT be deduplicated.
+  {
+    stmt s = slice_dim::make(b0, b0, 0, x, slice_dim::make(b0, b0, 0, x, dummy_call({b0}, {})));
+    ASSERT_THAT(simplify(s), matches(s));
+  }
+  {
+    stmt s = slice_buffer::make(b0, b0, {x, y}, slice_buffer::make(b0, b0, {x, y}, dummy_call({b0}, {})));
+    ASSERT_THAT(simplify(s), matches(s));
+  }
 }
 
 TEST(simplify, make_buffer) {
@@ -2202,6 +2212,25 @@ TEST(simplify, lift_and_strip_slice) {
                             dummy_call({}, {b2}),
                             dummy_call({b2}, {b4}),
                         })))))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Commuting slice_dim above transpose preserves transpose::new_dim rather than shifting it as a source dim.
+  {
+    stmt s = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 7)}, {bounds(0, 3)}},
+        block::make({
+            dummy_call({}, {b0}),
+            transpose::make(b1, b0, std::vector<int>{0, transpose::new_dim, 1},
+                slice_dim::make(b2, b1, 0, 0, dummy_call({b2}, {}))),
+        }));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(
+        simplified, matches(allocate::make(b0, memory_type::heap, 1, {{bounds(0, 7)}, {bounds(0, 3)}},
+                        block::make({
+                            dummy_call({}, {b0}),
+                            slice_dim::make(b1, b0, 0, 0,
+                                transpose::make(b2, b1, std::vector<int>{transpose::new_dim, 0}, dummy_call({b2}, {}))),
+                        }))));
     ASSERT_THAT(simplify(simplified), matches(simplified));
   }
 }
