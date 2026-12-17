@@ -209,7 +209,7 @@ struct derived_raw_buffer {
 
 const_raw_buffer_ptr make_derived_constant_buffer(
     const_raw_buffer_ptr owner, void* base, std::size_t elem_size, std::vector<slinky::dim> dims) {
-  while (!dims.empty() && dims.back().is_broadcast()) {
+  while (!dims.empty() && dims.back() == dim::broadcast()) {
     dims.pop_back();
   }
   auto holder = std::make_shared<derived_raw_buffer>();
@@ -1988,9 +1988,9 @@ public:
   }
 
   void visit(const constant_buffer* op) override {
-    if (op->value && op->value->rank > 0 && op->value->dims[op->value->rank - 1].is_broadcast()) {
+    if (op->value && op->value->rank > 0 && op->value->dims[op->value->rank - 1] == dim::broadcast()) {
       std::size_t new_rank = op->value->rank;
-      while (new_rank > 0 && op->value->dims[new_rank - 1].is_broadcast()) {
+      while (new_rank > 0 && op->value->dims[new_rank - 1] == dim::broadcast()) {
         --new_rank;
       }
       auto view = make_derived_constant_buffer(op->value, op->value->base, op->value->elem_size,
@@ -2584,7 +2584,7 @@ public:
         auto deps = depends_on(body, op->sym);
         if (!deps.any()) {
           set_result(std::move(body));
-        } else if (!deps.buffer_dims) {
+        } else if (!deps.buffer_dims && !deps.var) {
           set_result(substitute(body, op->sym, src));
         } else {
           set_result(let_stmt::make(op->sym, constant_buffer::make(std::move(folded)), std::move(body)));

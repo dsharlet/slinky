@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1040,6 +1041,34 @@ TEST(simplify, constant_buffer) {
   ASSERT_THAT(simplify(let_stmt::make(
                   b0, constant_buffer::make(folded_buf), slice_dim::make(b1, b0, 1, 3, dummy_call({b1}, {})))),
       matches(let_stmt::make(b1, constant_buffer::make(expected_folded_slice), dummy_call({b1}, {}))));
+
+  // Printing a null-base constant_buffer with non-zero size_bytes (e.g. OOB slice) must not crash.
+  {
+    stmt oob_folded = simplify(
+        let_stmt::make(b0, constant_buffer::make(mat_buf), slice_dim::make(b1, b0, 1, 99, dummy_call({b1}, {}))));
+    std::ostringstream os;
+    os << oob_folded;
+    ASSERT_NE(os.str().find("constant_buffer(null,"), std::string::npos);
+  }
+
+  // Rank-changing transpose on a constant_buffer whose body uses buffer_rank must bind the folded buffer.
+  {
+    slinky::dim expected_rank2_dims[] = {dim::broadcast(), {0, 3, 4, dim::unfolded}};
+    auto expected_rank2 = raw_buffer::make(2, 4, expected_rank2_dims);
+    std::memcpy(expected_rank2->base, expected_vec4->base, 16);
+    ASSERT_THAT(
+        simplify(let_stmt::make(b0, constant_buffer::make(expected_vec4),
+            transpose::make(b1, b0, std::vector<int>{transpose::new_dim, 0}, check::make(buffer_rank(b1) == 2)))),
+        matches(let_stmt::make(b1, constant_buffer::make(expected_rank2), check::make(buffer_rank(b1) == 2))));
+  }
+
+  // Trailing dim with min=0, max=0, stride=0 but non-zero fold_factor must NOT be stripped as dim::broadcast().
+  {
+    slinky::dim folded_zero_dims[] = {{0, 0, 0, /*fold_factor=*/4}};
+    auto folded_zero = raw_buffer::make(1, 0, folded_zero_dims);
+    ASSERT_THAT(simplify(let_stmt::make(b0, constant_buffer::make(folded_zero), dummy_call({b0}, {}))),
+        matches(let_stmt::make(b0, constant_buffer::make(folded_zero), dummy_call({b0}, {}))));
+  }
 }
 
 TEST(simplify, slice_of_crop) {
