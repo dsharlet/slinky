@@ -332,4 +332,160 @@ BENCHMARK(BM_optimize_dims_1x)->Args({64, 4, 4});
 BENCHMARK(BM_optimize_dims_2x)->Args({64, 16, 1});
 BENCHMARK(BM_optimize_dims_2x)->Args({64, 4, 4});
 
+template <typename T, std::size_t N>
+void allocate_strided_buffer(buffer<T, N>& buf, const std::vector<index_t>& extents) {
+  assert(extents.size() <= N);
+  index_t stride = buf.elem_size;
+  buf.rank = extents.size();
+  for (std::size_t d = 0; d < extents.size(); ++d) {
+    buf.mutable_dim(d).set_min_extent(0, extents[d]);
+    buf.mutable_dim(d).set_stride(stride);
+    // Add padding on every dimension so no two dimensions are contiguous/fusable.
+    stride *= buf.dim(d).extent() + 1;
+  }
+  buf.allocate();
+}
+
+template <std::size_t MaxRank, int NumBufs>
+void BM_for_each_element_rank0_impl(benchmark::State& state) {
+  buffer<char, MaxRank> bufs[NumBufs];
+  for (int i = 0; i < NumBufs; ++i) {
+    bufs[i].rank = 0;
+    bufs[i].allocate();
+  }
+  auto run = [&](auto&... b) {
+    for (auto _ : state) {
+      benchmark::DoNotOptimize(bufs);
+      for_each_element([](const auto*... ptrs) { ((benchmark::DoNotOptimize(ptrs)), ...); }, b...);
+    }
+  };
+  if constexpr (NumBufs == 1) {
+    run(bufs[0]);
+  } else if constexpr (NumBufs == 2) {
+    run(bufs[0], bufs[1]);
+  } else if constexpr (NumBufs == 4) {
+    run(bufs[0], bufs[1], bufs[2], bufs[3]);
+  }
+}
+
+template <int NumBufs>
+void BM_for_each_element_rank0_raw_impl(benchmark::State& state) {
+  buffer<char, 4> storage[NumBufs];
+  raw_buffer bufs[NumBufs];
+  for (int i = 0; i < NumBufs; ++i) {
+    storage[i].rank = 0;
+    storage[i].allocate();
+    bufs[i] = storage[i];
+  }
+  auto run = [&](auto&... b) {
+    for (auto _ : state) {
+      benchmark::DoNotOptimize(bufs);
+      for_each_element([](const auto*... ptrs) { ((benchmark::DoNotOptimize(ptrs)), ...); }, b...);
+    }
+  };
+  if constexpr (NumBufs == 1) {
+    run(bufs[0]);
+  } else if constexpr (NumBufs == 2) {
+    run(bufs[0], bufs[1]);
+  } else if constexpr (NumBufs == 4) {
+    run(bufs[0], bufs[1], bufs[2], bufs[3]);
+  }
+}
+
+BENCHMARK(BM_for_each_element_rank0_impl<0, 1>);
+BENCHMARK(BM_for_each_element_rank0_impl<3, 1>);
+BENCHMARK(BM_for_each_element_rank0_raw_impl<1>);
+BENCHMARK(BM_for_each_element_rank0_impl<0, 2>);
+BENCHMARK(BM_for_each_element_rank0_impl<3, 2>);
+BENCHMARK(BM_for_each_element_rank0_raw_impl<2>);
+BENCHMARK(BM_for_each_element_rank0_impl<0, 4>);
+BENCHMARK(BM_for_each_element_rank0_impl<3, 4>);
+BENCHMARK(BM_for_each_element_rank0_raw_impl<4>);
+
+template <bool Bounded, int NumBufs>
+void BM_for_each_element_non_contiguous_impl(benchmark::State& state) {
+  std::vector<index_t> extents = state_to_vector(4, state);
+  buffer<char, 4> storage[NumBufs];
+  raw_buffer raw[NumBufs];
+  for (int i = 0; i < NumBufs; ++i) {
+    allocate_strided_buffer(storage[i], extents);
+    raw[i] = storage[i];
+  }
+  auto run = [&](auto&... b) {
+    for (auto _ : state) {
+      for_each_element([](const auto*... ptrs) { ((benchmark::DoNotOptimize(ptrs)), ...); }, b...);
+    }
+  };
+  if constexpr (Bounded) {
+    if constexpr (NumBufs == 1) {
+      run(storage[0]);
+    } else if constexpr (NumBufs == 2) {
+      run(storage[0], storage[1]);
+    } else if constexpr (NumBufs == 3) {
+      run(storage[0], storage[1], storage[2]);
+    } else if constexpr (NumBufs == 4) {
+      run(storage[0], storage[1], storage[2], storage[3]);
+    } else if constexpr (NumBufs == 5) {
+      run(storage[0], storage[1], storage[2], storage[3], storage[4]);
+    }
+  } else {
+    if constexpr (NumBufs == 1) {
+      run(raw[0]);
+    } else if constexpr (NumBufs == 2) {
+      run(raw[0], raw[1]);
+    } else if constexpr (NumBufs == 3) {
+      run(raw[0], raw[1], raw[2]);
+    } else if constexpr (NumBufs == 4) {
+      run(raw[0], raw[1], raw[2], raw[3]);
+    } else if constexpr (NumBufs == 5) {
+      run(raw[0], raw[1], raw[2], raw[3], raw[4]);
+    }
+  }
+}
+
+BENCHMARK(BM_for_each_element_non_contiguous_impl<true, 1>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<false, 1>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<true, 2>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4})
+    ->Args({2, 2, 2, 2});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<false, 2>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4})
+    ->Args({2, 2, 2, 2});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<true, 3>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<false, 3>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<true, 4>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4})
+    ->Args({2, 2, 2, 2});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<false, 4>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4})
+    ->Args({2, 2, 2, 2});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<true, 5>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+BENCHMARK(BM_for_each_element_non_contiguous_impl<false, 5>)
+    ->Args({8, 8, -1, -1})
+    ->Args({4, 4, 4, -1})
+    ->Args({2, 2, 4, 4});
+
 }  // namespace slinky
