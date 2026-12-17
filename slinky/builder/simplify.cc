@@ -3007,17 +3007,20 @@ public:
     changed = changed || (at_count == 1 && op->type != slice_dim::static_type);
 
     auto make_slice = [&](const stmt& body) -> stmt {
-      if (const slice_dim* s = body.as<slice_dim>()) {
-        if (at_count == 1 && static_cast<int>(at.size()) == s->dim + 1 && s->src == op_src && match(s->at, at.back())) {
-          // This is an identical slice, re-use the buffer.
-          return slice_dim::make(op_sym, s->src, s->dim, s->at, substitute(s->body, s->sym, op_sym));
-        }
-      } else if (const slice_buffer* s = body.as<slice_buffer>()) {
-        if (s->src == op_src && s->at.size() == at.size() &&
-            std::equal(
-                s->at.begin(), s->at.end(), at.begin(), [](const expr& a, const expr& b) { return match(a, b); })) {
-          // This is an identical slice, re-use the buffer.
-          return slice_buffer::make(op_sym, s->src, s->at, substitute(s->body, s->sym, op_sym));
+      if (op_sym != op_src) {
+        if (const slice_dim* s = body.as<slice_dim>()) {
+          if (at_count == 1 && static_cast<int>(at.size()) == s->dim + 1 && s->src == op_src &&
+              match(s->at, at.back())) {
+            // This is an identical slice, re-use the buffer.
+            return slice_dim::make(op_sym, s->src, s->dim, s->at, substitute(s->body, s->sym, op_sym));
+          }
+        } else if (const slice_buffer* s = body.as<slice_buffer>()) {
+          if (s->src == op_src && s->at.size() == at.size() &&
+              std::equal(
+                  s->at.begin(), s->at.end(), at.begin(), [](const expr& a, const expr& b) { return match(a, b); })) {
+            // This is an identical slice, re-use the buffer.
+            return slice_buffer::make(op_sym, s->src, s->at, substitute(s->body, s->sym, op_sym));
+          }
         }
       }
 
@@ -3169,7 +3172,7 @@ public:
           for (std::size_t d = 0; d < dims.size(); ++d) {
             if (d < s_at.size() && s_at[d].defined()) continue;
             int sd = dims[d];
-            if (sd >= 0) {
+            if (sd >= 0 && sd != transpose::new_dim) {
               int shift = 0;
               for (int k = 0; k < sd && k < static_cast<int>(src_at.size()); ++k) {
                 if (src_at[k].defined()) ++shift;
