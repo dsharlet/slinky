@@ -1074,14 +1074,18 @@ TEST(simplify, constant_buffer) {
 TEST(simplify, slice_of_crop) {
   stmt body = dummy_call({}, {b3});
 
-  // Unchanged.
+  // Slicing a different dimension lifts above crop_dim.
   ASSERT_THAT(simplify(crop_dim::make(b1, b0, 1, {0, 3}, slice_dim::make(b3, b1, 2, 0, body))),
-      matches(crop_dim::make(b1, b0, 1, {0, 3}, slice_dim::make(b3, b1, 2, 0, body))));
+      matches(slice_dim::make(b1, b0, 2, 0, crop_dim::make(b3, b1, 1, {0, 3}, body))));
 
-  // Unchanged.
+  // Slicing in-bounds cropped dims drops those crop dims and lifts slice_buffer above the remaining crop_dim.
   ASSERT_THAT(
       simplify(crop_buffer::make(b1, b0, {{0, 3}, {0, 4}, {0, 5}}, slice_buffer::make(b3, b1, {{1}, {2}}, body))),
-      matches(crop_buffer::make(b1, b0, {{0, 3}, {0, 4}, {0, 5}}, slice_buffer::make(b3, b1, {{1}, {2}}, body))));
+      matches(slice_buffer::make(b1, b0, {{1}, {2}}, crop_dim::make(b3, b1, 0, {0, 5}, body))));
+
+  // Slicing a cropped dim at an out-of-bounds coordinate cannot lift past crop_dim.
+  ASSERT_THAT(simplify(crop_dim::make(b1, b0, 1, {0, 3}, slice_dim::make(b3, b1, 1, 5, body))),
+      matches(crop_dim::make(b1, b0, 1, {0, 3}, slice_dim::make(b3, b1, 1, 5, body))));
 
   // Test support for slice_dim.
   ASSERT_THAT(simplify(crop_dim::make(b1, b0, 1, {0, 3}, slice_dim::make(b3, b1, 1, 0, body))),
@@ -1106,18 +1110,18 @@ TEST(simplify, slice_of_crop) {
                   slice_buffer::make(b1, b0, {expr(), z}, dummy_call({b1}, {})))),
       matches(allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, x)}}, dummy_call({b0}, {}))));
 
-  // Slicing a non-trailing broadcast dimension removes it (shifting higher dims down),
-  // with the slice coordinate simplified to 0.
+  // Slicing a sole-use non-trailing broadcast dim on allocate deletes that dim from the allocate.
   ASSERT_THAT(simplify(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
                   slice_dim::make(b1, b0, 0, y, dummy_call({b1}, {})))),
-      matches(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
-          slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})))));
+      matches(allocate::make(
+          b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, x), 1, expr()}}, dummy_call({b0}, {}))));
 
-  // Non-trailing broadcast dim coordinate simplifies to 0 while non-broadcast dim is kept.
+  // Slicing a non-trailing broadcast dim and a higher dynamic dim strips the broadcast dim from allocate
+  // and keeps the dynamic slice (shifted down to dim 0).
   ASSERT_THAT(simplify(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
                   slice_buffer::make(b1, b0, {y, z}, dummy_call({b1}, {})))),
-      matches(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
-          slice_buffer::make(b1, b0, {0, z}, dummy_call({b1}, {})))));
+      matches(allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, x), 1, expr()}},
+          slice_dim::make(b1, b0, 0, z, dummy_call({b1}, {})))));
 }
 
 TEST(simplify, crop) {
@@ -2019,6 +2023,173 @@ TEST(simplify, fuzz_correlated_bounds) {
   // Half the time, the staircases should be correlated, and the other half of the time, they should be anti-correlated,
   // so we should be able to simplify ~half of the cases. However, it's random, so give an extra 50% tolerance.
   ASSERT_GE(finite_bounds_count, total_count / 3);
+}
+
+TEST(simplify, lift_and_strip_slice) {
+  // Single slice_dim consumer strips unfolded extent-1 dim and elides slice_dim.
+  {
+    stmt alloc = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 5)}, {bounds(w, w)}},
+        slice_dim::make(b1, b0, 1, w, dummy_call({b1}, {b2})));
+    stmt simplified = simplify(alloc);
+    ASSERT_THAT(simplified, matches(allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, 5)}},
+                                dummy_call({b0}, {b2}))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Multiple consumers nested inside inner allocations lift, merge, and strip the outer allocate dim.
+  {
+    stmt inner_a = allocate::make(b3, memory_type::heap, 1, {{bounds(0, 3)}, {bounds(0, 0)}},
+        block::make({
+            dummy_call({}, {b3}),
+            slice_dim::make(b1, b0, 1, 0, slice_dim::make(b2, b3, 1, 0, dummy_call({b2}, {b1}))),
+        }));
+    stmt inner_b = slice_dim::make(b2, b0, 1, 0, dummy_call({b2}, {}));
+    stmt alloc =
+        allocate::make(b0, memory_type::heap, 1, {{bounds(0, 5)}, {bounds(0, 0)}}, block::make({inner_a, inner_b}));
+    stmt simplified = simplify(alloc);
+    ASSERT_THAT(simplified, matches(allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, 5)}},
+                                block::make({
+                                    allocate::make(b3, memory_type::heap, 1, {{bounds(0, 3)}, {bounds(0, 0)}},
+                                        block::make({
+                                            dummy_call({}, {b3}),
+                                            slice_dim::make(b2, b3, 1, 0, dummy_call({b2}, {b0})),
+                                        })),
+                                    dummy_call({b0}, {}),
+                                }))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Folded dim on allocate must NOT be stripped (would change allocated memory size / folding).
+  {
+    dim_expr folded_dim = {bounds(0, 7), expr(), expr(4)};
+    stmt alloc = allocate::make(
+        b0, memory_type::heap, 1, {{bounds(0, 5)}, folded_dim}, slice_dim::make(b1, b0, 1, 2, dummy_call({b1}, {b2})));
+    stmt simplified = simplify(alloc);
+    ASSERT_THAT(simplified, matches(alloc));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Direct unsliced use of allocate sym prevents stripping and keeps slice_dim scoped below the unsliced use.
+  {
+    stmt alloc = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 5)}, {bounds(w, w)}},
+        block::make({
+            slice_dim::make(b1, b0, 1, w, dummy_call({b1}, {b2})),
+            dummy_call({b0}, {b2}),
+        }));
+    stmt simplified = simplify(alloc);
+    ASSERT_THAT(simplified, matches(alloc));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Non-trailing broadcast dim stays when allocate has another unsliced use, simplifying its slice coord to 0.
+  {
+    stmt alloc = allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
+        block::make({
+            slice_dim::make(b1, b0, 0, y, dummy_call({b1}, {})),
+            dummy_call({b0}, {}),
+        }));
+    stmt simplified = simplify(alloc);
+    ASSERT_THAT(
+        simplified, matches(allocate::make(b0, memory_type::heap, 1, {dim::broadcast(), {bounds(0, x), 1, expr()}},
+                        block::make({
+                            slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})),
+                            dummy_call({b0}, {}),
+                        }))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Loop-invariant slice_dim lifts out of loops.
+  {
+    stmt lp = loop::make(x, loop::serial, {0, 7}, 2,
+        slice_dim::make(b1, b0, 2, 0, crop_dim::make(b2, b1, 0, {x, x}, dummy_call({}, {b2}))));
+    stmt simplified = simplify(lp);
+    ASSERT_THAT(simplified,
+        matches(slice_dim::make(b1, b0, 2, 0,
+            loop::make(x, loop::serial, {0, 7}, 2, crop_dim::make(b2, b1, 0, {x, x}, dummy_call({}, {b2}))))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Commuting slice_dim above transpose turns transpose({1, 0, 2}) + slice_dim(1, 0) into slice_dim(0, 0) alone.
+  {
+    stmt s = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 0)}, {bounds(0, 7)}, {bounds(0, 3)}},
+        block::make({
+            dummy_call({}, {b0}),
+            transpose::make(b1, b0, std::vector<int>{1, 0, 2}, slice_dim::make(b2, b1, 1, 0, dummy_call({b2}, {}))),
+        }));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(
+        simplified, matches(allocate::make(b0, memory_type::heap, 1, {{bounds(0, 0)}, {bounds(0, 7)}, {bounds(0, 3)}},
+                        block::make({
+                            dummy_call({}, {b0}),
+                            slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})),
+                        }))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Stripping an allocate dim whose body contains an unrelated sibling statement is idempotent.
+  {
+    stmt s = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 0)}, {bounds(0, 7)}},
+        block::make({
+            dummy_call({b2}, {}),
+            slice_dim::make(b1, b0, 0, 0, dummy_call({}, {b1})),
+        }));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(simplified,
+        matches(block::make({
+            dummy_call({b2}, {}),
+            allocate::make(b0, memory_type::heap, 1, std::vector<dim_expr>{{bounds(0, 7)}}, dummy_call({}, {b0})),
+        })));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Lifting slices does not capture outer variables referenced by sibling statements or let bindings.
+  {
+    stmt s = let_stmt::make({{x, buffer_min(b1, 0)}},
+        slice_dim::make(b1, b0, 0, 0, crop_dim::make(b2, b1, 1, {x, x}, dummy_call({}, {b2}))));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(simplified, matches(s));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Self-shadowing transpose + slice commutes cleanly.
+  {
+    stmt s = allocate::make(b0, memory_type::heap, 1, {{bounds(0, 0)}, {bounds(0, 7)}, {bounds(0, 3)}},
+        block::make({
+            dummy_call({}, {b0}),
+            transpose::make(b1, b0, std::vector<int>{1, 0, 2}, slice_dim::make(b1, b1, 1, 0, dummy_call({b1}, {}))),
+        }));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(
+        simplified, matches(allocate::make(b0, memory_type::heap, 1, {{bounds(0, 0)}, {bounds(0, 7)}, {bounds(0, 3)}},
+                        block::make({
+                            dummy_call({}, {b0}),
+                            slice_dim::make(b1, b0, 0, 0, dummy_call({b1}, {})),
+                        }))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
+
+  // Metadata-only uses of a cropped buffer (e.g. buffer_max on an unsliced dim) do not block slice hoisting
+  // or crop+slice commutation, allowing both the outer slice to lift out of a loop and inner allocate dims to strip.
+  {
+    stmt s = loop::make(x, loop::serial, {0, 7}, 2,
+        crop_dim::make(b1, b0, 2, {x, x + 1},
+            allocate::make(b2, memory_type::heap, 4, {{bounds(0, 7)}, dim::broadcast(), {bounds(x, buffer_max(b1, 2))}},
+                block::make({
+                    slice_dim::make(b3, b2, 1, 0, dummy_call({}, {b3})),
+                    slice_dim::make(b4, b1, 3, 0, slice_dim::make(b5, b2, 1, 0, dummy_call({b5}, {b4}))),
+                }))));
+    stmt simplified = simplify(s);
+    ASSERT_THAT(simplified,
+        matches(slice_dim::make(b1, b0, 3, 0,
+            loop::make(x, loop::serial, {0, 7}, 2,
+                crop_dim::make(b4, b1, 2, {x, x + 1},
+                    allocate::make(b2, memory_type::heap, 4, {{bounds(0, 7)}, {bounds(x, buffer_max(b4, 2))}},
+                        block::make({
+                            dummy_call({}, {b2}),
+                            dummy_call({b2}, {b4}),
+                        })))))));
+    ASSERT_THAT(simplify(simplified), matches(simplified));
+  }
 }
 
 }  // namespace slinky
