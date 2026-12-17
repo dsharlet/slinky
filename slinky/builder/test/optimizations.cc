@@ -144,24 +144,39 @@ TEST(optimizations, fuse_siblings) {
 }
 
 TEST(optimizations, remove_pure_dims) {
+  auto check_in_bounds = [](var buf, int d, expr lo, expr hi) {
+    return check::make(buffer_min(buf, d) <= lo && hi <= buffer_max(buf, d));
+  };
+
   {
-    // Test support for crop_dim.
+    // Test support for crop_dim when provably in-bounds.
+    stmt call = dummy_call({y}, {y}, {.min_rank = 0});
+    stmt crop = block::make({check_in_bounds(z, 1, 0, 0), crop_dim::make(y, z, 1, {0, 0}, call)});
+
+    stmt result = remove_pure_dims(crop);
+    ASSERT_THAT(
+        result, matches(block::make({check_in_bounds(z, 1, 0, 0),
+                    crop_dim::make(y, z, 1, {0, 0}, slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call))})));
+  }
+
+  {
+    // Potentially-empty crop_dim (unconstrained src) must NOT be sliced.
     stmt call = dummy_call({y}, {y}, {.min_rank = 0});
     stmt crop = crop_dim::make(y, z, 1, {0, 0}, call);
 
     stmt result = remove_pure_dims(crop);
-    ASSERT_THAT(
-        result, matches(crop_dim::make(y, z, 1, {0, 0}, slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call))));
+    ASSERT_THAT(result, matches(crop));
   }
 
   {
-    // Test support for crop_buffer.
+    // Test support for crop_buffer when provably in-bounds.
     stmt call = dummy_call({y}, {y}, {.min_rank = 0});
-    stmt crop = crop_buffer::make(y, z, {{}, {0, 0}}, call);
+    stmt crop = block::make({check_in_bounds(z, 1, 0, 0), crop_buffer::make(y, z, {{}, {0, 0}}, call)});
 
     stmt result = remove_pure_dims(crop);
     ASSERT_THAT(
-        result, matches(crop_buffer::make(y, z, {{}, {0, 0}}, slice_buffer::make(y, y, {{}, buffer_min(y, 1)}, call))));
+        result, matches(block::make({check_in_bounds(z, 1, 0, 0),
+                    crop_buffer::make(y, z, {{}, {0, 0}}, slice_buffer::make(y, y, {{}, buffer_min(y, 1)}, call))})));
   }
 
   {
@@ -177,12 +192,13 @@ TEST(optimizations, remove_pure_dims) {
   {
     // Test slicing inputs as well as outputs.
     stmt call = dummy_call({x}, {y}, {.min_rank = 0});
-    stmt crop = crop_dim::make(y, z, 1, {0, 0}, call);
+    stmt crop = block::make({check_in_bounds(z, 1, 0, 0), crop_dim::make(y, z, 1, {0, 0}, call)});
 
     stmt result = remove_pure_dims(crop);
-    ASSERT_THAT(result, matches(crop_dim::make(y, z, 1, {0, 0},
-                            slice_buffer::make(x, x, {expr{}, buffer_min(y, 1)},
-                                slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call)))));
+    ASSERT_THAT(result, matches(block::make({check_in_bounds(z, 1, 0, 0),
+                            crop_dim::make(y, z, 1, {0, 0},
+                                slice_buffer::make(x, x, {expr{}, buffer_min(y, 1)},
+                                    slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call)))})));
   }
 
   {
@@ -194,6 +210,17 @@ TEST(optimizations, remove_pure_dims) {
     stmt result = remove_pure_dims(alloc);
     ASSERT_THAT(result, matches(allocate::make(z, memory_type::heap, 1, {{interval_expr{0, 5}}, {interval_expr{0, 0}}},
                             clone_buffer::make(y, z, slice_buffer::make(y, y, {{}, buffer_min(y, 1)}, call)))));
+  }
+
+  {
+    // Test propagation of sliceable dims through non-extent-1 crop_dim.
+    stmt call = dummy_call({y}, {y}, {.min_rank = 0});
+    stmt alloc = allocate::make(
+        z, memory_type::heap, 1, {{interval_expr{0, 5}}, {interval_expr{0, 0}}}, crop_dim::make(y, z, 0, {1, 3}, call));
+
+    stmt result = remove_pure_dims(alloc);
+    ASSERT_THAT(result, matches(allocate::make(z, memory_type::heap, 1, {{interval_expr{0, 5}}, {interval_expr{0, 0}}},
+                            crop_dim::make(y, z, 0, {1, 3}, slice_buffer::make(y, y, {{}, buffer_min(y, 1)}, call)))));
   }
 
   {
@@ -210,33 +237,128 @@ TEST(optimizations, remove_pure_dims) {
   {
     // Test slicing more than one dimension.
     stmt call = dummy_call({y}, {y}, {.min_rank = 0});
-    stmt crop1 = crop_dim::make(z, w, 1, {0, 0}, crop_dim::make(y, z, 2, {0, 0}, call));
+    stmt crop1 = block::make({check_in_bounds(w, 1, 0, 0), check_in_bounds(w, 2, 0, 0),
+        crop_dim::make(z, w, 1, {0, 0}, crop_dim::make(y, z, 2, {0, 0}, call))});
 
     stmt result = remove_pure_dims(crop1);
-    ASSERT_THAT(result, matches(crop_dim::make(z, w, 1, {0, 0},
-                            crop_dim::make(y, z, 2, {0, 0},
-                                slice_buffer::make(y, y, {expr{}, buffer_min(y, 1), buffer_min(y, 2)}, call)))));
+    ASSERT_THAT(result, matches(block::make({check_in_bounds(w, 1, 0, 0), check_in_bounds(w, 2, 0, 0),
+                            crop_dim::make(z, w, 1, {0, 0},
+                                crop_dim::make(y, z, 2, {0, 0},
+                                    slice_buffer::make(y, y, {expr{}, buffer_min(y, 1), buffer_min(y, 2)}, call)))})));
   }
 
   {
     // Test slicing the correct dimension under shadowing.
     stmt call = dummy_call({y}, {y}, {.min_rank = 0});
-    stmt crop1 = crop_dim::make(y, z, 1, {0, 0}, crop_dim::make(y, z, 2, {0, 0}, call));
+    stmt crop1 = block::make({check_in_bounds(z, 1, 0, 0), check_in_bounds(z, 2, 0, 0),
+        crop_dim::make(y, z, 1, {0, 0}, crop_dim::make(y, z, 2, {0, 0}, call))});
 
     stmt result = remove_pure_dims(crop1);
-    ASSERT_THAT(result,
-        matches(crop_dim::make(y, z, 1, {0, 0},
-            crop_dim::make(y, z, 2, {0, 0}, slice_buffer::make(y, y, {expr{}, expr{}, buffer_min(y, 2)}, call)))));
+    ASSERT_THAT(result, matches(block::make({check_in_bounds(z, 1, 0, 0), check_in_bounds(z, 2, 0, 0),
+                            crop_dim::make(y, z, 1, {0, 0},
+                                crop_dim::make(y, z, 2, {0, 0},
+                                    slice_buffer::make(y, y, {expr{}, expr{}, buffer_min(y, 2)}, call)))})));
   }
 
   {
-    // Test slicing two dimensions under shadowing and overlaping input/output.
+    // Test slicing two dimensions under shadowing and overlapping input/output.
     stmt call = dummy_call({x}, {x}, {.min_rank = 0});
-    stmt crop1 = crop_dim::make(x, x, 1, {0, 0}, crop_dim::make(x, x, 2, {0, 0}, call));
+    stmt crop1 = block::make({check_in_bounds(x, 1, 0, 0), check_in_bounds(x, 2, 0, 0),
+        crop_dim::make(x, x, 1, {0, 0}, crop_dim::make(x, x, 2, {0, 0}, call))});
     stmt result = remove_pure_dims(crop1);
-    ASSERT_THAT(result, matches(crop_dim::make(x, x, 1, {0, 0},
-                            crop_dim::make(x, x, 2, {0, 0},
-                                slice_buffer::make(x, x, {expr{}, buffer_min(x, 1), buffer_min(x, 2)}, call)))));
+    ASSERT_THAT(result, matches(block::make({check_in_bounds(x, 1, 0, 0), check_in_bounds(x, 2, 0, 0),
+                            crop_dim::make(x, x, 1, {0, 0},
+                                crop_dim::make(x, x, 2, {0, 0},
+                                    slice_buffer::make(x, x, {expr{}, buffer_min(x, 1), buffer_min(x, 2)}, call)))})));
+  }
+
+  {
+    // Test loop over buffer_bounds proves crop_dim is in-bounds.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 0});
+    stmt body = crop_dim::make(y, z, 1, {w, w}, call);
+    stmt lp = loop::make(w, loop::serial, buffer_bounds(z, 1), 1, body);
+    stmt result = remove_pure_dims(lp);
+    ASSERT_THAT(result, matches(loop::make(w, loop::serial, buffer_bounds(z, 1), 1,
+                            crop_dim::make(y, z, 1, {w, w},
+                                slice_buffer::make(x, x, {expr{}, buffer_min(y, 1)},
+                                    slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call))))));
+  }
+
+  {
+    // Test learning extent-1 dim directly from check statements.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 1});
+    stmt s = block::make({check::make(buffer_min(y, 1) == 0), check::make(buffer_max(y, 1) == 0), call});
+    stmt result = remove_pure_dims(s);
+    ASSERT_THAT(result, matches(block::make({check::make(buffer_min(y, 1) == 0), check::make(buffer_max(y, 1) == 0),
+                            slice_buffer::make(x, x, {expr{}, buffer_min(y, 1)},
+                                slice_buffer::make(y, y, {expr{}, buffer_min(y, 1)}, call))})));
+  }
+
+  {
+    // Test per-operand input_min_ranks / output_min_ranks with non-participating operand.
+    constexpr int kDisabled = std::numeric_limits<int>::max();
+    call_stmt::attributes attrs;
+    attrs.input_min_ranks = {3, kDisabled};
+    attrs.output_min_ranks = {2, kDisabled};
+    stmt call = dummy_call({x, w}, {y, z}, attrs);
+    stmt alloc = allocate::make(
+        y, memory_type::heap, 1, {{interval_expr{0, 7}}, {interval_expr{0, 7}}, {interval_expr{0, 0}}}, call);
+    stmt result = remove_pure_dims(alloc);
+    ASSERT_THAT(result, matches(allocate::make(y, memory_type::heap, 1,
+                            {{interval_expr{0, 7}}, {interval_expr{0, 7}}, {interval_expr{0, 0}}},
+                            slice_buffer::make(x, x, {expr{}, expr{}, expr{}, buffer_min(y, 2)},
+                                slice_buffer::make(y, y, {expr{}, expr{}, buffer_min(y, 2)}, call)))));
+  }
+
+  {
+    // Rank-0 outputs (implicit trailing broadcasts) slice explicit extent-1 input dims at 0,
+    // without slicing higher non-extent-1 dims (e.g. a trailing [0, 1] min/max dim) or wrapping rank-0 outputs.
+    stmt call = dummy_call({x}, {y, z}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+        allocate::make(z, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(x, memory_type::heap, 4,
+                {{interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 1}}}, call)));
+    stmt result = remove_pure_dims(s);
+    ASSERT_THAT(result,
+        matches(allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(z, memory_type::heap, 4, span<dim_expr>{},
+                allocate::make(x, memory_type::heap, 4,
+                    {{interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}, {interval_expr{0, 1}}},
+                    slice_buffer::make(x, x, {expr{}, 0, 0}, call))))));
+  }
+
+  {
+    // Unknown-rank external input must NOT be sliced when output only has implicit trailing broadcasts.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{}, call);
+    ASSERT_THAT(remove_pure_dims(s), matches(s));
+  }
+
+  {
+    // Lower-rank input is skipped when sliced batch dims are >= its known_rank.
+    stmt call = dummy_call({x}, {y}, {.min_rank = 1});
+    stmt s = allocate::make(x, memory_type::heap, 4, std::vector<dim_expr>{{interval_expr{0, 7}}},
+        allocate::make(
+            y, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}}, call));
+    ASSERT_THAT(remove_pure_dims(s),
+        matches(allocate::make(x, memory_type::heap, 4, std::vector<dim_expr>{{interval_expr{0, 7}}},
+            allocate::make(y, memory_type::heap, 4,
+                {{interval_expr{0, 7}}, {interval_expr{0, 0}}, {interval_expr{0, 0}}},
+                slice_buffer::make(y, y, {expr{}, buffer_min(y, 1), buffer_min(y, 2)}, call)))));
+  }
+
+  {
+    // Mixed rank-0 output and non-zero-min extent-1 output uses the explicit output's buffer_min coordinate.
+    stmt call = dummy_call({x}, {y, z}, {.min_rank = 1});
+    stmt s = allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+        allocate::make(z, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+            allocate::make(x, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}}, call)));
+    ASSERT_THAT(remove_pure_dims(s),
+        matches(allocate::make(y, memory_type::heap, 4, span<dim_expr>{},
+            allocate::make(z, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+                allocate::make(x, memory_type::heap, 4, {{interval_expr{0, 7}}, {interval_expr{5, 5}}},
+                    slice_buffer::make(x, x, {expr{}, buffer_min(z, 1)},
+                        slice_buffer::make(z, z, {expr{}, buffer_min(z, 1)}, call)))))));
   }
 }
 

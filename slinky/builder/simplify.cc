@@ -2491,7 +2491,21 @@ public:
     changed = changed || (at_count == 1 && op->type != slice_dim::static_type);
 
     auto make_slice = [&](const stmt& body) -> stmt {
-      if (!changed && body.same_as(op)) {
+      if (const slice_dim* s = body.as<slice_dim>()) {
+        if (at_count == 1 && static_cast<int>(at.size()) == s->dim + 1 && s->src == op_src && match(s->at, at.back())) {
+          // This is an identical slice, re-use the buffer.
+          return slice_dim::make(op_sym, s->src, s->dim, s->at, substitute(s->body, s->sym, op_sym));
+        }
+      } else if (const slice_buffer* s = body.as<slice_buffer>()) {
+        if (s->src == op_src && s->at.size() == at.size() &&
+            std::equal(
+                s->at.begin(), s->at.end(), at.begin(), [](const expr& a, const expr& b) { return match(a, b); })) {
+          // This is an identical slice, re-use the buffer.
+          return slice_buffer::make(op_sym, s->src, s->at, substitute(s->body, s->sym, op_sym));
+        }
+      }
+
+      if (!changed && body.same_as(op_body)) {
         return stmt(op);
       } else if (at_count == 1) {
         // This slice is of one dimension, replace it with slice_dim.
@@ -2629,8 +2643,12 @@ public:
     // Because we disallow shadowing (i.e. mutating buffers in place), clone_buffer can always be removed :)
     // Essentially, every operation is also a clone here.
     var src = visit_symbol(op->src);
-    auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
-    set_result(mutate(op->body));
+    if (src != op->sym) {
+      auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
+      set_result(mutate(op->body));
+    } else {
+      set_result(mutate(op->body));
+    }
   }
 
   void visit(const check* op) override {
