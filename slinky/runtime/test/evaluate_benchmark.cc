@@ -166,6 +166,21 @@ void BM_slice_dim(benchmark::State& state) {
 
 BENCHMARK(BM_slice_dim)->DenseRange(0, 1);
 
+void BM_slice_dim_by_axis(benchmark::State& state) {
+  std::atomic<int> calls = 0;
+  stmt c = slice_dim::make(state.range(0) ? src : dst, src, state.range(1), 0, make_call_counter(calls));
+  stmt l = make_loop(c);
+  stmt body = make_buf(src, 3, l);
+
+  for (auto _ : state) {
+    evaluate(body, bench_context());
+  }
+
+  state.SetItemsProcessed(calls);
+}
+
+BENCHMARK(BM_slice_dim_by_axis)->Args({0, 0})->Args({0, 1})->Args({0, 2})->Args({1, 0})->Args({1, 1})->Args({1, 2});
+
 void BM_slice_buffer(benchmark::State& state) {
   std::atomic<int> calls = 0;
   stmt c = slice_buffer::make(state.range(0) ? src : dst, src, {10, {}, 20}, make_call_counter(calls));

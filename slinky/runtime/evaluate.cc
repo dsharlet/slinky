@@ -560,7 +560,7 @@ SLINKY_NO_INLINE index_t eval_loop_parallel(const loop* op, index_t max_workers,
       // The closure is a no-op, except for this, don't drop it.
       ctx.reserve(closure->max_symbol_id + 1);
     }
-    return eval_with_value<block, crop_dim>(body, op->sym, bounds.min, ctx);
+    return eval_with_value<block, crop_dim, slice_dim>(body, op->sym, bounds.min, ctx);
   } else {
     thread_pool* pool = ctx.config->thread_pool;
     assert(pool);
@@ -587,7 +587,7 @@ SLINKY_NO_INLINE index_t eval_loop_parallel(const loop* op, index_t max_workers,
 
       context.set(state.sym, i * state.step + state.min);
       // Evaluate the parallel loop body with our copy of the context.
-      index_t result_i = eval<block, crop_dim>(state.body, context);
+      index_t result_i = eval<block, crop_dim, slice_dim>(state.body, context);
       if (result_i != 0) {
         index_t zero = 0;
         state.result.compare_exchange_strong(zero, result_i);
@@ -610,11 +610,11 @@ SLINKY_INLINE index_t eval_loop_serial(const loop* op, eval_context& ctx) {
   if (step > 0) {
     for (index_t i = bounds.min; result == 0 && i <= bounds.max; i += step) {
       ctx.set(op->sym, i);
-      result = eval<block, crop_dim>(op->body, ctx);
+      result = eval<block, crop_dim, slice_dim>(op->body, ctx);
     }
   } else {
     ctx.set(op->sym, bounds.min);
-    result = eval<block, crop_dim>(op->body, ctx);
+    result = eval<block, crop_dim, slice_dim>(op->body, ctx);
   }
   ctx.set(op->sym, old_value);
   return result;
@@ -887,21 +887,12 @@ SLINKY_NO_STACK_PROTECTOR SLINKY_NO_INLINE index_t eval_unshadowed(const crop_di
   return eval_with_value<call_stmt>(op->body, op->sym, reinterpret_cast<index_t>(&sym_buf), ctx);
 }
 
-template <typename T>
-SLINKY_INLINE index_t eval_maybe_shadowed(const T* op, eval_context& ctx) {
-  return op->sym == op->src ? eval_shadowed(op, ctx) : eval_unshadowed(op, ctx);
-}
-
-SLINKY_INLINE index_t eval(const crop_buffer* op, eval_context& ctx) { return eval_maybe_shadowed(op, ctx); }
-SLINKY_INLINE index_t eval(const crop_dim* op, eval_context& ctx) { return eval_maybe_shadowed(op, ctx); }
-
 SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const slice_buffer* op, eval_context& ctx) {
-  raw_buffer* src_buf = reinterpret_cast<raw_buffer*>(ctx.lookup(op->src));
+  const raw_buffer* src_buf = reinterpret_cast<const raw_buffer*>(ctx.lookup(op->src));
   assert(src_buf);
   raw_buffer sym_buf;
   sym_buf.base = src_buf->base;
   sym_buf.elem_size = src_buf->elem_size;
-  // TODO: If we really care about stack usage here, we could find the number of dimensions we actually need first.
   sym_buf.dims = SLINKY_ALLOCA(dim, src_buf->rank);
   sym_buf.rank = 0;
 
@@ -923,40 +914,94 @@ SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const slice_buffer* op, eva
   return eval_with_value<call_stmt>(op->body, op->sym, reinterpret_cast<index_t>(&sym_buf), ctx);
 }
 
-SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const slice_dim* op, eval_context& ctx) {
-  raw_buffer* src_buf = reinterpret_cast<raw_buffer*>(ctx.lookup(op->src));
+SLINKY_NO_INLINE index_t eval_shadowed(const slice_dim* op, eval_context& ctx) {
+  raw_buffer* buffer = reinterpret_cast<raw_buffer*>(ctx.lookup(op->sym));
+  assert(buffer);
+
+  const std::size_t rank = buffer->rank;
+  const std::size_t d = static_cast<std::size_t>(op->dim);
+  if (d >= rank) {
+    // Slicing a broadcast dimension is a no-op.
+    return eval<call_stmt>(op->body, ctx);
+  }
+
+  void* old_base = buffer->base;
+  if (old_base) {
+    index_t at = eval(op->at, ctx);
+    const slinky::dim& dim_d = buffer->dims[d];
+    if (dim_d.contains(at)) {
+      buffer->base = offset_bytes_non_null(old_base, dim_d.flat_offset_bytes(at));
+    } else {
+      buffer->base = nullptr;
+    }
+  }
+
+  index_t result;
+  if (d == rank - 1) {
+    buffer->rank = rank - 1;
+    result = eval<call_stmt>(op->body, ctx);
+    buffer->rank = rank;
+  } else if (d == 0) {
+    ++buffer->dims;
+    buffer->rank = rank - 1;
+    result = eval<call_stmt>(op->body, ctx);
+    --buffer->dims;
+    buffer->rank = rank;
+  } else {
+    slinky::dim saved = buffer->dims[d];
+    const std::size_t tail = rank - 1 - d;
+    internal::copy_small_n(buffer->dims + d + 1, tail, buffer->dims + d);
+    buffer->rank = rank - 1;
+    result = eval<call_stmt>(op->body, ctx);
+    internal::copy_small_n_backward(buffer->dims + d, tail, buffer->dims + d + 1);
+    buffer->dims[d] = saved;
+    buffer->rank = rank;
+  }
+
+  buffer->base = old_base;
+  return result;
+}
+
+SLINKY_NO_STACK_PROTECTOR SLINKY_NO_INLINE index_t eval_unshadowed(const slice_dim* op, eval_context& ctx) {
+  const raw_buffer* src_buf = reinterpret_cast<const raw_buffer*>(ctx.lookup(op->src));
   assert(src_buf);
 
-  if (op->dim >= static_cast<int>(src_buf->rank)) {
+  const std::size_t rank = src_buf->rank;
+  const std::size_t d = static_cast<std::size_t>(op->dim);
+  if (d >= rank) {
     // Slicing a broadcast dimension is a no-op: base and dims are unchanged.
-    // TODO: Maybe we can just use the original buffer?
     raw_buffer sym_buf = *src_buf;
-    sym_buf.dims = SLINKY_ALLOCA(dim, src_buf->rank);
-    internal::copy_small_n(src_buf->dims, src_buf->rank, sym_buf.dims);
+    sym_buf.dims = SLINKY_ALLOCA(dim, rank);
+    internal::copy_small_n(src_buf->dims, rank, sym_buf.dims);
     return eval_with_value<call_stmt>(op->body, op->sym, reinterpret_cast<index_t>(&sym_buf), ctx);
   }
 
   raw_buffer sym_buf;
   sym_buf.base = nullptr;
   sym_buf.elem_size = src_buf->elem_size;
-  sym_buf.rank = src_buf->rank - 1;
-  sym_buf.dims = SLINKY_ALLOCA(dim, sym_buf.rank);
-
+  sym_buf.rank = rank - 1;
   if (src_buf->base) {
     index_t at = eval(op->at, ctx);
-    if (src_buf->dims[op->dim].contains(at)) {
-      sym_buf.base = offset_bytes_non_null(src_buf->base, src_buf->dims[op->dim].flat_offset_bytes(at));
+    const slinky::dim& dim_d = src_buf->dims[d];
+    if (dim_d.contains(at)) {
+      sym_buf.base = offset_bytes_non_null(src_buf->base, dim_d.flat_offset_bytes(at));
     }
   }
-  for (int d = 0; d < op->dim; ++d) {
-    sym_buf.dims[d] = src_buf->dims[d];
-  }
-  for (int d = op->dim; d < static_cast<int>(sym_buf.rank); ++d) {
-    sym_buf.dims[d] = src_buf->dims[d + 1];
-  }
+  sym_buf.dims = SLINKY_ALLOCA(dim, sym_buf.rank);
+  internal::copy_small_n(src_buf->dims, d, sym_buf.dims);
+  internal::copy_small_n(src_buf->dims + d + 1, sym_buf.rank - d, sym_buf.dims + d);
 
   return eval_with_value<call_stmt>(op->body, op->sym, reinterpret_cast<index_t>(&sym_buf), ctx);
 }
+
+template <typename T>
+SLINKY_INLINE index_t eval_maybe_shadowed(const T* op, eval_context& ctx) {
+  return op->sym == op->src ? eval_shadowed(op, ctx) : eval_unshadowed(op, ctx);
+}
+
+SLINKY_INLINE index_t eval(const crop_buffer* op, eval_context& ctx) { return eval_maybe_shadowed(op, ctx); }
+SLINKY_INLINE index_t eval(const crop_dim* op, eval_context& ctx) { return eval_maybe_shadowed(op, ctx); }
+SLINKY_INLINE index_t eval(const slice_dim* op, eval_context& ctx) { return eval_maybe_shadowed(op, ctx); }
 
 SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const transpose* op, eval_context& ctx) {
   const raw_buffer* src_buf = reinterpret_cast<const raw_buffer*>(ctx.lookup(op->src));
@@ -997,7 +1042,7 @@ SLINKY_NO_INLINE index_t eval_non_inlined(stmt_ref op, eval_context& ctx) {
   case stmt_node_type::clone_buffer: return eval_non_inlined(reinterpret_cast<const clone_buffer*>(op.get()), ctx);
   case stmt_node_type::crop_buffer: return eval(reinterpret_cast<const crop_buffer*>(op.get()), ctx);
   case stmt_node_type::slice_buffer: return eval_non_inlined(reinterpret_cast<const slice_buffer*>(op.get()), ctx);
-  case stmt_node_type::slice_dim: return eval_non_inlined(reinterpret_cast<const slice_dim*>(op.get()), ctx);
+  case stmt_node_type::slice_dim: return eval(reinterpret_cast<const slice_dim*>(op.get()), ctx);
   case stmt_node_type::transpose: return eval_non_inlined(reinterpret_cast<const transpose*>(op.get()), ctx);
   case stmt_node_type::async: return eval_non_inlined(reinterpret_cast<const async*>(op.get()), ctx);
   case stmt_node_type::check: return eval_non_inlined(reinterpret_cast<const check*>(op.get()), ctx);
