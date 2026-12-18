@@ -45,8 +45,10 @@ public import Slinky.Builder.InPlace
 public import Slinky.Builder.Emit
 public import Slinky.Builder.ViewLemmas
 public import Slinky.Builder.Soundness
+public import Slinky.Builder.Concurrency
 public import Slinky.Examples.Elementwise
 public import Slinky.Examples.StencilFold
 public import Slinky.Examples.CopyOps
 public import Slinky.Examples.Concurrent
 public import Slinky.Examples.BuildPipelineTests
+public import Slinky.Examples.ConcurrentBuildTests

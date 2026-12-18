@@ -189,7 +189,7 @@ private theorem alloc_step_exit {idOpt idOrig : AllocId} {hOpt₁ hOrig₁ : Hea
     phiExt_trans (heapMetaPreserved_length_le hM1A) (heapMetaPreserved_length_le hM2A) hExtA hB.2.1,
     heapMetaPreserved_freeIfAlive_of_ge (heapMetaPreserved_trans hM1A hB.2.2.1) hId1,
     heapMetaPreserved_freeIfAlive_of_ge (heapMetaPreserved_trans hM2A hB.2.2.2) hId2⟩
-private theorem envRel_makeBuffer_step (hE : EnvRel n₀ φ mask tracked stOpt.heap envOpt envOrig)
+theorem envRel_makeBuffer_step (hE : EnvRel n₀ φ mask tracked stOpt.heap envOpt envOrig)
     {sym : Var} {baseOpt? : Option RuntimeVal} {es : Int} {dims : List DimVal} {bufOpt bufOrig : BufferVal}
     (hBuildOpt : buildMakeBufferVal baseOpt? es dims = .ok bufOpt) (hBufRel : BufRel φ bufOpt bufOrig) (hBaseProps : BasePtrOk(n₀, mask, stOpt, baseOpt?)) :
     EnvRel n₀ φ mask (tracked.filter (· != sym)) stOpt.heap (envOpt.set sym (.buf bufOpt)) (envOrig.set sym (.buf bufOrig)) :=
@@ -343,33 +343,33 @@ section ViewSteps
 variable {n₀ : Nat} {φ : AllocId → Option AllocId} {mask : AllocId → Coord → Prop} {tracked : List Var}
   {hOpt : Heap} {envOpt envOrig : Env} {sym src : Var} {srcOpt srcOrig : BufferVal}
 
-private theorem envRel_clone_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_clone_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) :
     EnvRel n₀ φ mask (trackView(tracked, src, sym)) hOpt (envOpt.set sym (.buf srcOpt.clone)) (envOrig.set sym (.buf srcOrig.clone)) :=
   envRel_set_view_buf hE h1 h2 (bufRel_clone (lookupBuf_pair hE h1 h2).1) (fun _ h => h) id id
-private theorem envRel_cropBuffer_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_cropBuffer_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) (bs : List (Option Int × Option Int)) :
     EnvRel n₀ φ mask (trackView(tracked, src, sym)) hOpt (envOpt.set sym (.buf (srcOpt.cropBuffer bs))) (envOrig.set sym (.buf (srcOrig.cropBuffer bs))) :=
   envRel_set_view_buf hE h1 h2 (bufRel_cropBuffer (lookupBuf_pair hE h1 h2).1 bs)
     (backing_sub_of_or (backing_of_cropBuffer _ _)) (fun h => bufMaskOk_cropBuffer h bs) (fun h => bufCoordMapInRange_cropBuffer h bs)
-private theorem envRel_cropDim_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_cropDim_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) (dim : Nat) (iv : Interval) :
     EnvRel n₀ φ mask (trackView(tracked, src, sym)) hOpt (envOpt.set sym (.buf (srcOpt.cropDim dim iv.min iv.max))) (envOrig.set sym (.buf (srcOrig.cropDim dim iv.min iv.max))) :=
   envRel_set_view_buf hE h1 h2 (bufRel_cropDim (lookupBuf_pair hE h1 h2).1 dim iv.min iv.max)
     (backing_sub_of_or (backing_of_cropDim _ _ _ _)) (fun h => bufMaskOk_cropDim h dim iv.min iv.max) (fun h => bufCoordMapInRange_cropDim h dim iv.min iv.max)
-private theorem envRel_sliceBuffer_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_sliceBuffer_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) (vals : List (Option Int)) :
     EnvRel n₀ φ mask (trackView(tracked, src, sym)) hOpt (envOpt.set sym (.buf (srcOpt.sliceBuffer vals))) (envOrig.set sym (.buf (srcOrig.sliceBuffer vals))) :=
   let hLR := lookupBuf_pair hE h1 h2
   envRel_set_view_buf hE h1 h2 (bufRel_sliceBuffer hLR.1 vals)
     (backing_sub_of_or (backing_of_sliceBuffer _ _)) (fun h => bufMaskOk_sliceBuffer h hLR.2.2.1 vals) (fun h => bufCoordMapInRange_sliceBuffer h vals)
-private theorem envRel_sliceDim_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_sliceDim_step (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) (dim : Nat) (atVal : Int) :
     EnvRel n₀ φ mask (trackView(tracked, src, sym)) hOpt (envOpt.set sym (.buf (srcOpt.sliceDim dim atVal))) (envOrig.set sym (.buf (srcOrig.sliceDim dim atVal))) :=
   let hLR := lookupBuf_pair hE h1 h2
   envRel_set_view_buf hE h1 h2 (bufRel_sliceDim hLR.1 dim atVal)
     (backing_sub_of_or (backing_of_sliceDim _ _ _)) (fun h => bufMaskOk_sliceDim h hLR.2.2.1 dim atVal) (fun h => bufCoordMapInRange_sliceDim h dim atVal)
-private theorem envRel_transpose_step (hNotTr : varIn tracked src = false) (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
+theorem envRel_transpose_step (hNotTr : varIn tracked src = false) (hE : EnvRel n₀ φ mask tracked hOpt envOpt envOrig)
     (h1 : envOpt.lookupBuf src = some srcOpt) (h2 : envOrig.lookupBuf src = some srcOrig) (perm : List (Option Nat)) :
     EnvRel n₀ φ mask (tracked.filter (· != sym)) hOpt (envOpt.set sym (.buf (srcOpt.transpose perm))) (envOrig.set sym (.buf (srcOrig.transpose perm))) :=
   let hLR := lookupBuf_pair hE h1 h2
@@ -386,7 +386,7 @@ private theorem execCopy_sync {stOpt stOrig : RuntimeState} {fnEnv : PureExprEnv
       StateRel n₀ φ mask s1 s2 ∧ HeapMetaPreserved stOpt.heap s1.heap ∧ HeapMetaPreserved stOrig.heap s2.heap) := by
   except_sync execCopyStmt fnEnv td envOpt stOpt srcOpt srcX dstOpt dstX padOpt?, execCopyStmt fnEnv td envOrig stOrig srcOrig srcX dstOrig dstX padOrig? using
     execCopyStmt_rel (dstX := dstX) (padOpt? := padOpt?) (padOrig? := padOrig?) fnEnv td hP hSt hE hSrcB hSrcM hDstB (by cases padOpt? <;> cases padOrig? <;> exact hPad)
-private theorem buildMakeBuffer_sync {baseOpt? baseOrig? : Option RuntimeVal} (es : Int) (dims : List DimVal) (hBase : OptValRel φ baseOpt? baseOrig?) :
+theorem buildMakeBuffer_sync {baseOpt? baseOrig? : Option RuntimeVal} (es : Int) (dims : List DimVal) (hBase : OptValRel φ baseOpt? baseOrig?) :
     (∀ {b1}, buildMakeBufferVal baseOpt? es dims = .ok b1 → ∃ b2, buildMakeBufferVal baseOrig? es dims = .ok b2 ∧ BufRel φ b1 b2) ∧
     (∀ {b2}, buildMakeBufferVal baseOrig? es dims = .ok b2 → ∃ b1, buildMakeBufferVal baseOpt? es dims = .ok b1 ∧ BufRel φ b1 b2) := by
   except_sync buildMakeBufferVal baseOpt? es dims, buildMakeBufferVal baseOrig? es dims using

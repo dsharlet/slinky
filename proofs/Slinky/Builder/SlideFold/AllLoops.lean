@@ -4,18 +4,13 @@ All-loops and user fold-factor certification (slideAndFold_valid).
 
 module
 
-public import Slinky.Builder.SlideFold.LoopProofs
+public import Slinky.Builder.SlideFold.Concurrency
 
 @[expose] public section
 
 namespace Slinky.Builder
 
 /-! ### All-Loops & User Fold-Factor Certification (`slideAndFold_valid`) -/
-
-/-- Ancestor `origMinVar` list computed from a `ScopeFoldInfo` list at scope `k`. -/
-def omvsOf (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo) (k : LoopRef) : List (LoopRef × Var) :=
-  sfs.filterMap fun s =>
-    if ap.spec.loops.isAncestor s.ref k then s.origMinVar?.map (s.ref, ·) else none
 
 theorem okVarWithOMV_of_mem_sub {ap : AnalyzedPipeline} {r : LoopRef} {omvs₁ omvs₂ : List (LoopRef × Var)}
     (hSub : ∀ p, p ∈ omvs₁ → p ∈ omvs₂) {v : Var} :
@@ -45,12 +40,6 @@ theorem sfs_find?_of_refs {sfs : List ScopeFoldInfo}
     ⟨List.mem_of_getElem? hget, by rw [List.getElem?_eq_getElem hk, Option.some.injEq] at hget; exact hget ▸ hRefAt k hk⟩,
     fun r hr => List.find?_eq_none.mpr fun s hs => by obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hs; have := hRefAt k hk; simp_bool; dsimp [LoopRef] at *; omega⟩
 
-theorem mem_omvsOf_iff {ap : AnalyzedPipeline} {sfs : List ScopeFoldInfo} {k : LoopRef} {p : LoopRef × Var} :
-    p ∈ omvsOf ap sfs k ↔
-      ∃ s ∈ sfs, ap.spec.loops.isAncestor s.ref k = true ∧ s.origMinVar? = some p.2 ∧ p.1 = s.ref := by
-  simp only [omvsOf, List.mem_filterMap]; refine ⟨fun ⟨s, hs, h⟩ => ?_, fun ⟨s, hs, hA, ho, h1⟩ => ⟨s, hs, by rcases p with ⟨a, mv⟩; simp_all⟩⟩
-  split at h <;> simp_all; rcases h with ⟨mv, hmo, rfl⟩; exact ⟨s, hs, ‹_›, hmo, rfl⟩
-
 theorem isAlwaysIntVar_lt_next {spec : PipelineSpec} {ap : AnalyzedPipeline}
     (ha : AnalyzedValid spec ap) {r : LoopRef} {omvs : List (LoopRef × Var)} {nxt : Nat}
     (hNxtGe : ap.nextVarId ≤ nxt)
@@ -70,7 +59,8 @@ section AllLoopsHelpers
 private abbrev sfiOf (l : List ScopeFoldInfo) (k : LoopRef) := l.find? (fun s => s.ref == k)
 private abbrev rawOf (ap : AnalyzedPipeline) (l : List ScopeFoldInfo) (k : LoopRef) (v : Var) := if k == 0 then getBoxAssoc ap.rootBounds v else (sfiOf l k).bind (fun s => getBoxAssoc s.rawBounds v)
 private abbrev curOf (ap : AnalyzedPipeline) (l : List ScopeFoldInfo) (k : LoopRef) (v : Var) := if k == 0 then getBoxAssoc ap.rootBounds v else (sfiOf l k).bind (fun s => getBoxAssoc s.curBounds v)
-private abbrev fpOf (ap : AnalyzedPipeline) (l : List ScopeFoldInfo) (bfs : List BufferFoldInfo) (nxt : Nat) : FoldedPipeline := ⟨ap, l, bfs, nxt⟩
+private abbrev fpOf (ap : AnalyzedPipeline) (l : List ScopeFoldInfo) (bfs : List BufferFoldInfo) (nxt : Nat) : FoldedPipeline :=
+  { base := ap, scopeFolds := l, scopeConcs := [], bufFolds := bfs, nextVarId := nxt }
 private theorem boxSafe_mono {P Q : Var → Prop} (hPQ : ∀ v, P v → Q v) {box : BoxExpr} (h : BoxSafe P box) : BoxSafe Q box := fun iv hiv => intervalSafe_mono hPQ (h iv hiv)
 
 variable {ap : AnalyzedPipeline} {l : List ScopeFoldInfo} {bfs : List BufferFoldInfo} {nxt : Nat}
@@ -88,8 +78,9 @@ private theorem okVarWithOMV_iff_foldScope (hwf : ap.spec.loops.TreeWellFormed)
    Or.imp id fun ⟨a, s, mv, _, hA, hF, hmo, hE⟩ => let hrEq : s.ref = a := beq_iff_eq.mp (List.find?_some (p := fun x : ScopeFoldInfo => x.ref == a) hF)
      ⟨a, mv, mem_omvsOf_iff.mpr ⟨s, List.mem_of_find?_eq_some hF, (LoopNest.isAncestor_iff_Ancestor hwf hr).mpr (hrEq.symm ▸ hA), hmo, hrEq.symm⟩, hA, hE⟩⟩
 
-private theorem foldIntEnv_imp_withOMV (hRefs : ∀ k < l.length, ∃ sfi, l[k]? = some sfi ∧ sfi.ref = k + 1)
-    {r : LoopRef} {env : Env} (hEnv : FoldIntEnv (fpOf ap l bfs nxt) r env) : IntEnvWithOMV ap r (omvsOf ap l r) env :=
+private theorem foldIntEnv_imp_withOMV {fp : FoldedPipeline}
+    (hRefs : ∀ k < fp.scopeFolds.length, ∃ sfi, fp.scopeFolds[k]? = some sfi ∧ sfi.ref = k + 1)
+    {r : LoopRef} {env : Env} (hEnv : FoldIntEnv fp r env) : IntEnvWithOMV fp.base r (omvsOf fp.base fp.scopeFolds r) env :=
   ⟨hEnv.1, hEnv.2.1, hEnv.2.2.1, fun _ mv hM hA => let ⟨s, hs, _, hmo, hE⟩ := mem_omvsOf_iff.mp hM; let ⟨h1, _, hF⟩ := find_of_mem_refs hRefs hs; hEnv.2.2.2 s.ref s mv h1 (hE ▸ hA) hF hmo⟩
 
 private theorem prevBufFoldsInv_congr {maxRef : LoopRef} {sfi₁ sfi₂ : LoopRef → Option ScopeFoldInfo}
@@ -394,7 +385,11 @@ section UserFoldHelpers
 variable {ap : AnalyzedPipeline} {sfs : List ScopeFoldInfo} {bfs1 : List BufferFoldInfo}
 
 private def UserBufsInv (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo) (bfs1 bfs : List BufferFoldInfo) : Prop :=
-  bfs.map (·.sym) = ap.spec.buffers.map (·.sym) ∧ (∀ v, (findBufFoldList? bfs v).bind (·.slideInfo?) = (findBufFoldList? bfs1 v).bind (·.slideInfo?)) ∧
+  bfs.map (·.sym) = ap.spec.buffers.map (·.sym) ∧
+  (∀ v, (findBufFoldList? bfs v).bind (·.slideInfo?) = (findBufFoldList? bfs1 v).bind (·.slideInfo?)) ∧
+  (∀ (v : Var) (bf : BufferFoldInfo) (d : Nat) (fi : DimFoldInfo), findBufFoldList? bfs v = some bf → bf.foldFactors[d]? = some (some fi) →
+    (∃ bf1 fi1, findBufFoldList? bfs1 v = some bf1 ∧ bf1.foldFactors[d]? = some (some fi1) ∧
+      fi1.loopRef = fi.loopRef ∧ fi1.factor ≤ fi.factor) ∨ fi.loopRef = ap.resolved.storeAt v) ∧
   ∀ b ∈ ap.spec.buffers, ∃ bf, findBufFoldList? bfs b.sym = some bf ∧ bf.sym = b.sym ∧ bf.foldFactors.length = b.dims.length ∧
     ((b.sym ∈ ap.spec.inputs ∨ b.sym ∈ ap.spec.outputs ∨ b.constant.isSome = true) → (∀ (d : Nat) (fi : DimFoldInfo), bf.foldFactors[d]? = some (some fi) → False) ∧ bf.slideInfo? = none) ∧
     ((ap.spec.findProducer? b.sym).isNone = true → bf.slideInfo? = none) ∧
@@ -404,11 +399,21 @@ private def UserBufsInv (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo) (bfs1
 private theorem userBufsInv_setDimFold (ha : AnalyzedValid ap.spec ap) {bfs : List BufferFoldInfo} (hInv : UserBufsInv ap sfs bfs1 bfs)
     {bN : BufferExpr} (hbN : bN ∈ ap.spec.buffers) (hNotIn : bN.sym ∉ ap.spec.inputs) (hNotOut : bN.sym ∉ ap.spec.outputs) (hNotConst : bN.constant.isNone = true)
     {bfN : BufferFoldInfo} (hFindN : findBufFoldList? bfs bN.sym = some bfN) {d : Nat} (hdLt : d < bN.dims.length) {newFi : DimFoldInfo}
+    (hWidenNew : (∃ bf1 fi1, findBufFoldList? bfs1 bN.sym = some bf1 ∧ bf1.foldFactors[d]? = some (some fi1) ∧
+        fi1.loopRef = newFi.loopRef ∧ fi1.factor ≤ newFi.factor) ∨ newFi.loopRef = ap.resolved.storeAt bN.sym)
     (hDF : DimFoldValidAt ap (rawOf ap sfs) (omvsOf ap sfs) bN d newFi) (hAncSi : ∀ si, bfN.slideInfo? = some si → ap.spec.loops.Ancestor newFi.loopRef si.loopRef) :
     UserBufsInv ap sfs bfs1 (setDimFoldList bfs bN.sym d newFi) := by
-  obtain ⟨hMap, hSl, hBufs⟩ := hInv; have hnd := hMap ▸ ha.resolved_valid.buf_syms_nodup
+  obtain ⟨hMap, hSl, hWid, hBufs⟩ := hInv; have hnd := hMap ▸ ha.resolved_valid.buf_syms_nodup
   obtain ⟨bf', hF', hSymN, hLenN, _, hNoProdN, hFoldsN, hSlideN⟩ := hBufs bN hbN; rw [hFindN, Option.some.injEq] at hF'; subst bf'
-  refine ⟨(setDimFoldList_map_sym ..).trans hMap, fun v => if hv : v = bN.sym then by subst hv; rw [setDimFoldList_find_self hnd hFindN, ← hSl bN.sym, hFindN]; rfl else by rw [setDimFoldList_find_ne hnd hv, hSl v], fun b hb => ?_⟩
+  refine ⟨(setDimFoldList_map_sym ..).trans hMap,
+    fun v => if hv : v = bN.sym then by subst hv; rw [setDimFoldList_find_self hnd hFindN, ← hSl bN.sym, hFindN]; rfl else by rw [setDimFoldList_find_ne hnd hv, hSl v],
+    fun v bf d' fi hF hG => if hv : v = bN.sym then by
+        subst hv; rw [setDimFoldList_find_self hnd hFindN, Option.some.injEq] at hF; subst bf
+        by_cases hd : d' = d
+        · subst hd; rw [List.getElem?_set_self (by omega), Option.some.injEq, Option.some.injEq] at hG; subst fi; exact hWidenNew
+        · rw [List.getElem?_set_ne (Ne.symm hd)] at hG; exact hWid bN.sym bfN d' fi hFindN hG
+      else by rw [setDimFoldList_find_ne hnd hv] at hF; exact hWid v bf d' fi hF hG,
+    fun b hb => ?_⟩
   by_cases hbEq : b.sym = bN.sym
   · obtain rfl : b = bN := Option.some.inj (((findBuffer?_eq_some_iff ha.resolved_valid.buf_syms_nodup).mpr ⟨hb, hbEq⟩).symm.trans ((findBuffer?_eq_some_iff ha.resolved_valid.buf_syms_nodup).mpr ⟨hbN, rfl⟩))
     exact ⟨_, setDimFoldList_find_self hnd hFindN d newFi, hSymN, by simp [hLenN],
@@ -461,6 +466,9 @@ theorem applyUserFoldFactors_props {spec : PipelineSpec} {ap : AnalyzedPipeline}
       if k == 0 then getBoxAssoc ap.rootBounds v else (sfiAt k).bind (fun s => getBoxAssoc s.rawBounds v)
     bfs2.map (·.sym) = spec.buffers.map (·.sym) ∧
     (∀ v, (findBufFoldList? bfs2 v).bind (·.slideInfo?) = (findBufFoldList? bfs1 v).bind (·.slideInfo?)) ∧
+    (∀ (v : Var) (bf : BufferFoldInfo) (d : Nat) (fi : DimFoldInfo), findBufFoldList? bfs2 v = some bf → bf.foldFactors[d]? = some (some fi) →
+      (∃ bf1 fi1, findBufFoldList? bfs1 v = some bf1 ∧ bf1.foldFactors[d]? = some (some fi1) ∧
+        fi1.loopRef = fi.loopRef ∧ fi1.factor ≤ fi.factor) ∨ fi.loopRef = ap.resolved.storeAt v) ∧
     ∀ b ∈ spec.buffers, ∃ bf, findBufFoldList? bfs2 b.sym = some bf ∧
       bf.sym = b.sym ∧
       bf.foldFactors.length = b.dims.length ∧
@@ -474,8 +482,9 @@ theorem applyUserFoldFactors_props {spec : PipelineSpec} {ap : AnalyzedPipeline}
         1 ≤ si.loopRef ∧ si.loopRef < spec.loops.size ∧
         SlideValidAt ap sfiAt (omvsOf ap sfs) b si) := by
   have hspec := ha.spec_eq; have hv := ha.resolved_valid; subst hspec
-  have hInit : UserBufsInv ap sfs bfs1 bfs1 := ⟨hPrev1.1, fun _ => rfl, fun b hb => let ⟨bf, hF, hS, hL, hE, hNP, hFolds, hSl⟩ := hPrev1.2 b hb
-    ⟨bf, hF, hS, hL, hE, hNP, fun d fi h => let ⟨_, _, hD, hA⟩ := hFolds d fi h; ⟨hD, hA⟩, fun si h => let ⟨h1, h2, hSV⟩ := hSl si h; ⟨h1, by unfold LoopNest.size at *; dsimp [LoopRef] at *; omega, hSV⟩⟩⟩
+  have hInit : UserBufsInv ap sfs bfs1 bfs1 := ⟨hPrev1.1, fun _ => rfl, fun _ bf _ fi hF hG => Or.inl ⟨bf, fi, hF, hG, rfl, le_rfl⟩,
+    fun b hb => let ⟨bf, hF, hS, hL, hE, hNP, hFolds, hSl⟩ := hPrev1.2 b hb
+      ⟨bf, hF, hS, hL, hE, hNP, fun d fi h => let ⟨_, _, hD, hA⟩ := hFolds d fi h; ⟨hD, hA⟩, fun si h => let ⟨h1, h2, hSV⟩ := hSl si h; ⟨h1, by unfold LoopNest.size at *; dsimp [LoopRef] at *; omega, hSV⟩⟩⟩
   unfold applyUserFoldFactors at hRun
   refine foldlM_except_inv (P := fun _ => UserBufsInv ap sfs bfs1) ap.nodes bfs1 bfs2 hInit ?_ hRun
   intro doneN n remN bfsA bfsB hSplitN hPA hStepN
@@ -503,7 +512,7 @@ theorem applyUserFoldFactors_props {spec : PipelineSpec} {ap : AnalyzedPipeline}
     | none => simp only [hUF, Except.ok.injEq] at hStD; exact hStD ▸ hP1
     | some k =>
       have hkPos : k > 0 := by unfold userConstFoldFactor? at hUF; split at hUF <;> [simp at hUF; (split at hUF <;> [(split at hUF <;> [(simp only [Option.some.injEq] at hUF; subst k; assumption); simp at hUF]); simp at hUF])]
-      obtain ⟨bfN, hFindN, _, _, _, _, hFoldsN, hSlideN⟩ := hP1.2.2 bN hbNMem
+      obtain ⟨bfN, hFindN, _, _, _, _, hFoldsN, hSlideN⟩ := hP1.2.2.2 bN hbNMem
       simp only [hUF, hbNSym ▸ hFindN, Option.bind_some] at hStD
       cases hCurFi : (bfN.foldFactors[d]?).bind id with
       | some fi =>
@@ -511,7 +520,10 @@ theorem applyUserFoldFactors_props {spec : PipelineSpec} {ap : AnalyzedPipeline}
         · simp only [hLe, ↓reduceIte, Except.ok.injEq] at hStD; subst bfs2'
           have hGetFi : bfN.foldFactors[d]? = some (some fi) := by cases h0 : bfN.foldFactors[d]? with | none => simp [h0] at hCurFi | some x => cases x with | none => simp [h0] at hCurFi | some fi' => simp only [h0, Option.bind_some, id_eq, Option.some.injEq] at hCurFi; exact hCurFi ▸ rfl
           obtain ⟨⟨_, q2, q3, q4, q5, q6⟩, hAncSi⟩ := hFoldsN d fi hGetFi; rw [← hbNSym]
-          exact userBufsInv_setDimFold ha hP1 hbNMem hNotIn hNotOut hNotConst hFindN hdLt ⟨hkPos, q2, q3, q4, q5, fun rB hR f e eR hI hS hE lo hi hG => le_trans (q6 rB hR f e eR hI hS hE lo hi hG) hLe⟩ hAncSi
+          have hWidNew : (∃ bf1 fi1, findBufFoldList? bfs1 bN.sym = some bf1 ∧ bf1.foldFactors[d]? = some (some fi1) ∧
+              fi1.loopRef = fi.loopRef ∧ fi1.factor ≤ k) ∨ fi.loopRef = ap.resolved.storeAt bN.sym :=
+            (hP1.2.2.1 bN.sym bfN d fi hFindN hGetFi).imp (fun ⟨bf1, fi1, hF1, hG1, hR1, hFac1⟩ => ⟨bf1, fi1, hF1, hG1, hR1, le_trans hFac1 hLe⟩) id
+          exact userBufsInv_setDimFold ha hP1 hbNMem hNotIn hNotOut hNotConst hFindN hdLt hWidNew ⟨hkPos, q2, q3, q4, q5, fun rB hR f e eR hI hS hE lo hi hG => le_trans (q6 rB hR f e eR hI hS hE lo hi hG) hLe⟩ hAncSi
         · simp [hLe] at hStD
       | none =>
         simp only [hCurFi, hAllocEqRaw] at hStD; cases hGetD : rawBN[d]? with | none => simp [hGetD] at hStD | some allocD =>
@@ -520,7 +532,7 @@ theorem applyUserFoldFactors_props {spec : PipelineSpec} {ap : AnalyzedPipeline}
           cases hExtUB : constExtentUpperBound ⟨nxt1⟩ (.const 1) allocD with | none => simp [hExtUB] at hStD | some ext =>
           simp only [hExtUB] at hStD; by_cases hExtLe : ext ≤ k
           · simp only [hExtLe, ↓reduceIte, Except.ok.injEq] at hStD; subst bfs2'; rw [← hbNSym]
-            exact userBufsInv_setDimFold ha hP1 hbNMem hNotIn hNotOut hNotConst hFindN hdLt
+            exact userBufsInv_setDimFold ha hP1 hbNMem hNotIn hNotOut hNotConst hFindN hdLt (Or.inr hnv.storeAt_eq)
               (userStaticDimFold ha hNxtGe hOmvRng hbNMem hStoreLt hnv.storeAt_eq hRawBN hGetD hTAI.1 hTAI.2 hkPos hExtLe hExtUB)
               (fun si hSi => let ⟨h1, _, hSV⟩ := hSlideN si hSi; hnv.storeAt_eq ▸ LoopNest.Ancestor.trans hSV.2.2.1 (.step (Nat.ne_of_gt h1) (.refl _)))
           · simp [hExtLe] at hStD
@@ -531,7 +543,9 @@ theorem slideAndFold_valid {spec : PipelineSpec} {ap : AnalyzedPipeline} {fp : F
     (ha : AnalyzedValid spec ap) (hRun : slideAndFold ap = .ok fp) :
     FoldedValid spec fp := by
   have hspec := ha.spec_eq; have hv := ha.resolved_valid; subst hspec
-  unfold slideAndFold at hRun; peel_monad at hRun; obtain ⟨⟨sfs, bfs1, nxt1⟩, hAll, bfs2, hUser, rfl⟩ := hRun
+  unfold slideAndFold at hRun; peel_monad at hRun; obtain ⟨⟨sfs, bfs1, nxt1⟩, hAll, bfs3, hUser, rfl⟩ := hRun
+  set scRes := scheduleConcurrency ap sfs bfs1 nxt1
+  set scs := scRes.1; set bfs2 := scRes.2.1; set nxt2 := scRes.2.2
   set initBufFolds : List BufferFoldInfo := ap.nodes.map fun n => ⟨n.sym, List.replicate n.expr.dims.length none, none⟩
   have hInitMap : initBufFolds.map (·.sym) = ap.spec.buffers.map (·.sym) := by simp only [initBufFolds, List.map_map]; exact ha.nodes_map
   have hInitBufs : PrevBufFoldsInv ap 0 (fun _ => none) (fun _ _ => none) (fun _ => []) initBufFolds := ⟨hInitMap, fun b hb => by
@@ -540,20 +554,68 @@ theorem slideAndFold_valid {spec : PipelineSpec} {ap : AnalyzedPipeline} {fp : F
       (list_find?_eq_some_of_nodup_key (key := fun bf : BufferFoldInfo => bf.sym) (hInitMap ▸ hv.buf_syms_nodup)).mpr ⟨List.mem_map.mpr ⟨n, List.mem_of_find?_eq_some hnFind, rfl⟩, hnSym⟩
     exact ⟨_, hF, hnSym, by simp [hnv.expr_eq], fun _ => ⟨fun _ _ h => by simp [List.getElem?_replicate] at h, rfl⟩, fun _ => rfl, fun _ _ h => by simp [List.getElem?_replicate] at h, fun _ h => by simp at h⟩⟩
   have hInv := slideAndFoldAllLoops_inv ha le_rfl hInitBufs hAll
-  obtain ⟨hMap2, hSl2Eq, hBufs2⟩ := applyUserFoldFactors_props ha hInv.nxt_ge hInv.len hInv.refs hInv.omv_rng hInv.prevBufs
+  have hNotSlidAll : ∀ r, 1 ≤ r → r < ap.spec.loops.size → ∀ sfi, sfs.find? (fun s => s.ref == r) = some sfi →
+      ∀ b ∈ ap.spec.buffers, ∀ rawB curB,
+        getBoxAssoc sfi.rawBounds b.sym = some rawB → getBoxAssoc sfi.curBounds b.sym = some curB →
+        ∀ bf, findBufFoldList? bfs1 b.sym = some bf →
+        (∀ si, bf.slideInfo? = some si → ¬ ap.spec.loops.Ancestor si.loopRef r) → curB = rawB := fun r hr1 hrLt sfi hSfi b hb rB cB hR hC bf hF hNo => by
+    obtain ⟨sa, _, hSa, _, _⟩ := ha.scopes_complete r hr1 hrLt
+    have hParLt := LoopNest.parentOf_lt hv.tree_wf (Nat.ne_of_gt hr1) hrLt
+    obtain ⟨pR, pC, hpR, hpC, _⟩ := hInv.bounds (ap.spec.loops.parentOf r) (by dsimp [LoopRef] at *; omega) b hb
+    have hRel := hInv.boundsRel r hr1 (by omega) sa sfi hSa hSfi b hb pR pC rB cB hpR hpC
+      (by simp [rawOf, sfiOf, beq_false_of_ne (Nat.ne_of_gt hr1), hSfi, hR])
+      (by simp [curOf, sfiOf, beq_false_of_ne (Nat.ne_of_gt hr1), hSfi, hC])
+    exact hRel.not_slid_eq fun si hSl => by
+      dsimp only [FoldedPipeline.slideInfoOf, FoldedPipeline.findBufFold?, fpOf] at hSl
+      unfold findBufFoldList? at hF; rw [hF, Option.bind_some] at hSl; exact hNo si hSl
+  obtain ⟨hNxt2Ge, hScsLen, hScsRefs, hSemNd, hSemRng, hPrev2, hSl2Eq1, hScsComp⟩ :=
+    scheduleConcurrency_props ha hInv.len hInv.refs hInv.omv_nodup hInv.omv_rng hNotSlidAll hInv.prevBufs rfl
+  obtain ⟨hMap3, hSl3Eq2, hWid3, hBufs3⟩ := applyUserFoldFactors_props ha (le_trans hInv.nxt_ge hNxt2Ge) hInv.len hInv.refs
+    (fun s hs mv hmv => ⟨(hInv.omv_rng s hs mv hmv).1, Nat.lt_of_lt_of_le (hInv.omv_rng s hs mv hmv).2 hNxt2Ge⟩) hPrev2
     (fun r _ b hb => let ⟨rB, _, hR, _, hRL, _⟩ := hInv.bounds r (by omega) b hb; ⟨rB, hR, hRL⟩) hUser
-  let fp' : FoldedPipeline := fpOf ap sfs bfs2 nxt1
+  let fp' : FoldedPipeline := { base := ap, scopeFolds := sfs, scopeConcs := scs, bufFolds := bfs3, nextVarId := nxt2 }
   have hEnvConv : ∀ r env, FoldIntEnv fp' r env → IntEnvWithOMV ap r (omvsOf ap sfs r) env := fun _ _ => foldIntEnv_imp_withOMV hInv.refs
+  have hSl3Eq1 : ∀ v, (findBufFoldList? bfs3 v).bind (·.slideInfo?) = (findBufFoldList? bfs1 v).bind (·.slideInfo?) :=
+    fun v => (hSl3Eq2 v).trans (hSl2Eq1 v)
+  have hDimAt_iff : ∀ v d fi, fp'.dimFoldAt v d = some fi ↔ ∃ bf, findBufFoldList? bfs3 v = some bf ∧ bf.foldFactors[d]? = some (some fi) := fun v d fi => by
+    unfold FoldedPipeline.dimFoldAt FoldedPipeline.findBufFold? findBufFoldList?; dsimp only [fp']
+    constructor
+    · intro h; cases hF : bfs3.find? (fun bf => bf.sym == v) with | none => simp [hF] at h | some bf =>
+      rw [hF, Option.bind_some] at h; cases hG : bf.foldFactors[d]? with | none => simp [hG] at h | some opt =>
+      cases opt with | none => simp [hG] at h | some fi' => simp only [hG, Option.bind_some, id_eq, Option.some.injEq] at h; subst h; exact ⟨bf, rfl, hG⟩
+    · rintro ⟨bf, hF, hG⟩; simp [hF, hG]
+  change FoldedValid ap.spec fp'
   exact {
-    base_valid := ha, nextVarId_ge := hInv.nxt_ge, scopeFolds_len := hInv.len, scopeFolds_refs := hInv.refs, origMinVars_nodup := hInv.omv_nodup, origMinVars_range := hInv.omv_rng
+    base_valid := ha, nextVarId_ge := le_trans hInv.nxt_ge hNxt2Ge, scopeFolds_len := hInv.len, scopeFolds_refs := hInv.refs, origMinVars_nodup := hInv.omv_nodup
+    origMinVars_range := fun s hs mv hmv => ⟨(hInv.omv_rng s hs mv hmv).1, Nat.lt_of_lt_of_le (hInv.omv_rng s hs mv hmv).2 hNxt2Ge⟩
     scopeFolds_complete := fun r hr1 hrLt => let ⟨sfi, sa, h1, h2, ⟨a, b, c, d, e, f, g, h⟩⟩ := hInv.scopeFolds r hr1 (by omega); ⟨sfi, sa, h1, h2, ⟨a, b, c, d, e, f, g, h⟩⟩
+    scopeConcs_len := hScsLen, scopeConcs_refs := hScsRefs
+    scopeConcs_complete := fun r hr1 hrLt => by
+      obtain ⟨sa, sfi, sci, hSa, hSfi, hSci, hScV2⟩ := hScsComp r hr1 hrLt
+      have hScV3 := hScV2.of_widen ha hr1 hrLt hSl3Eq2 hWid3
+      have hNe0 : (r == 0) = false := beq_false_of_ne (Nat.ne_of_gt hr1)
+      refine ⟨sa, sfi, sci, hSa, hSfi, hSci, ⟨hScV3.ref_eq, hScV3.effectiveMaxWorkers_safe, hScV3.effectiveMaxWorkers_eval, hScV3.mode_trichotomy,
+        fun hNS buf dim hCrop d fi hDF => let ⟨bf, hF, hG⟩ := (hDimAt_iff buf d fi).mp hDF; hScV3.crops_noFold hNS buf dim hCrop bf d fi hF hG,
+        fun hNS n hn d fi hDF => let ⟨bf, hF, hG⟩ := (hDimAt_iff n.sym d fi).mp hDF; hScV3.cropNodes_noDescFold hNS n hn bf d fi hF hG,
+        fun hNS n hn => (hScV3.cropNodes_disjoint hNS n hn).imp (fun ⟨hS, bf, si, hF, hSl, hR⟩ => ⟨hS, si, by simp [FoldedPipeline.slideInfoOf, FoldedPipeline.findBufFold?, fp', show bfs3.find? (fun bf => bf.sym == n.sym) = some bf from hF, hSl], hR⟩)
+          (fun ⟨rawB, d, rawD, hRaw, hD, hDisj⟩ => ⟨rawB, d, rawD, by simp [FoldedPipeline.rawBoundsAt, FoldedPipeline.findScopeFold?, fp', hNe0, hSfi, hRaw], hD,
+            fun fnEnv parEnv stepVal lbLo lbHi hPar => hDisj fnEnv parEnv stepVal lbLo lbHi (hEnvConv _ _ hPar)⟩),
+        fun hS n hn d fi hDF hRef rawB curB hRaw hCur fnEnv parEnv stepVal lbLo lbHi hPar =>
+          let ⟨bf, hF, hG⟩ := (hDimAt_iff n.sym d fi).mp hDF
+          hScV3.folded_ring_sep hS n hn bf d fi hF hG hRef rawB curB
+            (by simpa [FoldedPipeline.rawBoundsAt, FoldedPipeline.findScopeFold?, fp', hNe0, hSfi] using hRaw)
+            (by simpa [FoldedPipeline.curBoundsAt, FoldedPipeline.findScopeFold?, fp', hNe0, hSfi] using hCur)
+            fnEnv parEnv stepVal lbLo lbHi (hEnvConv _ _ hPar)⟩⟩
+    semVars_nodup := hSemNd
+    semVars_range := fun sc hsc v hvM => ⟨le_trans hInv.nxt_ge (hSemRng sc hsc v hvM).1, (hSemRng sc hsc v hvM).2⟩
+    semVars_disjoint_origMinVars := fun sc hsc v hvM sfi hsfi mv hmv => Nat.lt_of_lt_of_le (hInv.omv_rng sfi hsfi mv hmv).2 (hSemRng sc hsc v hvM).1
     bounds_complete := fun r _ => hInv.bounds r (by omega)
     bounds_rel_parent := fun r hr1 _ sa sfi hSa hSfi b hb pR pC rB cB hpR hpC hrB hcB =>
       let hR := hInv.boundsRel r hr1 (by omega) sa sfi hSa hSfi b hb pR pC rB cB hpR hpC hrB hcB
       ⟨hR.raw_covers_parent, hR.cur_covers_raw, hR.cur_covers_parent, hR.tiled_eq, hR.untiled_outside_eq, hR.untiled_unconsumed, hR.untiled_consumer_input, hR.untiled_consumer_pad,
-       fun hNoSl => hR.not_slid_eq fun si hSl => hNoSl si ((hSl2Eq b.sym).trans hSl), fun hni si hSl => hR.slid_strict_desc_iff hni si ((hSl2Eq b.sym).symm.trans hSl)⟩
-    bufFolds_map := hMap2
-    bufFolds_valid := fun b hb => let ⟨bf, hF, hS, hL, hE, hNP, hFolds, hSl⟩ := hBufs2 b hb
+       fun hNoSl => hR.not_slid_eq fun si hSl => hNoSl si ((hSl3Eq1 b.sym).trans hSl), fun hni si hSl => hR.slid_strict_desc_iff hni si ((hSl3Eq1 b.sym).symm.trans hSl)⟩
+    bufFolds_map := hMap3
+    bufFolds_valid := fun b hb => let ⟨bf, hF, hS, hL, hE, hNP, hFolds, hSl⟩ := hBufs3 b hb
       ⟨bf, hF, ⟨hS, hL, fun h => (hE h).1, fun h => (hE h).2, hNP,
         fun d fi hFi => let ⟨⟨q1, q2, q3, q4, q5, q6⟩, hAncSi⟩ := hFolds d fi hFi
           ⟨q1, q2, q3, q4, fun h => (q5 h).1, fun h => (q5 h).2.1, fun h => (q5 h).2.2.1, fun h => (q5 h).2.2.2, hAncSi, fun rB hR f e eR hI => q6 rB hR f e eR (hEnvConv _ _ hI)⟩,

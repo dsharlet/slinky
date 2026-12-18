@@ -702,8 +702,9 @@ theorem slideAndFold_mono_reqBox {spec : PipelineSpec} {ap : AnalyzedPipeline} {
       ∃ lo hi : Int, evalPureInterval fnEnv parEnv sfi.loopBounds = .ok (some lo, some hi)) := by
   have hspec := ha.spec_eq; have hv := ha.resolved_valid; subst hspec
   have hf := slideAndFold_valid ha hRun
-  have hUnpack := hRun; unfold slideAndFold at hUnpack; peel_monad at hUnpack; rcases hUnpack with ⟨⟨sfs, bfsFin, nxtFin⟩, hAll, bfs2, _, rfl⟩
-  set fp : FoldedPipeline := { base := ap, scopeFolds := sfs, bufFolds := bfs2, nextVarId := nxtFin }
+  have hUnpack := hRun; unfold slideAndFold at hUnpack; peel_monad at hUnpack; rcases hUnpack with ⟨⟨sfs, bfsFin, nxtFin⟩, hAll, bfs3, _, rfl⟩
+  set scRes := scheduleConcurrency ap sfs bfsFin nxtFin
+  set fp : FoldedPipeline := { base := ap, scopeFolds := sfs, scopeConcs := scRes.1, bufFolds := bfs3, nextVarId := scRes.2.2 }
   have hSfsLen := hf.scopeFolds_len; have hSfsRefs := hf.scopeFolds_refs; have hSfsFind := sfs_find?_of_refs hSfsRefs
   let MonoUpTo (targetR : LoopRef) (curEnv : Env) (bound : Nat) : Prop :=
     (∀ k ≤ bound, ap.spec.loops.Ancestor k targetR → ∀ b ∈ ap.spec.buffers, b.constant.isNone = true →

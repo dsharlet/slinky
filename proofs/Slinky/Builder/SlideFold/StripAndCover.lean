@@ -567,7 +567,7 @@ def SlideValidAt (ap : AnalyzedPipeline)
           evalPureInterval fnEnv (envAt (x - stepVal)) rawD = .ok (some pLo, some pHi) →
           evalPureInterval fnEnv (envAt x) rawD = .ok (some rLo, some rHi) →
           evalPureInterval fnEnv (envAt x) curD = .ok (some sLo, some rHi) →
-          sLo ≤ max rLo (pHi + 1))
+          sLo = max rLo (pHi + 1))
 
 /-- Intermediate sliding certificate for a buffer slid in the active loop `sa.ref` while
     `curShift` and `origMinVar?` may still grow from later outputs in the same loop. -/
@@ -670,7 +670,7 @@ theorem slidePending_to_valid_clauses {spec : PipelineSpec} {ap : AnalyzedPipeli
             evalPureInterval fnEnv (envAt (x - stepVal)) rawD = .ok (some pLo, some pHi) →
             evalPureInterval fnEnv (envAt x) rawD = .ok (some rLo, some rHi) →
             evalPureInterval fnEnv (envAt x) curD = .ok (some sLo, some rHi) →
-            sLo ≤ max rLo (pHi + 1)) := by
+            sLo = max rLo (pHi + 1)) := by
   have hspec := ha.spec_eq; have hv := ha.resolved_valid; subst hspec; intro finalLB rawB curB hRaw hCur
   obtain ⟨hOther, rawLo, rawHi, curLo, hGetR, hGetC, hLoT, hHiT, hStT, hStAI, hLoAI, hHiAI, hMonoLo, hMonoHi, hKind⟩ := hPend.2.2.2.2 rawB curB hRaw hCur
   refine ⟨hOther, ⟨some rawLo, some rawHi⟩, ⟨some curLo, some rawHi⟩, hGetR, hGetC, fun fnEnv parEnv stepVal lbLo lbHi hParEnv hEvStep _ hEvLB => ?_⟩
@@ -695,7 +695,7 @@ theorem slidePending_to_valid_clauses {spec : PipelineSpec} {ap : AnalyzedPipeli
   suffices ∃ f : Int → Int → Int → Int,
       (∀ x rLo pHi, evalPureInt fnEnv (envAt x) rawLo = .ok rLo → evalPureInt fnEnv (envAt (x - stepVal)) rawHi = .ok pHi → evalPureInt fnEnv (envAt x) curLo = .ok (f x rLo pHi)) ∧
       (∀ x rLo pHi, rLo ≤ f x rLo pHi) ∧ (∀ rLo pHi, evalPureInt fnEnv (envAt lbLo) rawLo = .ok rLo → evalPureInt fnEnv (envAt (lbLo - stepVal)) rawHi = .ok pHi → f lbLo rLo pHi ≤ rLo) ∧
-      (∀ x rLo pHi, lbLo < x → f x rLo pHi ≤ max rLo (pHi + 1)) by
+      (∀ x rLo pHi, lbLo < x → f x rLo pHi = max rLo (pHi + 1)) by
     obtain ⟨f, hEvF, hGe, hBase, hStep⟩ := this
     exact ⟨fun x => let ⟨rLo, rHi, h1, h2⟩ := hEvalRaw x; let ⟨_, pHi, _, hP⟩ := hEvalRaw (x - stepVal)
         ⟨rLo, rHi, f x rLo pHi, evalPureInterval_some_iff.mpr ⟨h1, h2⟩, evalPureInterval_some_iff.mpr ⟨hEvF x rLo pHi h1 hP, h2⟩, hGe x rLo pHi⟩,
@@ -717,7 +717,7 @@ theorem slidePending_to_valid_clauses {spec : PipelineSpec} {ap : AnalyzedPipeli
       · simp only [finalLB, hPos, ↓reduceIte] at hEvLB; have hEvM := ((evalPureInterval_iff ..).mp hEvLB).1; rw [hOrigMin] at hEvM; exact ⟨lbLo, hEvM, by omega⟩
     have hEvOrigBase : evalPureInt fnEnv baseEnv origMin = .ok origLMinVal := by
       rw [evalPureInt_slideBaseEnv_eq ha origMinVar? (fun mv hm => ⟨(hMvFresh mv hm).1, hAncLtNext mv hm⟩) (hOrigSafe.1 origMin hOrigMin).2.2]; exact hEvOrigPar
-    refine ⟨fun _ rLo pHi => max rLo (pHi + 1), hEvalNewMin, fun _ _ _ => le_max_left _ _, fun rLo pHi hRlo hP => ?_, fun _ _ _ _ => le_rfl⟩
+    refine ⟨fun _ rLo pHi => max rLo (pHi + 1), hEvalNewMin, fun _ _ _ => le_max_left _ _, fun rLo pHi hRlo hP => ?_, fun _ _ _ _ => rfl⟩
     have := hWSSound fnEnv baseEnv origLMinVal lbLo pHi rLo (by simp [isTotalArithInterval, hLoT, hHiT]) hOrigNoLv hEvOrigBase hLbLe
       (fun _ he => by simp at he; subst he; exact hBndOf rawLo hLoT hLoAI) (fun _ he => by simp at he; subst he; exact hBndOf rawHi hHiT hHiAI)
       (fun _ he => by simp at he; subst he; exact hP) (fun _ he => by simp at he; subst he; exact hRlo); dsimp only; omega

@@ -6,6 +6,7 @@ module
 
 public import Slinky.Builder.Alias
 public import Slinky.Builder.InPlace
+public import Slinky.Builder.Concurrency.Closure
 public import Slinky.Builder.Soundness.MakeLoop
 
 @[expose] public section
@@ -206,7 +207,7 @@ theorem evalStmtValid_wrapChecks {opEnv : OpEnv} {spec : PipelineSpec} {rtEnv : 
     obtain ⟨_, hCs, hN⟩ := evalStmt_mkBlock_ok_snoc_iff.mp hNop; cases hN
     rw [← hEmp]; exact wrapChecks_valid hChks hCs hBody
 
-private theorem wrapChecks_sound {rtEnv : RuntimeOpEnv} {env : Env} {cs : List Stmt} {body : Stmt} {st st' : RuntimeState}
+theorem wrapChecks_sound {rtEnv : RuntimeOpEnv} {env : Env} {cs : List Stmt} {body : Stmt} {st st' : RuntimeState}
     (hPure : ∀ s ∈ cs, ∃ c, s = .check c ∧ isPureExpr c = true)
     (hEval : EvalStmt rtEnv env st (if cs.isEmpty then body else Stmt.mkBlock (cs ++ [body])) (.ok st')) :
     (∀ e, Stmt.check e ∈ cs → ∃ v, evalExpr rtEnv.exprFns (fun _ => true) env st e = .ok (v, st) ∧ v.isTruthy = true) ∧
@@ -423,7 +424,7 @@ theorem defineReplacements_complete {spec : PipelineSpec} {ap : AnalyzedPipeline
   obtain ⟨_, hSan, hRootAg⟩ := sanEnvSound_of_eval ha (refinesSound_of_refines hRef) hEvLets
   exact ⟨sanEnv, hSan, hRootAg, fun hBody => (evalStmt_letOpt_iff (isConst := false) hEvLets).2 hBody⟩
 
-private theorem evalHoistedScalars_sound_aux {spec : PipelineSpec} {ap : AnalyzedPipeline}
+theorem evalHoistedScalars_sound_aux {spec : PipelineSpec} {ap : AnalyzedPipeline}
     (ha : AnalyzedValid spec ap) {fnEnv : PureExprEnv} {td : TaskId → Bool} {sanEnv : Env} :
     ∀ (ps : List (Var × Expr)) {env env' : Env} {st st' : RuntimeState},
       (∀ p ∈ ps, p ∈ ap.hoistedScalars) → (ps.map Prod.fst).Nodup →
@@ -931,25 +932,25 @@ theorem rootPost_to_outputsMatchFunctional (ctx : SimCtx) {env0 : Env} {done' : 
 
 /-! ### Shared Root Environment Setup for `emitRawPipeline` -/
 
-private def rawS6 (spec : PipelineSpec) (s5 : Stmt) : Stmt :=
+def rawS6 (spec : PipelineSpec) (s5 : Stmt) : Stmt :=
   if spec.options.noChecks then s5 else
     let cs := (spec.inputs.flatMap fun v => checkBufferConstraintStmts spec v false) ++ (spec.outputs.flatMap fun v => checkBufferConstraintStmts spec v true)
     if cs.isEmpty then s5 else Stmt.mkBlock (cs ++ [s5])
 
-private def rawS8 (spec : PipelineSpec) (s7 : Stmt) : Stmt :=
+def rawS8 (spec : PipelineSpec) (s7 : Stmt) : Stmt :=
   if spec.options.noChecks then s7 else
     let bChecks := (spec.inputs ++ spec.outputs).flatMap (checkBufferStmts spec)
     if bChecks.isEmpty then s7 else Stmt.mkBlock (bChecks ++ [s7])
 
-private def rawS2 (spec : PipelineSpec) (al : AliasedPipeline) : Stmt :=
+def rawS2 (spec : PipelineSpec) (al : AliasedPipeline) : Stmt :=
   addInputChecks al.ap (emitExtCopyCoverChecks al.ap (emitAliasCropChecks al (emitExtOutAliasClones al (makeLoop al (spec.loops.size + 1) 0))))
 
-private theorem emitRawPipeline_body_eq {spec : PipelineSpec} {al : AliasedPipeline} (hSpec : al.ap.spec = spec) :
+theorem emitRawPipeline_body_eq {spec : PipelineSpec} {al : AliasedPipeline} (hSpec : al.ap.spec = spec) :
     (emitRawPipeline al).body = rawS8 spec (defineSpecLets spec (rawS6 spec
       (al.ap.sanitizer.defineReplacements (defineHoistedScalars al.ap (defineConstants al.ap (rawS2 spec al)))))) := by
   unfold emitRawPipeline rawS8 rawS6 rawS2; dsimp only; rw [hSpec]
 
-private structure RootEnvBundle (spec : PipelineSpec) (al : AliasedPipeline) (opEnv : OpEnv) (rtEnv : RuntimeOpEnv)
+structure RootEnvBundle (spec : PipelineSpec) (al : AliasedPipeline) (opEnv : OpEnv) (rtEnv : RuntimeOpEnv)
     (inBufs outBufs : List BufferVal) (st₀ : RuntimeState) (sanEnv env4 env3 env0 : Env) : Prop where
   ag0_3 : ∀ v, OkVarAtScope spec al.ap.resolved al.ap.sanitizer 0 v → env3 v = sanEnv v
   extIn3 : ∀ (i : Nat) (v : Var) (ib : BufferVal), spec.inputs[i]? = some v → inBufs[i]? = some ib → env3.lookupBuf v = some ib
@@ -965,7 +966,7 @@ private structure RootEnvBundle (spec : PipelineSpec) (al : AliasedPipeline) (op
   iffS0' : ∀ out, EvalStmt rtEnv env3 st₀ (emitExtOutAliasClones al (makeLoop al (spec.loops.size + 1) 0)) out ↔ EvalStmt rtEnv env0 st₀ (makeLoop al (spec.loops.size + 1) 0) out
   liftS0' : ∀ {out}, EvalStmtValid opEnv spec rtEnv env0 st₀ (makeLoop al (spec.loops.size + 1) 0) out → EvalStmtValid opEnv spec rtEnv env3 st₀ (emitExtOutAliasClones al (makeLoop al (spec.loops.size + 1) 0)) out
 
-private theorem buildRootEnvBundle {spec : PipelineSpec} {al : AliasedPipeline} (hal : AliasedValid spec al)
+theorem buildRootEnvBundle {spec : PipelineSpec} {al : AliasedPipeline} (hal : AliasedValid spec al)
     {opEnv : OpEnv} (rtEnv : RuntimeOpEnv) {argVals : List Int} {inBufs outBufs : List BufferVal}
     {rootEnv sanEnv env4 : Env} (st₀ : RuntimeState)
     (hInLen : inBufs.length = spec.inputs.length) (hOutLen : outBufs.length = spec.outputs.length)
@@ -1009,7 +1010,7 @@ private theorem buildRootEnvBundle {spec : PipelineSpec} {al : AliasedPipeline} 
     fun b hb cb hcb => by simpa [Env.lookupBuf, hEnv0Pres b.sym (hBufLt0 b hb)] using hConst3 b hb cb hcb,
     hClones0, hIffS3, hLiftS3, hIffS0', hLiftS0'⟩
 
-private theorem list_mapM_except_of_forall {α β ε : Type} {f : α → Except ε β} :
+theorem list_mapM_except_of_forall {α β ε : Type} {f : α → Except ε β} :
     ∀ (xs : List α), (∀ x ∈ xs, ∃ y, f x = .ok y) → ∃ ys, xs.mapM f = .ok ys
   | [], _ => ⟨[], rfl⟩
   | x :: rest, h => let ⟨y, hy⟩ := h x List.mem_cons_self
@@ -1144,7 +1145,7 @@ theorem emitRawPipeline_complete {spec : PipelineSpec} {sched : ResolvedSchedule
 
 /-! ### Main Top-Level Theorems (`buildPipeline_sound` & `buildPipeline_complete`) -/
 
-private theorem transfer_post_of_initHeapEq {opEnv : OpEnv} {spec : PipelineSpec}
+theorem transfer_post_of_initHeapEq {opEnv : OpEnv} {spec : PipelineSpec}
     {argVals : List Int} {inBufs outBufs : List BufferVal} {h₀ h₁ h₂ : Heap}
     (hOutLive : ∀ ob ∈ outBufs, ∀ id, ob.backing = .alloc id → h₀.isLive id = true)
     (hEq : ∀ id : AllocId, id.id < h₀.allocs.length → h₁.get? id = h₂.get? id)
@@ -1164,26 +1165,40 @@ private theorem transfer_post_of_initHeapEq {opEnv : OpEnv} {spec : PipelineSpec
     fun ob id a hob hbk hg0 => let ⟨a', hg2, rest⟩ := hFrame.2 ob id a hob hbk hg0
       ⟨a', (hEq id (List.getElem?_eq_some_iff.mp hg0).1).trans hg2, rest⟩⟩
 
-/-- **Main Soundness Theorem (`buildPipeline_sound`)**: every succeeding sequential execution
-    matches `EvalFuncGraph` and satisfies `HeapFrame`. -/
-theorem buildPipeline_sound : BuildPipelineSound buildPipeline := by
-  intro spec pipe _hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ st₁ hExt hEvalPipe
+/-- Soundness under `RefinesSound` (usable with `rtEnvSpec opEnv` in concurrent soundness). -/
+theorem buildPipeline_sound_of_refinesSound {spec : PipelineSpec} {pipe : Pipeline}
+    (hBuild : buildPipeline spec = .ok pipe)
+    {opEnv : OpEnv} {rtEnv : RuntimeOpEnv} (hRef : RefinesSound rtEnv opEnv spec)
+    {argVals : List Int} {inBufs outBufs : List BufferVal} {st₀ st₁ : RuntimeState}
+    (hExt : ExternalInputsValid opEnv spec argVals inBufs outBufs st₀.heap)
+    (hEvalPipe : EvalPipeline rtEnv pipe argVals inBufs outBufs st₀ (.ok st₁)) :
+    OutputsMatchFunctional opEnv spec argVals inBufs outBufs st₀.heap st₁.heap ∧
+    HeapFrame outBufs st₀.heap st₁.heap := by
   obtain ⟨_, _, _, al, _, _, _, _, _, _, _, hal, rfl⟩ := buildPipeline_ok_inv hBuild
   obtain ⟨hInitOk, hCoordRange⟩ := setupPipelineEnv_initOk hal hExt
   set rawBody := (emitRawPipeline al).body
   set s1 := if spec.options.noAliasBuffers then rawBody else aliasInPlace rawBody
   set nextId := max (al.nextVarId + 3 + spec.outputs.length) (stmtMaxVarId s1 + 1)
-  have hEvS2 : EvalStmt rtEnv (setupPipelineEnv (emitRawPipeline al) argVals inBufs outBufs) st₀ (implementCopies s1 nextId) (.ok st₁) := hEvalPipe.2.2.2
+  set preWrapPipe : Pipeline := { emitRawPipeline al with body := implementCopies s1 nextId }
+  have hEvalPre : EvalPipeline rtEnv preWrapPipe argVals inBufs outBufs st₀ (.ok st₁) :=
+    wrapPipelineClosures_evalPipeline_iff.mp hEvalPipe
+  have hEvS2 : EvalStmt rtEnv (setupPipelineEnv (emitRawPipeline al) argVals inBufs outBufs) st₀ (implementCopies s1 nextId) (.ok st₁) := hEvalPre.2.2.2
   have hEvS1 := implementCopies_sound hCoordRange (by omega) hEvS2
   by_cases hNoAlias : spec.options.noAliasBuffers = true
-  · exact emitRawPipeline_sound hal (refinesSound_of_refines hRef) hExt (by simpa [s1, hNoAlias] using hEvS1)
+  · exact emitRawPipeline_sound hal hRef hExt (by simpa [s1, hNoAlias] using hEvS1)
   · simp only [s1, hNoAlias, Bool.false_eq_true, ↓reduceIte] at hEvS1
     cases hPureSeq : stmtIsPureSeq rawBody with
-    | false => unfold aliasInPlace at hEvS1; simp only [hPureSeq, Bool.false_eq_true, ↓reduceIte] at hEvS1; exact emitRawPipeline_sound hal (refinesSound_of_refines hRef) hExt hEvS1
+    | false => unfold aliasInPlace at hEvS1; simp only [hPureSeq, Bool.false_eq_true, ↓reduceIte] at hEvS1; exact emitRawPipeline_sound hal hRef hExt hEvS1
     | true =>
-      obtain ⟨_, hEvOrig, hInitHeapEq, _, _, _⟩ := aliasInPlace_sound_to_spec (refinesSound_of_refines hRef) hPureSeq (emitRawPipeline_allCallsInSpec hal) hInitOk hEvS1
-      obtain ⟨hMatch, hFrame⟩ := emitRawPipeline_sound hal (rtEnvSpec_refinesSound (refinesSound_of_refines hRef)) hExt hEvOrig
+      obtain ⟨_, hEvOrig, hInitHeapEq, _, _, _⟩ := aliasInPlace_sound_to_spec hRef hPureSeq (emitRawPipeline_allCallsInSpec hal) hInitOk hEvS1
+      obtain ⟨hMatch, hFrame⟩ := emitRawPipeline_sound hal (rtEnvSpec_refinesSound hRef) hExt hEvOrig
       exact transfer_post_of_initHeapEq hExt.2.2.2.2.1 hInitHeapEq hMatch hFrame
+
+/-- **Main Soundness Theorem (`buildPipeline_sound`)**: every succeeding sequential execution
+    matches `EvalFuncGraph` and satisfies `HeapFrame`. -/
+theorem buildPipeline_sound : BuildPipelineSound buildPipeline :=
+  fun _ _ _ hBuild _ _ hRef _ _ _ _ _ hExt hEvalPipe =>
+    buildPipeline_sound_of_refinesSound hBuild (refinesSound_of_refines hRef) hExt hEvalPipe
 
 /-- **Main Completeness Theorem (`buildPipeline_complete`)**: under `ExternalInputsValid` and
     `FunctionalInputsSufficient`, the compiled pipeline evaluates to `.ok st₁` matching `EvalFuncGraph`. -/
@@ -1204,9 +1219,12 @@ theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
       | true => obtain ⟨stOpt, hEvOptValid, _, _, _, _⟩ := aliasInPlace_complete hRef hPureSeq hInitOk hEvRawValid; exact ⟨stOpt, hEvOptValid.toEvalStmt⟩
   have hEvS2 := implementCopies_complete hCoordRange (startVarId := nextId) (by omega) hEvS1
   have hSpecAl : al.ap.spec = spec := hal.folded_valid.base_valid.spec_eq
+  set preWrapPipe : Pipeline := { emitRawPipeline al with body := implementCopies s1 nextId }
+  have hEvalPre : EvalPipeline rtEnv preWrapPipe argVals inBufs outBufs st₀ (.ok st₁) :=
+    ⟨by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.1], by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.2.1],
+     by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.2.2.1], hEvS2⟩
   have hEvalPipe : EvalPipeline rtEnv (optimizePipeline spec (al.nextVarId + 3 + spec.outputs.length) (emitRawPipeline al)) argVals inBufs outBufs st₀ (.ok st₁) :=
-    ⟨by simp [optimizePipeline, emitRawPipeline, hSpecAl, hExt.1], by simp [optimizePipeline, emitRawPipeline, hSpecAl, hExt.2.1],
-     by simp [optimizePipeline, emitRawPipeline, hSpecAl, hExt.2.2.1], hEvS2⟩
+    wrapPipelineClosures_evalPipeline_iff.mpr hEvalPre
   obtain ⟨hMatch, hFrame⟩ := buildPipeline_sound spec _ hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ st₁ hExt hEvalPipe
   exact ⟨st₁, hEvalPipe, hMatch, hFrame⟩
 

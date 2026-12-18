@@ -131,6 +131,7 @@ structure EnterLoopInv (ctx : SimCtx) (r : LoopRef) (iterVal stepVal : Int) (par
   hInvPar : SimInv ctx (ctx.spec.loops.parentOf r) parEnv parLive done st
   hLCPar : LiveComplete ctx (ctx.spec.loops.parentOf r) parLive
   hAgR : ∀ v, OkVarAtFoldScope ctx.fp r v → v ≠ ctx.ap.resolved.loopVar r → env v = parEnv v
+  hAgFoldFresh : ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → env v = parEnv v
   hLV : env (ctx.ap.resolved.loopVar r) = some (.int iterVal)
   hStep : ∀ sa, ctx.ap.findScope? r = some sa → evalPureInt ctx.opEnv.exprFns env sa.step = .ok stepVal ∧ 0 < stepVal
   hLB : ∀ sfi, ctx.fp.findScopeFold? r = some sfi →
@@ -299,7 +300,9 @@ theorem EnterLoopInv.init {ctx : SimCtx} {r : LoopRef} {parEnv : Env} {parLive :
     LoopNest.Ancestor.trans (LoopNest.Ancestor.step (Nat.ne_of_gt hr1) (LoopNest.Ancestor.refl _))
   have hAgPar : ∀ v, OkVarAtFoldScope ctx.fp (ctx.spec.loops.parentOf r) v → (parEnv.set sa.loopVar (.int i)) v = parEnv v :=
     fun v hvPar => Env.set_ne parEnv _ (hLvEq.symm ▸ loopVar_ne_of_okVarAtFoldScope_par ctx.hf hr1 hrLt hvPar)
-  refine ⟨hr1, hrLt, hInvPar, hLCPar, fun v _ hne => Env.set_ne parEnv _ (hLvEq.symm ▸ hne), by rw [← hLvEq]; exact env_set_same ..,
+  refine ⟨hr1, hrLt, hInvPar, hLCPar, fun v _ hne => Env.set_ne parEnv _ (hLvEq.symm ▸ hne),
+    fun v hGe _ => Env.set_ne parEnv _ (by have := hFr.2; have := ctx.ha.san_init; have := ctx.ha.san_wf.init_le; have := ctx.ha.san_next_le; dsimp only [SimCtx.ap] at *; rw [hLvEq]; var_omega),
+    by rw [← hLvEq]; exact env_set_same ..,
     fun sa'' hF'' => by rw [hFind, Option.some.injEq] at hF''; subst sa''; exact ⟨(evalPureInt_agreeOn_scope hSaV.step_safe
       fun v hv0 => hAgPar v (okVarAtFoldScope_mono ctx.ha.spec_eq (LoopNest.root_ancestor hv.tree_wf hParLt) ((okVarAtFoldScope_zero_iff ctx.hf).mpr hv0))).trans hStepPar, hStepPos⟩,
     fun sfi hSfi => let ⟨lbLo, lbHi, hEvLB, hBind⟩ := hLBPar sfi hSfi
@@ -412,6 +415,7 @@ private theorem EnterLoopInv.setBuf {b : BufferExpr} {newBuf : BufferVal}
     Option.some.inj (((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨hb', hEq⟩).symm.trans ((findBuffer?_eq_some_iff hv.buf_syms_nodup).mpr ⟨hb, rfl⟩))
   have hScopeLt : ∀ {v}, (if v ∈ cropped then r else ctx.spec.loops.parentOf r) < ctx.spec.loops.size := fun {v} => by split <;> [exact h.hrLt; exact hParLt]
   refine ⟨h.hr1, h.hrLt, h.hInvPar, h.hLCPar, fun v hvOk hne => (hAg1 r h.hrLt v hvOk).trans (h.hAgR v hvOk hne),
+    fun v hGe hLt => (Env.set_ne env _ (by have := (mem_buffers_sym_lt_nextVarId hv hb).2; have := ctx.ha.san_init; have := ctx.ha.san_wf.init_le; have := ctx.ha.san_next_le; dsimp only [SimCtx.ap] at *; var_omega)).trans (h.hAgFoldFresh v hGe hLt),
     (Env.set_ne env _ (by have := resolved_loopVars_fresh hv h.hr1 h.hrLt; have := (mem_buffers_sym_lt_nextVarId hv hb).1; var_omega)).trans h.hLV,
     fun sa'' hF'' => by
       obtain ⟨_, _, hSaV⟩ := ctx.ha.scopeValid_of_find h.hr1 h.hrLt hF''; obtain ⟨hS, hP⟩ := h.hStep sa'' hF''
@@ -744,7 +748,7 @@ theorem EnterLoopInv.skipExtReadOnlyStep {ctx : SimCtx} {r : LoopRef} {iterVal s
     EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st (n.sym :: cropped) := by
   simp only [loopCropNodes, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true'] at hn
   have hNotOut : n.sym ∉ ctx.spec.outputs := fun hout => by have := (findNode?_basic ctx.hf (mem_nodes_spec_buf ctx.ha hn.1).2.2).isOutput_eq; simp_all
-  refine ⟨h.hr1, h.hrLt, h.hInvPar, h.hLCPar, h.hAgR, h.hLV, h.hStep, h.hLB, h.hHoist, h.hExtIn, h.hConst,
+  refine ⟨h.hr1, h.hrLt, h.hInvPar, h.hLCPar, h.hAgR, h.hAgFoldFresh, h.hLV, h.hStep, h.hLB, h.hHoist, h.hExtIn, h.hConst,
     h.hExtOutClones, h.hLiveDom, h.hLiveSameBase,
     fun j v ob0 hj hob0 => let ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, hD⟩ := h.hExtOut j v ob0 hj hob0
       ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, fun hEx => by simpa [show v ≠ n.sym from fun hEq => hNotOut (hEq ▸ List.mem_of_getElem? hj)] using hD hEx⟩,
@@ -762,7 +766,7 @@ theorem EnterLoopInv.congr_cropped {ctx : SimCtx} {r : LoopRef} {iterVal stepVal
     {parLive live : LiveMap} {done : DonePred} {st : RuntimeState} {c₁ c₂ : List Var}
     (h : EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st c₁) (hIff : ∀ v, v ∈ c₂ ↔ v ∈ c₁) :
     EnterLoopInv ctx r iterVal stepVal parEnv env parLive live done st c₂ :=
-  ⟨h.hr1, h.hrLt, h.hInvPar, h.hLCPar, h.hAgR, h.hLV, h.hStep, h.hLB, h.hHoist, h.hExtIn, h.hConst,
+  ⟨h.hr1, h.hrLt, h.hInvPar, h.hLCPar, h.hAgR, h.hAgFoldFresh, h.hLV, h.hStep, h.hLB, h.hHoist, h.hExtIn, h.hConst,
     h.hExtOutClones, h.hLiveDom, h.hLiveSameBase,
     fun j v ob0 hj hob0 => let ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, hD⟩ := h.hExtOut j v ob0 hj hob0
       ⟨cOb, p1, p2, p3, p4, p5, p6, p7, p8, fun hEx => by simpa only [hIff v] using hD hEx⟩,

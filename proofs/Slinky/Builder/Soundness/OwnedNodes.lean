@@ -148,21 +148,126 @@ theorem CompleteCtx.evalPhysBounds_ok {ctx : SimCtx} (cctx : CompleteCtx ctx)
   obtain ⟨offVals, hOffSan⟩ := cctx.evalAliasOffsets_ok hEdge
   exact hEvalFn ctx.opEnv.exprFns env eOrig eChild offVals hEvOrig hEvChild ((mapM_evalPureInt_agreeOn_scope hInv.hAg0 ep.offsets_safe).trans hOffSan)
 
+/-! ### Buffer-Declaration Entry Path (`DeclPath`) -/
+
+/-- Big-step entry path stepping strictly through buffer-declaration wrappers
+    (`allocate`, `makeBuffer`, `cloneBuffer`, `cropBuffer`, `sliceBuffer`, `transpose`)
+    down to an inner statement `target` at `(envIn, stIn)`. -/
+inductive DeclPath (rtEnv : RuntimeOpEnv) (target : Stmt) (envIn : Env) (stIn : RuntimeState) :
+    Stmt → Env → RuntimeState → Prop where
+  | here : DeclPath rtEnv target envIn stIn target envIn stIn
+  | allocate {sym : Var} {storage : MemoryType} {esE : Expr} {dimExprs : List DimExpr} {body : Stmt}
+      {env : Env} {st st₁ st₂ : RuntimeState} {elemSize : Int} {rawDims : List DimVal}
+      {id : AllocId} {buf : BufferVal} {hAlloc : Heap} :
+      evalIntExpr rtEnv.exprFns (fun _ => true) env st esE = .ok (elemSize, st₁) →
+      evalDimExprs rtEnv.exprFns (fun _ => true) env st₁ dimExprs = .ok (rawDims, st₂) →
+      elemSize ≥ 0 →
+      (dropTrailingBroadcasts rawDims).all (fun d => d.allocExtent ≥ 0) = true →
+      st₂.heap.alloc (dropTrailingBroadcasts rawDims) elemSize storage = (id, buf, hAlloc) →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf buf)) { st₂ with heap := hAlloc } →
+      DeclPath rtEnv target envIn stIn (.allocate sym storage esE dimExprs body) env st
+  | makeBuffer {sym : Var} {baseE? esE? : Option Expr} {dimExprs : List DimExpr} {body : Stmt}
+      {env : Env} {st st₁ st₂ st₃ : RuntimeState} {elemSize : Int}
+      {baseVal? : Option RuntimeVal} {rawDims : List DimVal} {buf : BufferVal} :
+      evalOptIntExpr rtEnv.exprFns (fun _ => true) env st esE? 0 = .ok (elemSize, st₁) →
+      (match baseE? with
+        | none => baseVal? = none ∧ st₂ = st₁
+        | some be => ∃ bv, evalExpr rtEnv.exprFns (fun _ => true) env st₁ be = .ok (bv, st₂) ∧ baseVal? = some bv) →
+      evalDimExprs rtEnv.exprFns (fun _ => true) env st₂ dimExprs = .ok (rawDims, st₃) →
+      buildMakeBufferVal baseVal? elemSize rawDims = .ok buf →
+      buf.validate = true →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf buf)) st₃ →
+      DeclPath rtEnv target envIn stIn (.makeBuffer sym baseE? esE? dimExprs body) env st
+  | cloneBuffer {sym src : Var} {body : Stmt} {env : Env} {st : RuntimeState} {srcBuf : BufferVal} :
+      env.lookupBuf src = some srcBuf →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf srcBuf.clone)) st →
+      DeclPath rtEnv target envIn stIn (.cloneBuffer sym src body) env st
+  | cropBuffer {sym src : Var} {bounds : BoxExpr} {body : Stmt}
+      {env : Env} {st st₁ : RuntimeState} {srcBuf : BufferVal} {evalBounds : List (Option Int × Option Int)} :
+      env.lookupBuf src = some srcBuf →
+      evalOptIntervalList rtEnv.exprFns (fun _ => true) env st bounds = .ok (evalBounds, st₁) →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf (srcBuf.cropBuffer evalBounds))) st₁ →
+      DeclPath rtEnv target envIn stIn (.cropBuffer sym src bounds body) env st
+  | sliceBuffer {sym src : Var} {atCoords : List (Option Expr)} {body : Stmt}
+      {env : Env} {st st₁ : RuntimeState} {srcBuf : BufferVal} {vals : List (Option Int)} :
+      env.lookupBuf src = some srcBuf →
+      evalOptIntExprList rtEnv.exprFns (fun _ => true) env st atCoords = .ok (vals, st₁) →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf (srcBuf.sliceBuffer vals))) st₁ →
+      DeclPath rtEnv target envIn stIn (.sliceBuffer sym src atCoords body) env st
+  | transpose {sym src : Var} {dims : List (Option Nat)} {body : Stmt}
+      {env : Env} {st : RuntimeState} {srcBuf : BufferVal} :
+      env.lookupBuf src = some srcBuf →
+      DeclPath rtEnv target envIn stIn body (env.set sym (.buf (srcBuf.transpose dims))) st →
+      DeclPath rtEnv target envIn stIn (.transpose sym src dims body) env st
+
+theorem DeclPath.sizeOf_le {rtEnv : RuntimeOpEnv} {target : Stmt} {envIn : Env} {stIn : RuntimeState}
+    {s : Stmt} {env : Env} {st : RuntimeState} (h : DeclPath rtEnv target envIn stIn s env st) :
+    sizeOf target ≤ sizeOf s := by
+  induction h with
+  | here => exact Nat.le_refl _
+  | allocate _ _ _ _ _ _ ih | makeBuffer _ _ _ _ _ _ ih | cloneBuffer _ _ ih
+  | cropBuffer _ _ _ ih | sliceBuffer _ _ _ ih | transpose _ _ ih => simp; omega
+
+theorem DeclPath.here_inv {rtEnv : RuntimeOpEnv} {target : Stmt} {envIn env : Env} {stIn st : RuntimeState}
+    (h : DeclPath rtEnv target envIn stIn target env st) : envIn = env ∧ stIn = st := by
+  cases h with
+  | here => exact ⟨rfl, rfl⟩
+  | allocate _ _ _ _ _ hB | makeBuffer _ _ _ _ _ hB | cloneBuffer _ hB
+  | cropBuffer _ _ hB | sliceBuffer _ _ hB | transpose _ hB =>
+    have := hB.sizeOf_le; simp at this
+
 end
 
 /-! ### Private `OwnedSpec` Combinators & Unified CPS Infrastructure -/
 
-/-- Gated Hoare triple unifying `StmtSpec` (`S = True, C = True`), pure soundness (`C = False`), and pure completeness (`S = False`). -/
-private structure OwnedSpec (S C : Prop) (ctx : SimCtx) (env : Env) (st : RuntimeState) (stmt : Stmt) (Post : RuntimeState → Prop) : Prop where
+/-- Gated Hoare triple unifying `StmtSpec` (`S = True, C = True`), pure soundness (`C = False`),
+    pure completeness (`S = False`), and declaration-prefix entry (`E = True`). -/
+private structure OwnedSpec (S C E : Prop) (target : Stmt) (Q : Env → RuntimeState → Prop) (ctx : SimCtx)
+    (env : Env) (st : RuntimeState) (stmt : Stmt) (Post : RuntimeState → Prop) : Prop where
   sound : S → ∀ st', EvalStmt ctx.rtEnv env st stmt (.ok st') → Post st'
   complete : C → CompleteCtx ctx → ∃ st', EvalStmtValid ctx.opEnv ctx.spec ctx.rtEnv env st stmt (.ok st')
+  enter : E → ∀ {envIn stIn}, DeclPath ctx.rtEnv target envIn stIn stmt env st → Q envIn stIn
 
-private abbrev ScopeOwnedPost (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap) (done : DonePred) (st st' : RuntimeState) : Prop :=
-  ∃ done', SimInv ctx r env live done' st' ∧ ScopePostDone ctx r live env done done' ∧ st.heap.allocs.length ≤ st'.heap.allocs.length
+private abbrev ScopeOwnedPost (ctx : SimCtx) (r : LoopRef) (env : Env) (live : LiveMap) (done : DonePred)
+    (st : RuntimeState) (PostSems : Semaphores → Prop) (st' : RuntimeState) : Prop :=
+  ∃ done', SimInv ctx r env live done' st' ∧ ScopePostDone ctx r live env done done' ∧
+    st.heap.allocs.length ≤ st'.heap.allocs.length ∧ PostSems st'.sems
 private abbrev withUncroppedStmt (n : BufferNode) (inner : Stmt) : Stmt := match n.uncroppedSym with | some u => .cloneBuffer u n.sym inner | none => inner
 private abbrev withUncroppedEnv (n : BufferNode) (envBase : Env) (curBuf : BufferVal) : Env := match n.uncroppedSym with | some u => envBase.set u (.buf curBuf) | none => envBase
 private abbrev shiftedAtCoords (box : BoxExpr) (offs : List Expr) (inh : List Bool) : List (Option Expr) :=
   (box.zipIdx).map fun (iv, d) => if inh.getD d false then none else some (simpAddOff (iv.min.getD (.const 0)) (offs.getD d (.const 0)))
+private theorem sizeOf_le_withUncroppedStmt (n : BufferNode) (s : Stmt) : sizeOf s ≤ sizeOf (withUncroppedStmt n s) := by
+  unfold withUncroppedStmt
+  cases n.uncroppedSym with
+  | none => exact Nat.le_refl _
+  | some _ => simp only [Stmt.cloneBuffer.sizeOf_spec]; omega
+private theorem sizeOf_le_emitBufferDecl (al : AliasedPipeline) (n : BufferNode) (s : Stmt) :
+    sizeOf s ≤ sizeOf (emitBufferDecl al n s) := by
+  unfold emitBufferDecl; dsimp only
+  cases al.forest.parentOf? n.sym with
+  | none =>
+    cases al.forest.sharedSym? n.sym <;> cases n.uncroppedSym <;>
+      (simp only [Stmt.allocate.sizeOf_spec, Stmt.cropBuffer.sizeOf_spec, Stmt.cloneBuffer.sizeOf_spec]; omega)
+  | some p =>
+    rcases p with ⟨parent, tr⟩
+    cases hEk : tr.emitKind with
+    | cropOnly nc =>
+      cases nc <;> cases n.uncroppedSym <;>
+        (simp only [hEk, ↓reduceIte, Bool.false_eq_true, Stmt.cloneBuffer.sizeOf_spec, Stmt.cropBuffer.sizeOf_spec]; omega)
+    | sliceView _ =>
+      cases al.forest.viewTmpSym? n.sym <;> cases n.uncroppedSym <;>
+        (simp only [hEk, Stmt.sliceBuffer.sizeOf_spec, Stmt.cropBuffer.sizeOf_spec, Stmt.cloneBuffer.sizeOf_spec]; omega)
+    | transposeView _ nc => cases nc with
+      | true => cases n.uncroppedSym <;> (simp only [hEk, ↓reduceIte, Stmt.transpose.sizeOf_spec, Stmt.cloneBuffer.sizeOf_spec]; omega)
+      | false =>
+        cases al.forest.viewTmpSym? n.sym <;> cases n.uncroppedSym <;>
+          (simp only [hEk, Bool.false_eq_true, ↓reduceIte, Stmt.transpose.sizeOf_spec, Stmt.cropBuffer.sizeOf_spec, Stmt.cloneBuffer.sizeOf_spec]; omega)
+    | shiftedMakeBuffer _ _ =>
+      cases n.uncroppedSym <;> (simp only [hEk, Stmt.makeBuffer.sizeOf_spec, Stmt.cloneBuffer.sizeOf_spec]; omega)
+private theorem sizeOf_le_foldr_emitBufferDecl (al : AliasedPipeline) :
+    ∀ (ns : List BufferNode) (s : Stmt), sizeOf s ≤ sizeOf (ns.foldr (emitBufferDecl al) s)
+  | [], _ => Nat.le_refl _
+  | n :: rest, s => Nat.le_trans (sizeOf_le_foldr_emitBufferDecl al rest s) (sizeOf_le_emitBufferDecl al n _)
 private structure OwnedPre (ctx : SimCtx) (r : LoopRef) (stBaseLen : Nat) (nodes : List BufferNode)
     (env : Env) (live : LiveMap) (done : DonePred) (st : RuntimeState) : Prop where
   hSub : ∀ n ∈ nodes, n ∈ scopeOwnedNodes ctx.ap r
@@ -176,21 +281,26 @@ private structure OwnedPre (ctx : SimCtx) (r : LoopRef) (stBaseLen : Nat) (nodes
   hInv : SimInv ctx r env live done st
   hPre : ScopePreDone ctx r env done []
   hSlide : SlideCarryInv ctx r env done []
-private abbrev OwnedBodyHyp (S C : Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (nodes : List BufferNode)
-    (env : Env) (live : LiveMap) (done : DonePred) (st : RuntimeState) : Prop :=
+private abbrev OwnedBodyHyp (S C E : Prop) (Q : Env → RuntimeState → Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (nodes : List BufferNode)
+    (env : Env) (live : LiveMap) (done : DonePred) (st : RuntimeState) (PostSems : Semaphores → Prop) : Prop :=
   ∀ env_f live_f done_in st_in, SimInv ctx r env_f live_f done_in st_in → ScopePreDone ctx r env_f done_in [] → SlideCarryInv ctx r env_f done_in [] →
-    (∀ v, OkVarAtFoldScope ctx.fp r v → env_f v = env v) → (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) →
+    (∀ v, OkVarAtFoldScope ctx.fp r v → env_f v = env v) →
+    (∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → env_f v = env v) →
+    (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) →
     (∀ n ∈ nodes, (live_f n.sym).isSome = true) → (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) →
-    st.heap.allocs.length ≤ st_in.heap.allocs.length → OwnedSpec S C ctx env_f st_in body (ScopeOwnedPost ctx r env_f live_f done_in st_in)
-private abbrev OwnedRec (S C : Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (stBaseLen : Nat) (rest : List BufferNode) : Prop :=
-  ∀ {env1 live1 done1 st1}, OwnedPre ctx r stBaseLen rest env1 live1 done1 st1 → OwnedBodyHyp S C ctx r body rest env1 live1 done1 st1 →
-    OwnedSpec S C ctx env1 st1 (rest.foldr (emitBufferDecl ctx.al) body) (ScopeOwnedPost ctx r env1 live1 done1 st1)
-private abbrev AliasFinish (S C : Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (n : BufferNode) (rest : List BufferNode)
-    (env : Env) (live : LiveMap) (done : DonePred) (st : RuntimeState) : Prop :=
+    st.heap.allocs.length ≤ st_in.heap.allocs.length → st_in.sems = st.sems →
+    OwnedSpec S C E body Q ctx env_f st_in body (ScopeOwnedPost ctx r env_f live_f done_in st_in PostSems)
+private abbrev OwnedRec (S C E : Prop) (Q : Env → RuntimeState → Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (stBaseLen : Nat) (rest : List BufferNode)
+    (PostSems : Semaphores → Prop) : Prop :=
+  ∀ {env1 live1 done1 st1}, OwnedPre ctx r stBaseLen rest env1 live1 done1 st1 → OwnedBodyHyp S C E Q ctx r body rest env1 live1 done1 st1 PostSems →
+    OwnedSpec S C E body Q ctx env1 st1 (rest.foldr (emitBufferDecl ctx.al) body) (ScopeOwnedPost ctx r env1 live1 done1 st1 PostSems)
+private abbrev AliasFinish (S C E : Prop) (Q : Env → RuntimeState → Prop) (ctx : SimCtx) (r : LoopRef) (body : Stmt) (n : BufferNode) (rest : List BufferNode)
+    (env : Env) (live : LiveMap) (done : DonePred) (st : RuntimeState) (PostSems : Semaphores → Prop) : Prop :=
   ∀ {viewBuf : BufferVal} {envBase : Env} {info : LiveBufInfo}, envBase.lookupBuf n.sym = some viewBuf →
     SimInv ctx r (withUncroppedEnv n envBase viewBuf) (fun v => if v == n.sym then some info else live v) (fun v c => if v = n.sym then False else done v c) st →
     (∀ v, OkVarAtFoldScope ctx.fp r v → withUncroppedEnv n envBase viewBuf v = env v) →
-    OwnedSpec S C ctx envBase st (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st)
+    (∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → withUncroppedEnv n envBase viewBuf v = env v) →
+    OwnedSpec S C E body Q ctx envBase st (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st PostSems)
 private structure OwnedHead (ctx : SimCtx) (r : LoopRef) (n : BufferNode) where
   hnMem : n ∈ ctx.ap.nodes
   hInt : IsInternalBuf ctx.spec n.expr
@@ -207,38 +317,42 @@ private structure OwnedHead (ctx : SimCtx) (r : LoopRef) (n : BufferNode) where
 
 section OwnedCombinators
 
-variable {S C : Prop} {ctx : SimCtx} {r : LoopRef} {env : Env} {st : RuntimeState} {body : Stmt} {Post : RuntimeState → Prop}
+variable {S C E : Prop} {target : Stmt} {Q : Env → RuntimeState → Prop} {ctx : SimCtx} {r : LoopRef} {env : Env} {st : RuntimeState} {body : Stmt} {Post : RuntimeState → Prop}
 
-private theorem OwnedSpec.conseq {stmt : Stmt} {P Q : RuntimeState → Prop} (h : OwnedSpec S C ctx env st stmt P) (hImp : ∀ st', P st' → Q st') :
-    OwnedSpec S C ctx env st stmt Q := ⟨fun hS st' hEv => hImp st' (h.sound hS st' hEv), h.complete⟩
-private theorem OwnedSpec.cloneBuffer {dst src : Var} {srcBuf : BufferVal} (hLk : env.lookupBuf src = some srcBuf)
-    (hBody : OwnedSpec S C ctx (env.set dst (.buf srcBuf)) st body Post) : OwnedSpec S C ctx env st (.cloneBuffer dst src body) Post :=
+private theorem OwnedSpec.conseq {stmt : Stmt} {P QPost : RuntimeState → Prop} (h : OwnedSpec S C E target Q ctx env st stmt P) (hImp : ∀ st', P st' → QPost st') :
+    OwnedSpec S C E target Q ctx env st stmt QPost := ⟨fun hS st' hEv => hImp st' (h.sound hS st' hEv), h.complete, h.enter⟩
+private theorem OwnedSpec.cloneBuffer {dst src : Var} {srcBuf : BufferVal} (hLe : sizeOf target ≤ sizeOf body) (hLk : env.lookupBuf src = some srcBuf)
+    (hBody : OwnedSpec S C E target Q ctx (env.set dst (.buf srcBuf)) st body Post) : OwnedSpec S C E target Q ctx env st (.cloneBuffer dst src body) Post :=
   ⟨fun hS st' hEv => by cases hEv with | cloneBuffer hLk' hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; rw [BufferVal.clone_eq] at hB; exact hBody.sound hS st' hB,
-   fun hC cctx => let ⟨st', hv⟩ := hBody.complete hC cctx; ⟨st', EvalStmtValid.cloneBuffer hLk (by rwa [BufferVal.clone_eq])⟩⟩
-private theorem OwnedSpec.withUncropped {n : BufferNode} {curBuf : BufferVal} (hLk : env.lookupBuf n.sym = some curBuf)
-    (hBody : OwnedSpec S C ctx (withUncroppedEnv n env curBuf) st body Post) : OwnedSpec S C ctx env st (withUncroppedStmt n body) Post := by
+   fun hC cctx => let ⟨st', hv⟩ := hBody.complete hC cctx; ⟨st', EvalStmtValid.cloneBuffer hLk (by rwa [BufferVal.clone_eq])⟩,
+   fun hE {_ _} hP => by cases hP with | here => simp at hLe | cloneBuffer hLk' hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; rw [BufferVal.clone_eq] at hB; exact hBody.enter hE hB⟩
+private theorem OwnedSpec.withUncropped {n : BufferNode} {curBuf : BufferVal} (hLe : sizeOf target ≤ sizeOf body) (hLk : env.lookupBuf n.sym = some curBuf)
+    (hBody : OwnedSpec S C E target Q ctx (withUncroppedEnv n env curBuf) st body Post) : OwnedSpec S C E target Q ctx env st (withUncroppedStmt n body) Post := by
   cases hu : n.uncroppedSym with
   | none => simpa [withUncroppedStmt, withUncroppedEnv, hu] using hBody
-  | some _ => unfold withUncroppedStmt; simp only [hu]; exact OwnedSpec.cloneBuffer hLk (by simpa [withUncroppedEnv, hu] using hBody)
-private theorem OwnedSpec.cropBuffer {dst src : Var} {srcBuf : BufferVal} {box : BoxExpr} (hLk : env.lookupBuf src = some srcBuf)
+  | some _ => unfold withUncroppedStmt; simp only [hu]; exact OwnedSpec.cloneBuffer hLe hLk (by simpa [withUncroppedEnv, hu] using hBody)
+private theorem OwnedSpec.cropBuffer {dst src : Var} {srcBuf : BufferVal} {box : BoxExpr} (hLe : sizeOf target ≤ sizeOf body) (hLk : env.lookupBuf src = some srcBuf)
     (hSafe : BoxSafe (OkVarAtFoldScope ctx.fp r) box)
-    (hBody : ∀ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox → OwnedSpec S C ctx (env.set dst (.buf (srcBuf.cropBuffer eBox))) st body Post)
-    (hComp : C → CompleteCtx ctx → ∃ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox) : OwnedSpec S C ctx env st (.cropBuffer dst src box body) Post :=
+    (hBody : ∀ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox → OwnedSpec S C E target Q ctx (env.set dst (.buf (srcBuf.cropBuffer eBox))) st body Post)
+    (hComp : C → CompleteCtx ctx → ∃ eBox, evalPureBox ctx.opEnv.exprFns env box = .ok eBox) : OwnedSpec S C E target Q ctx env st (.cropBuffer dst src box body) Post :=
   ⟨fun hS st' hEv => by cases hEv with | cropBuffer hLk' hEvB hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; obtain ⟨hP, rfl⟩ := (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hSafe)).mp hEvB; exact (hBody _ (ctx.hRef.exprFns_eq ▸ hP)).sound hS st' hB,
    fun hC cctx => let ⟨eBox, hP⟩ := hComp hC cctx; let ⟨st', hv⟩ := (hBody eBox hP).complete hC cctx
-     ⟨st', EvalStmtValid.cropBuffer hLk (by rw [ctx.hRef.exprFns_eq]; exact (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hSafe)).mpr ⟨hP, rfl⟩) hv⟩⟩
-private theorem OwnedSpec.transpose {dst src : Var} {srcBuf : BufferVal} {perm : List (Option Nat)} (hLk : env.lookupBuf src = some srcBuf)
-    (hBody : OwnedSpec S C ctx (env.set dst (.buf (srcBuf.transpose perm))) st body Post) : OwnedSpec S C ctx env st (.transpose dst src perm body) Post :=
+     ⟨st', EvalStmtValid.cropBuffer hLk (by rw [ctx.hRef.exprFns_eq]; exact (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hSafe)).mpr ⟨hP, rfl⟩) hv⟩,
+   fun hE {_ _} hP => by cases hP with | here => simp at hLe | cropBuffer hLk' hEvB hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; obtain ⟨hEvP, rfl⟩ := (evalOptIntervalList_of_pure_ok_iff (boxSafe_true_of_foldScope hSafe)).mp hEvB; exact (hBody _ (ctx.hRef.exprFns_eq ▸ hEvP)).enter hE hB⟩
+private theorem OwnedSpec.transpose {dst src : Var} {srcBuf : BufferVal} {perm : List (Option Nat)} (hLe : sizeOf target ≤ sizeOf body) (hLk : env.lookupBuf src = some srcBuf)
+    (hBody : OwnedSpec S C E target Q ctx (env.set dst (.buf (srcBuf.transpose perm))) st body Post) : OwnedSpec S C E target Q ctx env st (.transpose dst src perm body) Post :=
   ⟨fun hS st' hEv => by cases hEv with | transpose hLk' hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; exact hBody.sound hS st' hB,
-   fun hC cctx => let ⟨st', hv⟩ := hBody.complete hC cctx; ⟨st', EvalStmtValid.transpose hLk hv⟩⟩
-private theorem OwnedSpec.sliceBuffer {dst src : Var} {srcBuf : BufferVal} {slices : List (Option Expr)} (hLk : env.lookupBuf src = some srcBuf)
+   fun hC cctx => let ⟨st', hv⟩ := hBody.complete hC cctx; ⟨st', EvalStmtValid.transpose hLk hv⟩,
+   fun hE {_ _} hP => by cases hP with | here => simp at hLe | transpose hLk' hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; exact hBody.enter hE hB⟩
+private theorem OwnedSpec.sliceBuffer {dst src : Var} {srcBuf : BufferVal} {slices : List (Option Expr)} (hLe : sizeOf target ≤ sizeOf body) (hLk : env.lookupBuf src = some srcBuf)
     (hpSl : isPureExprOptList slices = true)
-    (hBody : ∀ sv, evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} slices = .ok (sv, {}) → OwnedSpec S C ctx (env.set dst (.buf (srcBuf.sliceBuffer sv))) st body Post)
-    (hComp : C → CompleteCtx ctx → ∃ sv, evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} slices = .ok (sv, {})) : OwnedSpec S C ctx env st (.sliceBuffer dst src slices body) Post :=
+    (hBody : ∀ sv, evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} slices = .ok (sv, {}) → OwnedSpec S C E target Q ctx (env.set dst (.buf (srcBuf.sliceBuffer sv))) st body Post)
+    (hComp : C → CompleteCtx ctx → ∃ sv, evalOptIntExprList ctx.opEnv.exprFns (fun _ => false) env {} slices = .ok (sv, {})) : OwnedSpec S C E target Q ctx env st (.sliceBuffer dst src slices body) Post :=
   ⟨fun hS st' hEv => by cases hEv with | sliceBuffer hLk' hEvS hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; rw [ctx.hRef.exprFns_eq] at hEvS; obtain ⟨hP, rfl⟩ := (evalOptIntExprList_of_pure_ok_iff hpSl).mp hEvS; exact (hBody _ hP).sound hS st' hB,
    fun hC cctx => let ⟨sv, hP⟩ := hComp hC cctx; let ⟨st', hv⟩ := (hBody sv hP).complete hC cctx
-     ⟨st', EvalStmtValid.sliceBuffer hLk (by rw [ctx.hRef.exprFns_eq]; exact (evalOptIntExprList_of_pure_ok_iff hpSl).mpr ⟨hP, rfl⟩) hv⟩⟩
-private theorem OwnedSpec.allocate {dst : Var} {storage : MemoryType} {elemSzE : Expr} {physBox : BoxExpr} {ff : Nat → Option Int}
+     ⟨st', EvalStmtValid.sliceBuffer hLk (by rw [ctx.hRef.exprFns_eq]; exact (evalOptIntExprList_of_pure_ok_iff hpSl).mpr ⟨hP, rfl⟩) hv⟩,
+   fun hE {_ _} hP => by cases hP with | here => simp at hLe | sliceBuffer hLk' hEvS hB => rw [hLk, Option.some.injEq] at hLk'; subst hLk'; rw [ctx.hRef.exprFns_eq] at hEvS; obtain ⟨hEvP, rfl⟩ := (evalOptIntExprList_of_pure_ok_iff hpSl).mp hEvS; exact (hBody _ hEvP).enter hE hB⟩
+private theorem OwnedSpec.allocate {dst : Var} {storage : MemoryType} {elemSzE : Expr} {physBox : BoxExpr} {ff : Nat → Option Int} (hLe : sizeOf target ≤ sizeOf body)
     (hpEl : isPureExpr elemSzE = true) (hPhysSafe : BoxSafe (OkVarAtFoldScope ctx.fp r) physBox) (hPhysBnd : isBoundedBox physBox = true) (hFoldPos : ∀ d k, ff d = some k → 0 < k)
     (hElComp : C → CompleteCtx ctx → ∃ es, evalPureInt ctx.opEnv.exprFns env elemSzE = .ok es ∧ es ≥ 0)
     (hPhysComp : C → CompleteCtx ctx → ∃ eP, evalPureBox ctx.opEnv.exprFns env physBox = .ok eP)
@@ -247,9 +361,9 @@ private theorem OwnedSpec.allocate {dst : Var} {storage : MemoryType} {elemSzE :
       evalPureBox ctx.opEnv.exprFns env physBox = .ok ePhysBox → rawDims.length = physBox.length →
       (∀ (d : Nat) (dv : DimVal) oi, rawDims[d]? = some dv → ePhysBox[d]? = some oi → oi = (some dv.min, some dv.max)) →
       (∀ c, (∀ (i : Nat) (d : DimVal), rawDims[i]? = some d → d.Contains (c.getD i 0)) ↔ MathBuf.CoordInOptBox ePhysBox c) →
-      OwnedSpec S C ctx (env.set dst (.buf { backing := .alloc ⟨st.heap.allocs.length⟩, elemSize := elemSize, dims := rawDims, coordMap := CoordMap.identity rawDims.length }))
+      OwnedSpec S C E target Q ctx (env.set dst (.buf { backing := .alloc ⟨st.heap.allocs.length⟩, elemSize := elemSize, dims := rawDims, coordMap := CoordMap.identity rawDims.length }))
         { st with heap := ⟨st.heap.allocs ++ [Alloc.empty rawDims elemSize storage]⟩ } body (fun st_out => Post { st_out with heap := st_out.heap.freeIfAlive ⟨st.heap.allocs.length⟩ })) :
-    OwnedSpec S C ctx env st (.allocate dst storage elemSzE ((physBox.zipIdx).map fun (iv, d) => { bounds := iv, stride := none, foldFactor := (ff d).map Expr.const }) body) Post where
+    OwnedSpec S C E target Q ctx env st (.allocate dst storage elemSzE ((physBox.zipIdx).map fun (iv, d) => { bounds := iv, stride := none, foldFactor := (ff d).map Expr.const }) body) Post where
   sound hS st' hEv := by
     generalize hOutEq : EvalOutcome.ok st' = outFinal at hEv; cases hEv with
     | allocate_fail _ _ _ => simp at hOutEq
@@ -266,6 +380,14 @@ private theorem OwnedSpec.allocate {dst : Var} {storage : MemoryType} {elemSzE :
     obtain ⟨st_out, hvB⟩ := (hBody elemSize _ ePhysBox hAllD hEvPhys hLenRaw hDimEq hContIff).complete hC cctx
     exact ⟨{ st_out with heap := st_out.heap.freeIfAlive ⟨st.heap.allocs.length⟩ }, EvalStmtValid.allocate_ok
       (by rw [ctx.hRef.exprFns_eq]; exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hpEl).mpr ⟨hElPure, rfl⟩) hEvDims hElNN hExtNN (by rw [hDrop]; rfl) hvB⟩
+  enter hE {_ _} hP := by
+    cases hP with
+    | here => simp at hLe
+    | @allocate _ _ _ _ _ _ _ st₁ st₂ elemSize rawDims id shBuf hAlloc hEvEl hEvDims _ _ hAllocEqS hB =>
+      have hSt1 : st₁ = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) hpEl).mp hEvEl).2; subst st₁
+      obtain ⟨hst2, hDrop, _, hAllD, ePhysBox, hEvPhys, hLenRaw, hDimEq, hContIff⟩ := evalDimExprs_alloc_props (boxSafe_true_of_foldScope hPhysSafe) hPhysBnd hFoldPos hEvDims
+      subst st₂; rw [hDrop] at hAllocEqS; unfold Heap.alloc at hAllocEqS; simp only [Prod.mk.injEq] at hAllocEqS; rcases hAllocEqS with ⟨rfl, rfl, rfl⟩
+      exact (hBody elemSize rawDims ePhysBox hAllD (ctx.hRef.exprFns_eq ▸ hEvPhys) hLenRaw hDimEq hContIff).enter hE hB
 
 end OwnedCombinators
 
@@ -273,7 +395,7 @@ end OwnedCombinators
 
 section EmitBufferDeclSpec
 
-variable {S C : Prop} {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat}
+variable {S C E : Prop} {target : Stmt} {Q : Env → RuntimeState → Prop} {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat}
   {n : BufferNode} {rest : List BufferNode} {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState}
 
 private theorem OwnedHead.stNodeR (hd : OwnedHead ctx r n) : n.storeAt = r := hd.hNV.storeAt_eq.trans (hd.hbSym ▸ hd.hStEq)
@@ -285,11 +407,12 @@ private theorem OwnedPre.head (hp : OwnedPre ctx r stBaseLen (n :: rest) env liv
   exact ⟨⟨hnMem, hInt, hbSym, hStEq, hNotEsc, hfn, ctx.ha.nodeValid hInt.mem (hbSym ▸ hfn), origBox, hOrigBox', hOrigLen, hOrigSafe, (hOrigBnd hInt.notInput).1⟩⟩
 private theorem cropOrigFresh (hd : OwnedHead ctx r n) (hInv : SimInv ctx r env live done st)
     {st1 : RuntimeState} {sym : Var} {srcBuf : BufferVal} {inner : Stmt} {Post : RuntimeState → Prop}
+    (hLe : sizeOf target ≤ sizeOf inner)
     (hFresh : ∀ v, OkVarAtFoldScope ctx.fp r v → v ≠ sym)
     (hBody : ∀ eOrig, evalPureBox ctx.opEnv.exprFns env hd.origBox = .ok eOrig →
-      OwnedSpec S C ctx ((env.set sym (.buf srcBuf)).set n.sym (.buf (srcBuf.cropBuffer eOrig))) st1 inner Post) :
-    OwnedSpec S C ctx (env.set sym (.buf srcBuf)) st1 (.cropBuffer n.sym sym hd.origBox inner) Post :=
-  OwnedSpec.cropBuffer (srcBuf := srcBuf) (by simp [env_lookupBuf_set_same]) hd.hOrigSafe
+      OwnedSpec S C E target Q ctx ((env.set sym (.buf srcBuf)).set n.sym (.buf (srcBuf.cropBuffer eOrig))) st1 inner Post) :
+    OwnedSpec S C E target Q ctx (env.set sym (.buf srcBuf)) st1 (.cropBuffer n.sym sym hd.origBox inner) Post :=
+  OwnedSpec.cropBuffer (srcBuf := srcBuf) hLe (by simp [env_lookupBuf_set_same]) hd.hOrigSafe
     (fun eOrig hEv => hBody eOrig (by rwa [evalPureBox_set_fresh hd.hOrigSafe hFresh] at hEv))
     (fun _ cctx => by rw [evalPureBox_set_fresh hd.hOrigSafe hFresh]; exact cctx.evalRawBounds_ok hInv hd.hInt.mem hd.hInt.notConst hd.hOrigBox')
 private theorem liftScopePostDone (hd : OwnedHead ctx r n) (hInv : SimInv ctx r env live done st) (hNoneN : live n.sym = none)
@@ -337,16 +460,39 @@ private theorem OwnedPre.step (hp : OwnedPre ctx r stBaseLen (n :: rest) env liv
     by have hRst := hp.hPre.reset_owned_nil hp.hInv.hr hd.hInt (hd.hbSym ▸ hd.hStEq); rw [hd.hbSym] at hRst; exact hRst.env_congr hp.hInv.hr hAgR,
     by have hRst := hp.hSlide.reset_owned_nil hp.hInv.hr (hd.hbSym ▸ hd.hStEq); rw [hd.hbSym] at hRst; exact hRst.env_congr hp.hInv.hr hAgR⟩
 
-private theorem OwnedBodyHyp.step (hNd : ((n :: rest).map (·.sym)).Nodup) (hBody : OwnedBodyHyp S C ctx r body (n :: rest) env live done st)
+private theorem OwnedBodyHyp.step {PostSems : Semaphores → Prop} (hNd : ((n :: rest).map (·.sym)).Nodup)
+    (hBody : OwnedBodyHyp S C E Q ctx r body (n :: rest) env live done st PostSems)
     {env1 : Env} {info : LiveBufInfo} {st1 : RuntimeState} (hAgR : ∀ v, OkVarAtFoldScope ctx.fp r v → env1 v = env v)
-    (hLenLe : st.heap.allocs.length ≤ st1.heap.allocs.length) :
-    OwnedBodyHyp S C ctx r body rest env1 (fun v => if v == n.sym then some info else live v) (fun v c => if v = n.sym then False else done v c) st1 :=
-  fun env_f live_f done_in st_in hInvF hPreF hSlideF hAgF hLvOut hLvIn hDoneIn hLenIn =>
+    (hAgFF1 : ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → env1 v = env v)
+    (hLenLe : st.heap.allocs.length ≤ st1.heap.allocs.length) (hSems1 : st1.sems = st.sems) :
+    OwnedBodyHyp S C E Q ctx r body rest env1 (fun v => if v == n.sym then some info else live v) (fun v c => if v = n.sym then False else done v c) st1 PostSems :=
+  fun env_f live_f done_in st_in hInvF hPreF hSlideF hAgF hAgFFF hLvOut hLvIn hDoneIn hLenIn hSemsIn =>
     hBody env_f live_f done_in st_in hInvF hPreF hSlideF (fun v hvOk => (hAgF v hvOk).trans (hAgR v hvOk))
+      (fun v hGe hLt => (hAgFFF v hGe hLt).trans (hAgFF1 v hGe hLt))
       (fun v hvNot => by simp only [List.map_cons, List.mem_cons, not_or] at hvNot; rw [hLvOut v hvNot.2]; simp [beq_false_of_ne hvNot.1])
       (fun m hm => (List.mem_cons.mp hm).elim (fun hmEq => hmEq ▸ by rw [hLvOut n.sym (List.nodup_cons.mp hNd).1]; simp) (hLvIn m))
       (fun v c hvNot => by simp only [List.map_cons, List.mem_cons, not_or] at hvNot; exact (hDoneIn v c hvNot.2).trans (by simp [hvNot.1]))
-      (Nat.le_trans hLenLe hLenIn)
+      (Nat.le_trans hLenLe hLenIn) (hSemsIn.trans hSems1)
+
+private theorem agFoldFresh_withUncropped (hd : OwnedHead ctx r n) {envBase : Env} {bVal : BufferVal}
+    (hBase : ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → envBase v = env v) :
+    ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → withUncroppedEnv n envBase bVal v = env v := fun v hGe hLt => by
+  unfold withUncroppedEnv; cases hu : n.uncroppedSym with
+  | none => exact hBase v hGe hLt
+  | some u =>
+    have hULt : u.id < ctx.ap.nextVarId := (ctx.ha.uncropped_disjoint_hoisted n hd.hnMem u hu).2.1
+    exact (Env.set_ne envBase _ (by var_omega)).trans (hBase v hGe hLt)
+
+private theorem agFoldFresh_set_node (hd : OwnedHead ctx r n) {env0 : Env} {val : RuntimeVal}
+    (h0 : ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → env0 v = env v) :
+    ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → (env0.set n.sym val) v = env v := fun v hGe hLt => by
+  have := (mem_buffers_sym_lt_nextVarId ctx.ha.resolved_valid hd.hInt.mem).2
+  have := ctx.ha.san_init; have := ctx.ha.san_wf.init_le; have := ctx.ha.san_next_le
+  exact (Env.set_ne env0 _ (by dsimp only [SimCtx.ap] at *; rw [← hd.hbSym]; var_omega)).trans (h0 v hGe hLt)
+
+private theorem agFoldFresh_set_aliasFresh {sym : Var} (hGeFp : ctx.fp.nextVarId ≤ sym.id) {val : RuntimeVal} :
+    ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → (env.set sym val) v = env v := fun v _ hLt =>
+  Env.set_ne env _ (by var_omega)
 
 private theorem CompleteCtx.evalElemSize_ok (cctx : CompleteCtx ctx) (hd : OwnedHead ctx r n) (hInv : SimInv ctx r env live done st) :
     ∃ elemSize, evalPureInt ctx.opEnv.exprFns env n.elemSize = .ok elemSize ∧ elemSize ≥ 0 := by
@@ -392,11 +538,11 @@ private theorem emptyFwdPad (hp : OwnedPre ctx r stBaseLen (n :: rest) env live 
 
 /-- **Branch 1 (`parentOf? n.sym = none`)**: unified `OwnedSpec` for an unaliased internal root
     (`.allocate` + optional `sharedSym` `.cropBuffer` + optional `uncroppedSym` `.cloneBuffer` + exit free). -/
-private theorem emitBufferDecl_alloc_spec
+private theorem emitBufferDecl_alloc_spec {PostSems : Semaphores → Prop}
     (hp : OwnedPre ctx r stBaseLen (n :: rest) env live done st) (hd : OwnedHead ctx r n)
-    (hBody : OwnedBodyHyp S C ctx r body (n :: rest) env live done st) (hRec : OwnedRec S C ctx r body stBaseLen rest)
+    (hBody : OwnedBodyHyp S C E Q ctx r body (n :: rest) env live done st PostSems) (hRec : OwnedRec S C E Q ctx r body stBaseLen rest PostSems)
     (hParOf : ctx.al.forest.parentOf? n.sym = none) :
-    OwnedSpec S C ctx env st (emitBufferDecl ctx.al n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st) := by
+    OwnedSpec S C E body Q ctx env st (emitBufferDecl ctx.al n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st PostSems) := by
   have hFoldPos : ∀ (d : Nat) (k : Int), (ctx.fp.dimFoldAt n.sym d).map (·.factor) = some k → 0 < k := fun d k hk => by
     cases hDF : ctx.fp.dimFoldAt n.sym d with | none => simp [hDF] at hk | some _ =>
       simp only [hDF, Option.map_some, Option.some.injEq] at hk; subst k; obtain ⟨_, _, hDFV⟩ := ctx.hf.dimFoldValid hd.hInt.mem (hd.hbSym.symm ▸ hDF); exact hDFV.factor_pos
@@ -429,8 +575,8 @@ private theorem emitBufferDecl_alloc_spec
       let shBuf : BufferVal := { backing := .alloc ⟨st.heap.allocs.length⟩, elemSize := elemSize, dims := rawDims, coordMap := CoordMap.identity rawDims.length }
       let fullBuf := match ctx.al.forest.sharedSym? n.sym with | some _ => shBuf.cropBuffer eOrigBox | none => shBuf
       let envBase := match ctx.al.forest.sharedSym? n.sym with | some shSym => (env.set shSym (.buf shBuf)).set n.sym (.buf fullBuf) | none => env.set n.sym (.buf fullBuf)
-      OwnedSpec S C ctx envBase { st with heap := ⟨st.heap.allocs ++ [Alloc.empty rawDims elemSize n.expr.storage]⟩ }
-        (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (fun st_out => ScopeOwnedPost ctx r env live done st { st_out with heap := st_out.heap.freeIfAlive ⟨st.heap.allocs.length⟩ }) := by
+      OwnedSpec S C E body Q ctx envBase { st with heap := ⟨st.heap.allocs ++ [Alloc.empty rawDims elemSize n.expr.storage]⟩ }
+        (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (fun st_out => ScopeOwnedPost ctx r env live done st PostSems { st_out with heap := st_out.heap.freeIfAlive ⟨st.heap.allocs.length⟩ }) := by
     intro elemSize rawDims ePhysBox eOrigBox hAllD hEvOrig hEvPhys hPU hOSub hLenRaw hDimEq hContIff shBuf fullBuf envBase
     have hAR := hp.hInv.afterRootAlloc (elemSize := elemSize) hd.hnMem hd.hInt hd.hStEq hParOf (hp.hNone n List.mem_cons_self)
       hAllD hd.origBoxAt hEvOrig hEvPhys hPhysProps.1 (fun hG => (hPhysProps.2.2.2.1 hG).1) hPU hOSub (hLenRaw.trans hPhysProps.2.2.1) hDimEq hContIff
@@ -441,23 +587,32 @@ private theorem emitBufferDecl_alloc_spec
       · simp only [Heap.get?, List.getElem?_append_left hLt] at hg; exact hp.hNewEmpty id' hGe a hg key
       · have hEqId : id'.id = st.heap.allocs.length := by have := (List.getElem?_eq_some_iff.mp hg).1; simp at this; omega
         simp only [Heap.get?, hEqId, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq] at hg; subst a; rfl
+    have hAgFFBase : ∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → envBase v = env v := by
+      dsimp only [envBase]; cases hSh' : ctx.al.forest.sharedSym? n.sym with
+      | none => exact agFoldFresh_set_node hd (fun _ _ _ => rfl)
+      | some shSym =>
+        obtain ⟨p, hpF, hpEq⟩ := Option.map_eq_some_iff.mp hSh'
+        have hShGe : ctx.fp.nextVarId ≤ shSym.id := (ctx.hal.fresh_syms_range shSym (List.mem_append_left _ (List.mem_map.mpr ⟨p, List.mem_of_find?_eq_some hpF, hpEq⟩))).1
+        exact agFoldFresh_set_node hd (agFoldFresh_set_aliasFresh hShGe)
     have hLkBase : envBase.lookupBuf n.sym = some fullBuf := by dsimp only [envBase]; cases ctx.al.forest.sharedSym? n.sym <;> simp [env_lookupBuf_set_same]
-    refine (OwnedSpec.withUncropped hLkBase (hRec (hp.step hd hInv1 hAgR hLenLe hNewEmpty1 fun _ _ h => by cases h; exact hp.hBaseLe) (hBody.step hp.hNd hAgR hLenLe))).conseq ?_
-    rintro st_out ⟨done_out, hInvOut, hPostOut, hLenOut⟩
+    refine (OwnedSpec.withUncropped (sizeOf_le_foldr_emitBufferDecl ctx.al rest body) hLkBase (hRec (hp.step hd hInv1 hAgR hLenLe hNewEmpty1 fun _ _ h => by cases h; exact hp.hBaseLe) (hBody.step hp.hNd hAgR (agFoldFresh_withUncropped hd hAgFFBase) hLenLe rfl))).conseq ?_
+    rintro st_out ⟨done_out, hInvOut, hPostOut, hLenOut, hSemsOut⟩
     obtain ⟨hInvExit, hLenExit⟩ := hp.hInv.afterFree hd.hInt hd.hbSym (hp.hNone n List.mem_cons_self) rfl hIdEq (by simp only [List.length_append, List.length_singleton] at hLenOut; omega) hInvOut
-    exact ⟨_, hInvExit, liftScopePostDone hd hp.hInv (hp.hNone n List.mem_cons_self) hAgR hPostOut, hLenExit⟩
-  have hAlloc := fun {dst bdy} => OwnedSpec.allocate (S := S) (C := C) (st := st) (Post := ScopeOwnedPost ctx r env live done st) (dst := dst) (storage := n.expr.storage) (body := bdy)
+    exact ⟨_, hInvExit, liftScopePostDone hd hp.hInv (hp.hNone n List.mem_cons_self) hAgR hPostOut, hLenExit, hSemsOut⟩
+  have hAlloc := fun {dst bdy} (hLeB : sizeOf body ≤ sizeOf bdy) => OwnedSpec.allocate (S := S) (C := C) (E := E) (target := body) (Q := Q) (st := st) (Post := ScopeOwnedPost ctx r env live done st PostSems) (dst := dst) (storage := n.expr.storage) (body := bdy) hLeB
     (hd.hNV.elemSize_safe hd.hInt.notInput hd.hInt.notOutput).1 hPhysProps.1 hPhysProps.2.1 hFoldPos (fun _ cctx => cctx.evalElemSize_ok hd hp.hInv) hPhysComp
   simp only [emitBufferDecl, hParOf]; rw [hDimsExprEq]
+  have hRestLe : sizeOf body ≤ sizeOf (rest.foldr (emitBufferDecl ctx.al) body) := sizeOf_le_foldr_emitBufferDecl ctx.al rest body
+  have hUncLe : sizeOf body ≤ sizeOf (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) := Nat.le_trans hRestLe (sizeOf_le_withUncroppedStmt n _)
   cases hSh : ctx.al.forest.sharedSym? n.sym with
   | none =>
     have hNG : n.sym ∉ ctx.al.forest.wasGrown := fun hG => by have := (ctx.hal.sharedSyms_complete n.sym).mp hG; simp [hSh] at this
-    refine hAlloc fun elemSize rawDims ePhysBox hAllD hEvPhys hLenRaw hDimEq hContIff => ?_
+    refine hAlloc hUncLe fun elemSize rawDims ePhysBox hAllD hEvPhys hLenRaw hDimEq hContIff => ?_
     have hEqO := hPhysProps.2.2.2.2 hNG; have hF := hFinishRoot elemSize hAllD (hEqO ▸ hEvPhys) hEvPhys (fun _ => ⟨hEqO, rfl⟩) (fun _ h => h) hLenRaw hDimEq hContIff; simp only [hSh, withUncroppedStmt] at hF; exact hF
   | some shSym =>
     simp only [hd.stNodeR, hd.origBoxAt, Option.getD_some]; have hG : n.sym ∈ ctx.al.forest.wasGrown := (ctx.hal.sharedSyms_complete n.sym).mpr (by simp [hSh])
     obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hShFresh, _⟩ := emitBufferDecl_vars_fresh hp.hInv.hr hd.hnMem
-    refine hAlloc fun elemSize rawDims ePhysBox hAllD hEvPhys hLenRaw hDimEq hContIff => cropOrigFresh hd hp.hInv (hShFresh shSym hSh).1 fun eOrigBox hEvOrig => ?_
+    refine hAlloc (by cases n.uncroppedSym <;> simp <;> omega) fun elemSize rawDims ePhysBox hAllD hEvPhys hLenRaw hDimEq hContIff => cropOrigFresh hd hp.hInv hUncLe (hShFresh shSym hSh).1 fun eOrigBox hEvOrig => ?_
     have hF := hFinishRoot elemSize hAllD hEvOrig hEvPhys (fun hNG => absurd hG hNG) ((hPhysProps.2.2.2.1 hG).2 eOrigBox ePhysBox hEvOrig hEvPhys) hLenRaw hDimEq hContIff; simp only [hSh, withUncroppedStmt] at hF; exact hF
 
 /-- Helper for the `shiftedMakeBuffer` arm: purity of `shiftedAtCoords` and sound/complete `atVals ↔ offVals` bridges. -/
@@ -546,15 +701,15 @@ private theorem shiftedAtCoords_build (hd : OwnedHead ctx r n) (hAg0 : ∀ v, Ok
     exact evalPureInt_simpAddOff (hOffsSafe offs[d] (List.getElem_mem hdO)).1 hEvLo hEvOffEnv
 
 /-- Helper for the `shiftedMakeBuffer` arm of `emitBufferDecl_alias_spec`. -/
-private theorem emitBufferDecl_shiftedMakeBuffer_spec
+private theorem emitBufferDecl_shiftedMakeBuffer_spec {PostSems : Semaphores → Prop}
     (hp : OwnedPre ctx r stBaseLen (n :: rest) env live done st) (hd : OwnedHead ctx r n)
     {parentSym : Var} {tr : AliasTransform} (hEdge : (n.sym, parentSym, tr) ∈ ctx.al.forest.parentOf)
     (pi : AliasParentInfo ctx env live st parentSym) {offs : List Expr} {inh : List Bool}
-    (hEk : tr.emitKind = .shiftedMakeBuffer offs inh) (hFinishAlias : AliasFinish S C ctx r body n rest env live done st) :
-    OwnedSpec S C ctx env st
+    (hEk : tr.emitKind = .shiftedMakeBuffer offs inh) (hFinishAlias : AliasFinish S C E Q ctx r body n rest env live done st PostSems) :
+    OwnedSpec S C E body Q ctx env st
       (.makeBuffer n.sym (some (.bufferAt (emitBackingSymForAlias ctx.al parentSym) (shiftedAtCoords hd.origBox offs inh))) (some n.elemSize)
         ((hd.origBox.zipIdx).map fun (iv, d) => { bounds := iv, stride := none, foldFactor := if inh.getD d false then (ctx.al.effectiveDimFoldAt n.sym d).map (fun fi => Expr.const fi.factor) else none })
-        (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body))) (ScopeOwnedPost ctx r env live done st) := by
+        (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body))) (ScopeOwnedPost ctx r env live done st PostSems) := by
   obtain ⟨ch, pa, _, _, _, hChF, hPaF', _, _, _, ep⟩ := (ctx.hal.edges_valid n.sym parentSym tr hEdge).unpack
   rw [hd.hfn, Option.some.injEq] at hChF; subst ch; rw [pi.hPaF, Option.some.injEq] at hPaF'; subst pa
   have hEkV := ep.emitKind_valid; simp only [AliasEdgeEmitKindValid, hEk] at hEkV
@@ -577,15 +732,17 @@ private theorem emitBufferDecl_shiftedMakeBuffer_spec
       (∀ (d : Nat) (dv : DimVal) oi, rawDims[d]? = some dv → eChild[d]? = some oi → oi = (some dv.min, some dv.max)) →
       (∀ c, (∀ (i : Nat) (d : DimVal), rawDims[i]? = some d → d.Contains (c.getD i 0)) ↔ MathBuf.CoordInOptBox eChild c) →
       ∃ viewBuf, buildMakeBufferVal (some (.ptr (pi.baseBuf.bufferAt atVals))) elemSize rawDims = .ok viewBuf ∧ viewBuf.validate = true ∧
-        OwnedSpec S C ctx (env.set n.sym (.buf viewBuf)) st (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st) := by
+        OwnedSpec S C E body Q ctx (env.set n.sym (.buf viewBuf)) st (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st PostSems) := by
     intro elemSize rawDims eChild atVals offVals hElNN hEvChild hOffSan hLenRaw hAtLen hRawAllD' hDimEq hContRaw
     obtain ⟨viewBuf, hBuild, hVal, _, _, _, _, hBk0⟩ := shiftedMakeBuffer_any_props hElNN
       (fun d hdM => by obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hdM; have := (hRawAllD' k d (by rw [List.getElem?_eq_getElem hk, hgk])).1; omega)
       (fun d hdM => by obtain ⟨k, hk, hgk⟩ := List.getElem_of_mem hdM; exact (hRawAllD' k d (by rw [List.getElem?_eq_getElem hk, hgk])).2.1)
     obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_shiftedMakeBuffer hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self)
       hEdge hEk pi hOffSan hd.origBoxAt hEvChild hElNN (hLenRaw.trans hd.hOrigLen) hAtLen hRawAllD' hDimEq hContRaw hBuild (emptyFwdPad hp hd hEdge pi viewBuf hBk0)
-    exact ⟨viewBuf, hBuild, hVal, hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR⟩
-  refine ⟨fun hS st' hEv => ?_, fun hC cctx => ?_⟩
+    exact ⟨viewBuf, hBuild, hVal, hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (fun _ _ _ => rfl)))⟩
+  have hUncLe : sizeOf body ≤ sizeOf (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) :=
+    Nat.le_trans (sizeOf_le_foldr_emitBufferDecl ctx.al rest body) (sizeOf_le_withUncroppedStmt n _)
+  refine ⟨fun hS st' hEv => ?_, fun hC cctx => ?_, fun hE {_ _} hPath => ?_⟩
   · cases hEv with
     | @makeBuffer_ok _ _ st₁ st₂ st₃ _ _ _ _ _ elemSize baseVal? rawDims viewBuf _ hEvEl hBaseEv hEvDims hBuild hVal hWithClone =>
       have hSt1 : st₁ = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) (hd.hNV.elemSize_safe hd.hInt.notInput hd.hInt.notOutput).1).mp hEvEl).2; subst st₁
@@ -614,67 +771,91 @@ private theorem emitBufferDecl_shiftedMakeBuffer_spec
     exact ⟨st_out, EvalStmtValid.makeBuffer_ok (baseVal? := some (.ptr (pi.baseBuf.bufferAt atVals)))
       (by rw [ctx.hRef.exprFns_eq]; exact (evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) (hd.hNV.elemSize_safe hd.hInt.notInput hd.hInt.notOutput).1).mpr ⟨hElPure, rfl⟩)
       ⟨.ptr (pi.baseBuf.bufferAt atVals), by simp only [Expr.bufferAt, evalExpr, pi.hLkBase, bind, Except.bind]; rw [ctx.hRef.exprFns_eq, (evalOptIntExprList_of_pure_ok_iff hpAt).mpr ⟨hEvAtPure, rfl⟩], rfl⟩ hEvDims0 hBuild hVal hv⟩
+  · generalize hSEq : Stmt.makeBuffer n.sym (some (.bufferAt (emitBackingSymForAlias ctx.al parentSym) (shiftedAtCoords hd.origBox offs inh))) (some n.elemSize)
+      ((hd.origBox.zipIdx).map fun (iv, d) => { bounds := iv, stride := none, foldFactor := if inh.getD d false then (ctx.al.effectiveDimFoldAt n.sym d).map (fun fi => Expr.const fi.factor) else none })
+      (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) = sOuter at hPath
+    cases hPath with
+    | here => have hSz := congrArg sizeOf hSEq; simp only [Stmt.makeBuffer.sizeOf_spec] at hSz; omega
+    | allocate | cloneBuffer | cropBuffer | sliceBuffer | transpose => cases hSEq
+    | @makeBuffer _ _ _ _ _ _ _ st₁ st₂ st₃ elemSize baseVal? rawDims viewBuf hEvEl hBaseEv hEvDims hBuild hVal hWithClone =>
+      cases hSEq
+      have hSt1 : st₁ = st := ((evalIntExpr_ok_iff_evalPureInt_ok (td := fun _ => true) (st := st) (hd.hNV.elemSize_safe hd.hInt.notInput hd.hInt.notOutput).1).mp hEvEl).2; subst st₁
+      obtain ⟨bv, hEvBase, rfl⟩ := hBaseEv; simp only [Expr.bufferAt, evalExpr, pi.hLkBase, bind, Except.bind] at hEvBase
+      split_ok hEvBase : evalOptIntExprList ctx.rtEnv.exprFns (fun _ => true) env st (shiftedAtCoords hd.origBox offs inh) => ⟨atVals, st2'⟩, hEvAt
+      simp only [Except.ok.injEq, Prod.mk.injEq] at hEvBase; rcases hEvBase with ⟨rfl, rfl⟩
+      rw [ctx.hRef.exprFns_eq] at hEvAt; obtain ⟨hEvAtPure, rfl⟩ := (evalOptIntExprList_of_pure_ok_iff hpAt).mp hEvAt
+      rw [hMbDimsEq] at hEvDims; obtain ⟨hst3, _, hExtNN, hAllD, eChild, hEvChild, hLenRaw, hDimEq, hContRaw⟩ := evalDimExprs_alloc_props (boxSafe_true_of_foldScope hd.hOrigSafe) hd.hOrigBnd hFoldPosShift hEvDims; subst st₃
+      have hElNN : elemSize ≥ 0 := by unfold BufferVal.validate at hVal; simp only [Bool.and_eq_true, decide_eq_true_eq] at hVal; unfold buildMakeBufferVal at hBuild; cases hPtr : pi.baseBuf.bufferAt atVals <;> (simp [hPtr] at hBuild; subst hBuild; exact hVal.1)
+      obtain ⟨hAtLen, offVals, hOffSan0, hAtRel⟩ := shiftedAtCoords_extract_offs hd hp.hInv.hAg0 hOffsLen hOffsSafe (fun d hdC => hEkV.inh_zero_off d (hd.hOrigLen ▸ hdC)) (ctx.hRef.exprFns_eq ▸ hEvChild) hLenRaw hDimEq hEvAtPure
+      obtain ⟨vb0, hB0, _, hSpec⟩ := hFinish hElNN (ctx.hRef.exprFns_eq ▸ hEvChild) (hEkV.offs_eq ▸ hOffSan0) hLenRaw hAtLen
+        (fun d dv hdv => let hA := hAllD d dv hdv; let hR := hAtRel d dv hdv; ⟨hA.1, decide_eq_true_eq.mp (List.all_eq_true.mp hExtNN dv (List.mem_of_getElem? hdv)), hA.2, hR.1, hR.2⟩) hDimEq hContRaw
+      rw [hBuild, Except.ok.injEq] at hB0; subst vb0; exact hSpec.enter hE hWithClone
 
 /-- **Branch 2 (`parentOf? n.sym = some (parentSym, tr)`)**: unified `OwnedSpec` for an aliased child
     (`cropOnly`, `sliceView`, `transposeView`, `shiftedMakeBuffer` + optional `uncroppedSym` `.cloneBuffer` + exit drop). -/
-private theorem emitBufferDecl_alias_spec
+private theorem emitBufferDecl_alias_spec {PostSems : Semaphores → Prop}
     (hp : OwnedPre ctx r stBaseLen (n :: rest) env live done st) (hd : OwnedHead ctx r n)
-    (hBody : OwnedBodyHyp S C ctx r body (n :: rest) env live done st) (hRec : OwnedRec S C ctx r body stBaseLen rest)
+    (hBody : OwnedBodyHyp S C E Q ctx r body (n :: rest) env live done st PostSems) (hRec : OwnedRec S C E Q ctx r body stBaseLen rest PostSems)
     {parentSym : Var} {tr : AliasTransform} (hParOf : ctx.al.forest.parentOf? n.sym = some (parentSym, tr)) :
-    OwnedSpec S C ctx env st (emitBufferDecl ctx.al n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st) := by
+    OwnedSpec S C E body Q ctx env st (emitBufferDecl ctx.al n (rest.foldr (emitBufferDecl ctx.al) body)) (ScopeOwnedPost ctx r env live done st PostSems) := by
   have hEdge : (n.sym, parentSym, tr) ∈ ctx.al.forest.parentOf := (parentOf?_eq_some_iff ctx.hal.parentOf_nodup).mp hParOf
   have hParentLive : ∀ pb, IsInternalBuf ctx.spec pb → pb.sym = parentSym → (live parentSym).isSome = true := fun pb hIntP hpEq =>
     (hp.hParAvail n List.mem_cons_self parentSym tr hEdge pb hIntP hpEq).elim id fun hInM =>
       (List.mem_cons.mp (List.map_cons ▸ hInM)).elim (fun hEqS => False.elim (Nat.lt_irrefl _ (hEqS ▸ (ctx.hal.acyclic n.sym parentSym tr hEdge).1)))
         (fun hInR => let ⟨pa, hpaM, hpaSym⟩ := List.mem_map.mp hInR; False.elim (hp.hOrd [] rest n pa tr rfl hpaM (hpaSym ▸ hEdge)))
   obtain ⟨pi⟩ := hp.hInv.lookupAliasParent hEdge hParentLive
-  have hFinishAlias : AliasFinish S C ctx r body n rest env live done st := fun hLkBase hInv1 hAgR => by
-    refine (OwnedSpec.withUncropped hLkBase
-      (hRec (hp.step hd hInv1 hAgR (Nat.le_refl _) hp.hNewEmpty fun h => by rw [hParOf] at h; cases h) (hBody.step hp.hNd hAgR (Nat.le_refl _)))).conseq ?_
-    rintro st' ⟨done_out, hInvOut, hPostOut, hLenOut⟩
+  have hRestLe : sizeOf body ≤ sizeOf (rest.foldr (emitBufferDecl ctx.al) body) := sizeOf_le_foldr_emitBufferDecl ctx.al rest body
+  have hUncLe : sizeOf body ≤ sizeOf (withUncroppedStmt n (rest.foldr (emitBufferDecl ctx.al) body)) := Nat.le_trans hRestLe (sizeOf_le_withUncroppedStmt n _)
+  have hFinishAlias : AliasFinish S C E Q ctx r body n rest env live done st PostSems := fun hLkBase hInv1 hAgR hAgFF => by
+    refine (OwnedSpec.withUncropped hRestLe hLkBase
+      (hRec (hp.step hd hInv1 hAgR (Nat.le_refl _) hp.hNewEmpty fun h => by rw [hParOf] at h; cases h) (hBody.step hp.hNd hAgR hAgFF (Nat.le_refl _) rfl))).conseq ?_
+    rintro st' ⟨done_out, hInvOut, hPostOut, hLenOut, hSemsOut⟩
     obtain ⟨hInvExit, hLenExit⟩ := hp.hInv.dropAliasView hd.hInt hd.hbSym (hp.hNone n List.mem_cons_self) hLenOut hInvOut
-    exact ⟨_, hInvExit, liftScopePostDone hd hp.hInv (hp.hNone n List.mem_cons_self) hAgR hPostOut, hLenExit⟩
+    exact ⟨_, hInvExit, liftScopePostDone hd hp.hInv (hp.hNone n List.mem_cons_self) hAgR hPostOut, hLenExit, hSemsOut⟩
   have hPad := emptyFwdPad hp hd hEdge pi
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, hTmpFresh⟩ := emitBufferDecl_vars_fresh hp.hInv.hr hd.hnMem
+  have hTmpGe : ∀ tmpSym, ctx.al.forest.viewTmpSym? n.sym = some tmpSym → ctx.fp.nextVarId ≤ tmpSym.id := fun tmpSym hTmp => by
+    obtain ⟨p, hpF, hpEq⟩ := Option.map_eq_some_iff.mp hTmp
+    exact (ctx.hal.fresh_syms_range tmpSym (List.mem_append_right _ (List.mem_map.mpr ⟨p, List.mem_of_find?_eq_some hpF, hpEq⟩))).1
   simp only [emitBufferDecl, hParOf, hd.stNodeR, hd.origBoxAt, Option.getD_some]
   cases hEk : tr.emitKind with
   | cropOnly nc => cases nc with
     | true =>
       obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_cropOnly hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self) hEdge hEk pi hd.origBoxAt (Or.inl ⟨rfl, rfl⟩) (hPad pi.baseBuf (Or.inl rfl))
-      exact OwnedSpec.cloneBuffer pi.hLkBase (hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR)
+      exact OwnedSpec.cloneBuffer hUncLe pi.hLkBase (hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (fun _ _ _ => rfl))))
     | false =>
-      refine OwnedSpec.cropBuffer pi.hLkBase hd.hOrigSafe (fun eChild hEv => ?_) (fun _ cctx => cctx.evalRawBounds_ok hp.hInv hd.hInt.mem hd.hInt.notConst hd.hOrigBox')
+      refine OwnedSpec.cropBuffer hUncLe pi.hLkBase hd.hOrigSafe (fun eChild hEv => ?_) (fun _ cctx => cctx.evalRawBounds_ok hp.hInv hd.hInt.mem hd.hInt.notConst hd.hOrigBox')
       obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_cropOnly hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self) hEdge hEk pi hd.origBoxAt (Or.inr ⟨rfl, eChild, hEv, rfl⟩) (hPad _ (cropBuffer_backing_cases pi.baseBuf eChild))
-      exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR
+      exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (fun _ _ _ => rfl)))
   | sliceView slices =>
     obtain ⟨tmpSym, hTmp⟩ := Option.isSome_iff_exists.mp (ctx.hal.viewTmpSyms_complete n.sym parentSym tr hEdge (by simp [hEk]))
     simp only [hTmp]; obtain ⟨_, _, _, _, _, _, _, _, _, _, ep⟩ := (ctx.hal.edges_valid n.sym parentSym tr hEdge).unpack
     have hEkV := ep.emitKind_valid; simp only [AliasEdgeEmitKindValid, hEk] at hEkV
     have hTrSl : tr.outputSlice = slices := (ep.bwd_outputSlice_eq hEkV.isBackward).trans hEkV.slices_eq.symm
     have hSlSafe : ∀ s? ∈ slices, ∀ e, s? = some e → ExprSafe (OkVarAtScope ctx.spec ctx.ap.resolved ctx.ap.sanitizer 0) e := fun s? hs e he => ep.outputSlice_safe s? (hTrSl.symm ▸ hs) e he
-    refine OwnedSpec.sliceBuffer pi.hLkBase (isPureExprOptList_of_forall slices fun s? hs e he => (hSlSafe s? hs e he).1)
-      (fun sv hEvSl => cropOrigFresh hd hp.hInv (hTmpFresh tmpSym hTmp).1 fun eChild hEvC => by
+    refine OwnedSpec.sliceBuffer (by cases n.uncroppedSym <;> simp <;> omega) pi.hLkBase (isPureExprOptList_of_forall slices fun s? hs e he => (hSlSafe s? hs e he).1)
+      (fun sv hEvSl => cropOrigFresh hd hp.hInv hUncLe (hTmpFresh tmpSym hTmp).1 fun eChild hEvC => by
         obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_sliceView hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self) hEdge hEk pi hTmp
           (hTrSl.symm ▸ (evalOptIntExprList_slice_iff hp.hInv.hAg0 hSlSafe).mp hEvSl) hd.origBoxAt hEvC (fun hFwd => by rw [hEkV.isBackward] at hFwd; cases hFwd)
-        exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR)
+        exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (agFoldFresh_set_aliasFresh (hTmpGe tmpSym hTmp)))))
       (fun _ cctx => let ⟨sv, hSlM⟩ := cctx.evalAliasSlices_ok hEdge; ⟨sv, (evalOptIntExprList_slice_iff hp.hInv.hAg0 hSlSafe).mpr (hTrSl ▸ hSlM)⟩)
   | transposeView perm nc => cases nc with
     | true =>
       obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_transposeView hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self) hEdge hEk pi hd.origBoxAt (Or.inl ⟨rfl, rfl, rfl⟩) (hPad _ (Or.inl rfl))
-      exact OwnedSpec.transpose pi.hLkBase (hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR)
+      exact OwnedSpec.transpose hUncLe pi.hLkBase (hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (fun _ _ _ => rfl))))
     | false =>
       obtain ⟨tmpSym, hTmp⟩ := Option.isSome_iff_exists.mp (ctx.hal.viewTmpSyms_complete n.sym parentSym tr hEdge (by simp [hEk]))
-      simp only [hTmp]; refine OwnedSpec.transpose pi.hLkBase (cropOrigFresh hd hp.hInv (hTmpFresh tmpSym hTmp).1 fun eChild hEvC => by
+      simp only [hTmp]; refine OwnedSpec.transpose (by cases n.uncroppedSym <;> simp <;> omega) pi.hLkBase (cropOrigFresh hd hp.hInv hUncLe (hTmpFresh tmpSym hTmp).1 fun eChild hEvC => by
         obtain ⟨hInv1, hAgR⟩ := hp.hInv.extendAlias_transposeView hd.hnMem hd.hInt hd.hbSym hd.hStEq (hp.hNone n List.mem_cons_self) hEdge hEk pi hd.origBoxAt
           (Or.inr ⟨rfl, tmpSym, eChild, hTmp, hEvC, rfl, rfl⟩) (hPad _ ((cropBuffer_backing_cases _ eChild).elim Or.inl Or.inr))
-        exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR)
+        exact hFinishAlias (by simp [env_lookupBuf_set_same]) hInv1 hAgR (agFoldFresh_withUncropped hd (agFoldFresh_set_node hd (agFoldFresh_set_aliasFresh (hTmpGe tmpSym hTmp)))))
   | shiftedMakeBuffer offs inh => exact emitBufferDecl_shiftedMakeBuffer_spec hp hd hEdge pi hEk hFinishAlias
 
-private theorem scopeOwnedNodes_core {S C : Prop} {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat} :
+private theorem scopeOwnedNodes_core {S C E : Prop} {Q : Env → RuntimeState → Prop} {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat} {PostSems : Semaphores → Prop} :
     ∀ (nodes : List BufferNode) {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState},
-      OwnedPre ctx r stBaseLen nodes env live done st → OwnedBodyHyp S C ctx r body nodes env live done st →
-      OwnedSpec S C ctx env st (nodes.foldr (emitBufferDecl ctx.al) body) (ScopeOwnedPost ctx r env live done st)
-  | [], _, _, _, _, hp, hBody => hBody _ _ _ _ hp.hInv hp.hPre hp.hSlide (fun _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h) (fun _ _ _ => Iff.rfl) (Nat.le_refl _)
+      OwnedPre ctx r stBaseLen nodes env live done st → OwnedBodyHyp S C E Q ctx r body nodes env live done st PostSems →
+      OwnedSpec S C E body Q ctx env st (nodes.foldr (emitBufferDecl ctx.al) body) (ScopeOwnedPost ctx r env live done st PostSems)
+  | [], _, _, _, _, hp, hBody => hBody _ _ _ _ hp.hInv hp.hPre hp.hSlide (fun _ _ => rfl) (fun _ _ _ => rfl) (fun _ _ => rfl) (fun _ h => by simp at h) (fun _ _ _ => Iff.rfl) (Nat.le_refl _) rfl
   | n :: rest, _, _, _, _, hp, hBody => by
     obtain ⟨hd⟩ := hp.head; simp only [List.foldr_cons]
     cases hParOf : ctx.al.forest.parentOf? n.sym with
@@ -686,6 +867,76 @@ end EmitBufferDeclSpec
 /-! ### Public `scopeOwnedNodes` Unified Specification & Projections -/
 
 @[expose] public section
+
+/-- **Semaphore-aware unified soundness and completeness of `nodes.foldr (emitBufferDecl ctx.al) body`**
+    (CPS-style over alias-depth-sorted `nodes`, threading `PostSems` and fold-fresh env agreement). -/
+theorem scopeOwnedNodes_spec_sems {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat}
+    {PostSems : Semaphores → Prop}
+    (nodes : List BufferNode) {env : Env} {live : LiveMap} {done : DonePred} {st : RuntimeState}
+    (hSub : ∀ n ∈ nodes, n ∈ scopeOwnedNodes ctx.ap r) (hNd : (nodes.map (·.sym)).Nodup) (hNone : ∀ n ∈ nodes, live n.sym = none)
+    (hOrd : ∀ l₁ l₂ ch pa tr, nodes = l₁ ++ ch :: l₂ → pa ∈ l₂ → (ch.sym, pa.sym, tr) ∈ ctx.al.forest.parentOf → False)
+    (hParAvail : ∀ m ∈ nodes, ∀ p tr, (m.sym, p, tr) ∈ ctx.al.forest.parentOf →
+      ∀ pb, IsInternalBuf ctx.spec pb → pb.sym = p → (live p).isSome = true ∨ p ∈ nodes.map (·.sym))
+    (hBaseLe : stBaseLen ≤ st.heap.allocs.length)
+    (hNewEmpty : ∀ id : AllocId, stBaseLen ≤ id.id → ∀ a, st.heap.get? id = some a → ∀ key, a.cells key = none)
+    (hOwnedNew : ∀ v, (∃ n0, ctx.ap.findNode? v = some n0 ∧ n0.storeAt = r) →
+      ∀ info, live v = some info → ∀ id, info.rootBacking = .alloc id → ctx.al.forest.parentOf? v = none → stBaseLen ≤ id.id)
+    (hInv : SimInv ctx r env live done st) (hPre : ScopePreDone ctx r env done []) (hSlide : SlideCarryInv ctx r env done [])
+    (hBody : ∀ env_f live_f done_in st_in, SimInv ctx r env_f live_f done_in st_in → ScopePreDone ctx r env_f done_in [] → SlideCarryInv ctx r env_f done_in [] →
+      (∀ v, OkVarAtFoldScope ctx.fp r v → env_f v = env v) →
+      (∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → env_f v = env v) →
+      (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) →
+      (∀ n ∈ nodes, (live_f n.sym).isSome = true) → (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) →
+      st.heap.allocs.length ≤ st_in.heap.allocs.length → st_in.sems = st.sems →
+      StmtSpec ctx env_f st_in body (fun st_out => ∃ done_out, SimInv ctx r env_f live_f done_out st_out ∧
+        ScopePostDone ctx r live_f env_f done_in done_out ∧ st_in.heap.allocs.length ≤ st_out.heap.allocs.length ∧ PostSems st_out.sems)) :
+    StmtSpec ctx env st (nodes.foldr (emitBufferDecl ctx.al) body)
+      (fun st' => ∃ done', SimInv ctx r env live done' st' ∧ ScopePostDone ctx r live env done done' ∧
+        st.heap.allocs.length ≤ st'.heap.allocs.length ∧ PostSems st'.sems) := by
+  have h := scopeOwnedNodes_core (S := True) (C := True) (E := False) (Q := fun _ _ => True) (PostSems := PostSems) nodes
+    ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
+    (fun env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
+      let hs := hBody env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 h9 h10; ⟨fun _ => hs.sound, fun _ => hs.complete, fun h => h.elim⟩)
+  exact ⟨h.sound trivial, h.complete trivial⟩
+
+/-- **Prefix-entry soundness of `nodes.foldr (emitBufferDecl ctx.al) body`**:
+    any `DeclPath` stepping through all scope-owned declarations down to `body` at `(envIn, stIn)`
+    produces a valid `SimInv`, `ScopePreDone`, `SlideCarryInv`, and live-map extension at `(envIn, stIn)`. -/
+theorem scopeOwnedNodes_enter_declPath {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat}
+    (nodes : List BufferNode) {env envIn : Env} {live : LiveMap} {done : DonePred} {st stIn : RuntimeState}
+    (hSub : ∀ n ∈ nodes, n ∈ scopeOwnedNodes ctx.ap r) (hNd : (nodes.map (·.sym)).Nodup) (hNone : ∀ n ∈ nodes, live n.sym = none)
+    (hOrd : ∀ l₁ l₂ ch pa tr, nodes = l₁ ++ ch :: l₂ → pa ∈ l₂ → (ch.sym, pa.sym, tr) ∈ ctx.al.forest.parentOf → False)
+    (hParAvail : ∀ m ∈ nodes, ∀ p tr, (m.sym, p, tr) ∈ ctx.al.forest.parentOf →
+      ∀ pb, IsInternalBuf ctx.spec pb → pb.sym = p → (live p).isSome = true ∨ p ∈ nodes.map (·.sym))
+    (hBaseLe : stBaseLen ≤ st.heap.allocs.length)
+    (hNewEmpty : ∀ id : AllocId, stBaseLen ≤ id.id → ∀ a, st.heap.get? id = some a → ∀ key, a.cells key = none)
+    (hOwnedNew : ∀ v, (∃ n0, ctx.ap.findNode? v = some n0 ∧ n0.storeAt = r) →
+      ∀ info, live v = some info → ∀ id, info.rootBacking = .alloc id → ctx.al.forest.parentOf? v = none → stBaseLen ≤ id.id)
+    (hInv : SimInv ctx r env live done st) (hPre : ScopePreDone ctx r env done []) (hSlide : SlideCarryInv ctx r env done [])
+    (hPath : DeclPath ctx.rtEnv body envIn stIn (nodes.foldr (emitBufferDecl ctx.al) body) env st) :
+    ∃ live_f done_in,
+      SimInv ctx r envIn live_f done_in stIn ∧ ScopePreDone ctx r envIn done_in [] ∧ SlideCarryInv ctx r envIn done_in [] ∧
+      (∀ v, OkVarAtFoldScope ctx.fp r v → envIn v = env v) ∧
+      (∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → envIn v = env v) ∧
+      (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) ∧
+      (∀ n ∈ nodes, (live_f n.sym).isSome = true) ∧
+      (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) ∧
+      st.heap.allocs.length ≤ stIn.heap.allocs.length ∧ stIn.sems = st.sems := by
+  let Q : Env → RuntimeState → Prop := fun eI sI =>
+    ∃ live_f done_in,
+      SimInv ctx r eI live_f done_in sI ∧ ScopePreDone ctx r eI done_in [] ∧ SlideCarryInv ctx r eI done_in [] ∧
+      (∀ v, OkVarAtFoldScope ctx.fp r v → eI v = env v) ∧
+      (∀ v : Var, ctx.ap.nextVarId ≤ v.id → v.id < ctx.fp.nextVarId → eI v = env v) ∧
+      (∀ v, v ∉ nodes.map (·.sym) → live_f v = live v) ∧
+      (∀ n ∈ nodes, (live_f n.sym).isSome = true) ∧
+      (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) ∧
+      st.heap.allocs.length ≤ sI.heap.allocs.length ∧ sI.sems = st.sems
+  exact (scopeOwnedNodes_core (S := False) (C := False) (E := True) (Q := Q) (PostSems := fun _ => True) nodes
+    ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
+    fun env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 =>
+      ⟨fun h => h.elim, fun h => h.elim, fun _ {_ _} hP => by
+        obtain ⟨rfl, rfl⟩ := hP.here_inv
+        exact ⟨live_f, done_in, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩⟩).enter trivial hPath
 
 /-- **Unified soundness and completeness of `nodes.foldr (emitBufferDecl ctx.al) body`**
     (CPS-style over alias-depth-sorted `nodes`, packaged as `StmtSpec`). -/
@@ -705,11 +956,11 @@ theorem scopeOwnedNodes_spec {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseL
       (∀ n ∈ nodes, (live_f n.sym).isSome = true) → (∀ v c, v ∉ nodes.map (·.sym) → (done_in v c ↔ done v c)) → st.heap.allocs.length ≤ st_in.heap.allocs.length →
       StmtSpec ctx env_f st_in body (fun st_out => ∃ done_out, SimInv ctx r env_f live_f done_out st_out ∧ ScopePostDone ctx r live_f env_f done_in done_out ∧ st_in.heap.allocs.length ≤ st_out.heap.allocs.length)) :
     StmtSpec ctx env st (nodes.foldr (emitBufferDecl ctx.al) body)
-      (fun st' => ∃ done', SimInv ctx r env live done' st' ∧ ScopePostDone ctx r live env done done' ∧ st.heap.allocs.length ≤ st'.heap.allocs.length) := by
-  have h := scopeOwnedNodes_core (S := True) (C := True) nodes
-    ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
-    (fun env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 => let hs := hBody env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8; ⟨fun _ => hs.sound, fun _ => hs.complete⟩)
-  exact ⟨h.sound trivial, h.complete trivial⟩
+      (fun st' => ∃ done', SimInv ctx r env live done' st' ∧ ScopePostDone ctx r live env done done' ∧ st.heap.allocs.length ≤ st'.heap.allocs.length) :=
+  (scopeOwnedNodes_spec_sems (PostSems := fun _ => True) nodes hSub hNd hNone hOrd hParAvail hBaseLe hNewEmpty hOwnedNew hInv hPre hSlide
+    fun env_f live_f done_in st_in h1 h2 h3 h4 _ h5 h6 h7 h8 _ =>
+      (hBody env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8).conseq fun _ ⟨d, hI, hP, hL⟩ => ⟨d, hI, hP, hL, trivial⟩).conseq
+    fun _ ⟨d, hI, hP, hL, _⟩ => ⟨d, hI, hP, hL⟩
 
 /-- **Soundness of `nodes.foldr (emitBufferDecl ctx.al) body`** (CPS-style over alias-depth-sorted `nodes`). -/
 theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBaseLen : Nat} :
@@ -748,8 +999,12 @@ theorem scopeOwnedNodes_sound {ctx : SimCtx} {r : LoopRef} {body : Stmt} {stBase
         ScopePostDone ctx r live env done done' ∧
         st.heap.allocs.length ≤ st'.heap.allocs.length := by
   intro nodes env live done st st' hSub hNd hNone hOrd hParAvail hBaseLe hNewEmpty hOwnedNew hInv hPre hSlide hBody hEv
-  exact (scopeOwnedNodes_core (S := True) (C := False) nodes ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
-    fun env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 => ⟨fun _ st_out hEvB => hBody env_f live_f done_in st_in st_out h1 h2 h3 h4 h5 h6 h7 h8 hEvB, fun h => h.elim⟩).sound trivial st' hEv
+  obtain ⟨done', hI, hP, hL, _⟩ := (scopeOwnedNodes_core (S := True) (C := False) (E := False) (Q := fun _ _ => True) (PostSems := fun _ => True) nodes
+    ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
+    fun env_f live_f done_in st_in h1 h2 h3 h4 _ h5 h6 h7 h8 _ =>
+      ⟨fun _ st_out hEvB => let ⟨d, hi, hp, hl⟩ := hBody env_f live_f done_in st_in st_out h1 h2 h3 h4 h5 h6 h7 h8 hEvB; ⟨d, hi, hp, hl, trivial⟩,
+       fun h => h.elim, fun h => h.elim⟩).sound trivial st' hEv
+  exact ⟨done', hI, hP, hL⟩
 
 /-- **Completeness / Progress of `nodes.foldr (emitBufferDecl ctx.al) body`** (CPS-style,
     returning `EvalStmtValid` for `aliasInPlace_complete`). -/
@@ -782,8 +1037,9 @@ theorem scopeOwnedNodes_complete {ctx : SimCtx} (cctx : CompleteCtx ctx) {r : Lo
         ∃ st_out, EvalStmtValid ctx.opEnv ctx.spec ctx.rtEnv env_f st_in body (.ok st_out)) →
       ∃ st', EvalStmtValid ctx.opEnv ctx.spec ctx.rtEnv env st (nodes.foldr (emitBufferDecl ctx.al) body) (.ok st') := by
   intro nodes env live done st hSub hNd hNone hOrd hParAvail hBaseLe hNewEmpty hOwnedNew hInv hPre hSlide hBody
-  exact (scopeOwnedNodes_core (S := False) (C := True) nodes ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
-    fun env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8 => ⟨fun h => h.elim, fun _ _ => hBody env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8⟩).complete trivial cctx
+  exact (scopeOwnedNodes_core (S := False) (C := True) (E := False) (Q := fun _ _ => True) (PostSems := fun _ => True) nodes
+    ⟨hSub, hNd, hNone, hOrd, hParAvail, hBaseLe, hNewEmpty, hOwnedNew, hInv, hPre, hSlide⟩
+    fun env_f live_f done_in st_in h1 h2 h3 h4 _ h5 h6 h7 h8 _ => ⟨fun h => h.elim, fun _ _ => hBody env_f live_f done_in st_in h1 h2 h3 h4 h5 h6 h7 h8, fun h => h.elim⟩).complete trivial cctx
 
 end
 

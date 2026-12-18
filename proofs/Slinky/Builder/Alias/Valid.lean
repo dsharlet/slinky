@@ -164,6 +164,14 @@ structure AliasEdgeMutRootProps (fp : FoldedPipeline) (af : AliasForest)
     fp.rawBoundsAt parent.storeAt childSym = some childAtPar →
     fp.rawBoundsAt parent.storeAt parentSym = some parentOrig →
     AliasEdgeMutRootBoundsProps af parentSym tr parent sf sinp childAtPar parentOrig
+  parallel_loops_safe : ∀ r, 1 ≤ r → r < fp.base.spec.loops.size →
+    fp.base.spec.loops.Ancestor parent.storeAt (fp.base.spec.loops.parentOf r) →
+    (fp.base.spec.loops.Ancestor r (fp.base.resolved.storeAt childSym) ∨
+      fp.base.spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id)) →
+    fp.isStaticSerialLoop r = false →
+    tr.isPadded = false ∧
+    ∀ rC rP, fp.rawBoundsAt r childSym = some rC → fp.rawBoundsAt r parentSym = some rP →
+      proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP = true
 
 /-- Full per-edge semantic & structural invariants given resolved witnesses `(child, parent, sf, sinp, o)`. -/
 structure AliasEdgeProps (spec : PipelineSpec) (fp : FoldedPipeline) (af : AliasForest)

@@ -185,15 +185,15 @@ variable {n₀ : Nat} {idA idAOrig idB : AllocId} {bufBOpt bufBOrig : BufferVal}
   {stOpt stOrig : RuntimeState} {envOpt envOrig : Env}
   {fnEnv : PureExprEnv} {td : TaskId → Bool}
 
-private abbrev EvalPair {α : Type} (ev : Env → RuntimeState → Except EvalError (α × RuntimeState))
+abbrev EvalPair {α : Type} (ev : Env → RuntimeState → Except EvalError (α × RuntimeState))
     (stOpt stOrig : RuntimeState) (envOpt envOrig : Env) : Prop :=
   (∀ {v s}, ev envOpt stOpt = .ok (v, s) → s = stOpt ∧ ev envOrig stOrig = .ok (v, stOrig)) ∧
   (∀ {v s}, ev envOrig stOrig = .ok (v, s) → s = stOrig ∧ ev envOpt stOpt = .ok (v, stOpt))
 
-private abbrev ViewAliases (aliasesA : List Var) (sym src : Var) : List Var :=
+abbrev ViewAliases (aliasesA : List Var) (sym src : Var) : List Var :=
   if varIn aliasesA src then sym :: aliasesA.filter (· != sym) else aliasesA
 
-private abbrev ViewBranch (aliasesA aliasesB : List Var) (sym src : Var) (body : Stmt) : Bool :=
+abbrev ViewBranch (aliasesA aliasesB : List Var) (sym src : Var) (body : Stmt) : Bool :=
   if varIn aliasesA src then
     !varIn aliasesB sym && checkBodyBForInPlace (sym :: aliasesA.filter (· != sym)) aliasesB body
   else
@@ -254,7 +254,7 @@ section WithInv
 variable (hInv : Phase1Inv n₀ idA idAOrig idB bufBOpt bufBOrig aliasesA aliasesB φ stOpt stOrig envOpt envOrig)
 include hInv
 
-private theorem phase1_view {sym src : Var} {body : Stmt} {srcOpt srcOrig : BufferVal}
+theorem phase1_view {sym src : Var} {body : Stmt} {srcOpt srcOrig : BufferVal}
     {f : BufferVal → BufferVal}
     (hSrcNB : varIn aliasesB src = false) (hBranch : ViewBranch aliasesA aliasesB sym src body = true)
     (hLOpt : envOpt.lookupBuf src = some srcOpt) (hLOrig : envOrig.lookupBuf src = some srcOrig)
@@ -275,21 +275,21 @@ private theorem phase1_view {sym src : Var} {body : Stmt} {srcOpt srcOrig : Buff
     (fun _ h => (hBk srcOpt).elim (· ▸ h) (fun hN => by rw [hN] at h; cases h))
     (fun _ h => (hBk srcOrig).elim (· ▸ h) (fun hN => by rw [hN] at h; cases h)) hRange hDec.2.1⟩
 
-private theorem phase1_evalIntExpr {e : Expr}
+theorem phase1_evalIntExpr {e : Expr}
     (hP : isPureExpr e = true) (hNB : exprMentionsAnyVar aliasesB e = false) :
     EvalPair (fun env st => evalIntExpr fnEnv td env st e) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalIntExpr fnEnv td env st e),
     (fun env st => evalIntExpr_env_congr_mentions fnEnv td st (fun _ hv => eraseVars_eq_of_not_any hNB env hv)),
     (evalIntExpr_rel fnEnv td (stOpt := stOpt) (stOrig := stOrig) hP hInv.env_noB_rel.val_rel)
 
-private theorem phase1_evalOptIntExpr {e? : Option Expr} {defVal : Int}
+theorem phase1_evalOptIntExpr {e? : Option Expr} {defVal : Int}
     (hP : isPureOptExpr e? = true) (hNB : optExprMentionsAny aliasesB e? = false) :
     EvalPair (fun env st => evalOptIntExpr fnEnv td env st e? defVal) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalOptIntExpr fnEnv td env st e? defVal),
     (fun env st => by cases e? with | none => rfl | some _ => exact evalIntExpr_env_congr_mentions fnEnv td st (fun _ hv => eraseVars_eq_of_not_any hNB env hv)),
     (evalOptIntExpr_rel fnEnv td (stOpt := stOpt) (stOrig := stOrig) defVal hP hInv.env_noB_rel.val_rel)
 
-private theorem phase1_evalDimExprs {dims : List DimExpr} {ds df : Int}
+theorem phase1_evalDimExprs {dims : List DimExpr} {ds df : Int}
     (hP : dims.all isPureDimExpr = true) (hNB : dims.any (dimExprMentionsAny aliasesB) = false) :
     EvalPair (fun env st => evalDimExprs fnEnv td env st dims ds df) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalDimExprs fnEnv td env st dims ds df),
@@ -297,7 +297,7 @@ private theorem phase1_evalDimExprs {dims : List DimExpr} {ds df : Int}
       (fun _ hv => eraseVars_eq_of_not_list_any (p := dimExprMentionsVar) hNB env hv)),
     (evalDimExprs_rel fnEnv td (stOpt := stOpt) (stOrig := stOrig) ds df hP hInv.env_noB_rel.val_rel)
 
-private theorem phase1_evalOptIntervalList {bounds : BoxExpr}
+theorem phase1_evalOptIntervalList {bounds : BoxExpr}
     (hP : bounds.all isPureIntervalExpr = true) (hNB : bounds.any (intervalMentionsAny aliasesB) = false) :
     EvalPair (fun env st => evalOptIntervalList fnEnv td env st bounds) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalOptIntervalList fnEnv td env st bounds),
@@ -305,7 +305,7 @@ private theorem phase1_evalOptIntervalList {bounds : BoxExpr}
       (fun _ hv => eraseVars_eq_of_not_list_any (p := intervalMentionsVar) hNB env hv)),
     (evalOptIntervalList_rel fnEnv td (stOpt := stOpt) (stOrig := stOrig) hP hInv.env_noB_rel.val_rel)
 
-private theorem phase1_evalIntervalWithDefault {bounds : IntervalExpr} {defIv : Interval}
+theorem phase1_evalIntervalWithDefault {bounds : IntervalExpr} {defIv : Interval}
     (hP : isPureIntervalExpr bounds = true) (hNB : intervalMentionsAny aliasesB bounds = false) :
     EvalPair (fun env st => evalIntervalExprWithDefault fnEnv td env st bounds defIv) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalIntervalExprWithDefault fnEnv td env st bounds defIv),
@@ -313,7 +313,7 @@ private theorem phase1_evalIntervalWithDefault {bounds : IntervalExpr} {defIv : 
       (fun _ hv => eraseVars_eq_of_not_any hNB env hv)),
     (evalIntervalExprWithDefault_rel fnEnv td (stOpt := stOpt) (stOrig := stOrig) defIv hP hInv.env_noB_rel.val_rel)
 
-private theorem phase1_evalOptIntExprList {atCoords : List (Option Expr)}
+theorem phase1_evalOptIntExprList {atCoords : List (Option Expr)}
     (hP : isPureExprOptList atCoords = true) (hNB : exprOptListMentionsAny aliasesB atCoords = false) :
     EvalPair (fun env st => evalOptIntExprList fnEnv td env st atCoords) stOpt stOrig envOpt envOrig := by
   mk_eval_pair (fun env st => evalOptIntExprList fnEnv td env st atCoords),
@@ -400,7 +400,7 @@ private theorem phase1_makeBuffer_build {sym : Var} {baseE? : Option Expr} {esV 
     exact ⟨fun h hV => by cases h; exact ⟨bufOrig, rfl, by unfold BufferVal.validate at hV ⊢; rw [← hMR.1, ← hMR.2.1]; exact hV, hInv1⟩,
            fun h hV => by cases h; exact ⟨bufOpt, rfl, by unfold BufferVal.validate at hV ⊢; rw [hMR.1, hMR.2.1]; exact hV, hInv1⟩⟩
 
-private theorem phase1_makeBuffer_opt {sym : Var} {baseE? : Option Expr} {esV : Int}
+theorem phase1_makeBuffer_opt {sym : Var} {baseE? : Option Expr} {esV : Int}
     {rawDims : List DimVal} {st2Opt : RuntimeState} {baseOpt? : Option RuntimeVal} {bufOpt : BufferVal}
     (hSymNB : varIn aliasesB sym = false) (hPureBase : isPureOptExpr baseE? = true)
     (hBaseNA : optExprMentionsAny aliasesA baseE? = false) (hBaseNB : optExprMentionsAny aliasesB baseE? = false)
@@ -440,7 +440,7 @@ private theorem phase1_makeBuffer_orig {sym : Var} {baseE? : Option Expr} {esV :
       (fun p hp => (hProps p hp).2)).2 hBuildOrig hValOrig
   exact ⟨rfl, baseOpt?, bufOpt, hBaseOpt, hBuildOpt, hValOpt, hInv1⟩
 
-private theorem phase1_let_step {lets : List (Var × Expr)}
+theorem phase1_let_step {lets : List (Var × Expr)}
     (hPureLets : isPureExprLets lets = true)
     (hNoBound : lets.any (fun (w, _) => varIn aliasesA w || varIn aliasesB w) = false)
     (hNoMA : exprLetsMentionsAny aliasesA lets = false)

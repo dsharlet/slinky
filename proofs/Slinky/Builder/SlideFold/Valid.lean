@@ -208,7 +208,7 @@ structure SlideDimValid (spec : PipelineSpec) (fp : FoldedPipeline)
       evalPureInterval fnEnv (envAt (x - stepVal)) rawD = .ok (some pLo, some pHi) →
       evalPureInterval fnEnv (envAt x) rawD = .ok (some rLo, some rHi) →
       evalPureInterval fnEnv (envAt x) curD = .ok (some sLo, some rHi) →
-      sLo ≤ max rLo (pHi + 1)
+      sLo = max rLo (pHi + 1)
 
 /-- Per-slid-buffer soundness, other-dimension independence, monotonicity, and coverage invariants. -/
 structure SlideInfoValid (spec : PipelineSpec) (fp : FoldedPipeline)
@@ -254,6 +254,66 @@ structure BufFoldValid (spec : PipelineSpec) (fp : FoldedPipeline)
     DimFoldValid spec fp b bf d fi
   slideInfo : ∀ si, bf.slideInfo? = some si → SlideInfoValid spec fp b si
 
+/-- Per-loop concurrency safety & ring-buffer separation invariants certified for `scheduleConcurrency`. -/
+structure ScopeConcValid (spec : PipelineSpec) (fp : FoldedPipeline)
+    (r : LoopRef) (sa : ScopeAnalysis) (sfi : ScopeFoldInfo) (sci : ScopeConcInfo) : Prop where
+  ref_eq : sci.ref = r
+  effectiveMaxWorkers_safe : ExprSafe (OkVarAtScope spec fp.base.resolved fp.base.sanitizer 0) sci.effectiveMaxWorkers
+  effectiveMaxWorkers_eval : ∀ fnEnv env mw,
+    evalPureInt fnEnv env sa.maxWorkers = .ok mw →
+    ∃ mw', evalPureInt fnEnv env sci.effectiveMaxWorkers = .ok mw'
+  mode_trichotomy :
+    (sci.dataParallel = false ∧ sci.syncStages = 0 ∧ sci.effectiveMaxWorkers = .const 1 ∧
+      sci.semSym? = none ∧ sci.semInitVar? = none) ∨
+    (sci.dataParallel = true ∧ sci.syncStages = 0 ∧ sci.effectiveMaxWorkers = sa.maxWorkers ∧
+      sci.semSym? = none ∧ sci.semInitVar? = none ∧ sfi.dataParallel = true) ∨
+    (sci.dataParallel = false ∧ 2 ≤ sci.syncStages ∧
+      sci.syncStages ≤ (fp.base.resolved.scopeItems r).length ∧
+      sci.effectiveMaxWorkers = .const sci.syncStages ∧
+      ∃ semSym initVar, sci.semSym? = some semSym ∧ sci.semInitVar? = some initVar ∧ semSym ≠ initVar)
+  crops_noFold : isStaticSerial sci.effectiveMaxWorkers = false →
+    ∀ buf dim, (buf, dim) ∈ fp.base.resolved.loopCrops r →
+      ∀ d fi, fp.dimFoldAt buf d = some fi → ¬ spec.loops.Ancestor r fi.loopRef
+  cropNodes_noDescFold : isStaticSerial sci.effectiveMaxWorkers = false →
+    ∀ n ∈ loopCropNodes fp.base r, ∀ d fi, fp.dimFoldAt n.sym d = some fi →
+      (sci.dataParallel = true → ¬ spec.loops.Ancestor r fi.loopRef) ∧
+      (sci.dataParallel = false → fi.loopRef = r ∨ ¬ spec.loops.Ancestor r fi.loopRef)
+  cropNodes_disjoint : isStaticSerial sci.effectiveMaxWorkers = false →
+    ∀ n ∈ loopCropNodes fp.base r,
+      (2 ≤ sci.syncStages ∧ ∃ si, fp.slideInfoOf n.sym = some si ∧ si.loopRef = r) ∨
+      (∃ (rawB : BoxExpr) (d : Nat) (rawD : IntervalExpr), fp.rawBoundsAt r n.sym = some rawB ∧ rawB[d]? = some rawD ∧
+        ∀ fnEnv parEnv stepVal lbLo lbHi,
+          FoldIntEnv fp (spec.loops.parentOf r) parEnv →
+          evalPureInt fnEnv parEnv sa.step = .ok stepVal → 0 < stepVal →
+          evalPureInterval fnEnv parEnv sfi.loopBounds = .ok (some lbLo, some lbHi) →
+          let envAt : Int → Env := fun x =>
+            match sfi.origMinVar? with
+            | some mv => (parEnv.set mv (.int lbLo)).set sa.loopVar (.int x)
+            | none => parEnv.set sa.loopVar (.int x)
+          ∀ x₁ x₂ rLo₁ rHi₁ rLo₂ rHi₂, x₁ + stepVal ≤ x₂ →
+            evalPureInterval fnEnv (envAt x₁) rawD = .ok (some rLo₁, some rHi₁) →
+            evalPureInterval fnEnv (envAt x₂) rawD = .ok (some rLo₂, some rHi₂) →
+            rHi₁ < rLo₂)
+  folded_ring_sep : 2 ≤ sci.syncStages →
+    ∀ n ∈ loopCropNodes fp.base r, ∀ d fi, fp.dimFoldAt n.sym d = some fi → fi.loopRef = r →
+      ∀ rawB curB, fp.rawBoundsAt r n.sym = some rawB → fp.curBoundsAt r n.sym = some curB →
+        ∀ fnEnv parEnv stepVal lbLo lbHi,
+          FoldIntEnv fp (spec.loops.parentOf r) parEnv →
+          evalPureInt fnEnv parEnv sa.step = .ok stepVal → 0 < stepVal →
+          evalPureInterval fnEnv parEnv sfi.loopBounds = .ok (some lbLo, some lbHi) →
+          let envAt : Int → Env := fun x =>
+            match sfi.origMinVar? with
+            | some mv => (parEnv.set mv (.int lbLo)).set sa.loopVar (.int x)
+            | none => parEnv.set sa.loopVar (.int x)
+          ∀ (k₁ k₂ : Nat) eRaw₁ eCur₂ rLo₁ rHi₁ cLo₂ cHi₂,
+            k₁ < k₂ → k₂ - k₁ < sci.syncStages →
+            evalPureBox fnEnv (envAt (lbLo + (k₁ : Int) * stepVal)) rawB = .ok eRaw₁ →
+            evalPureBox fnEnv (envAt (lbLo + (k₂ : Int) * stepVal)) curB = .ok eCur₂ →
+            eRaw₁[d]? = some (some rLo₁, some rHi₁) →
+            eCur₂[d]? = some (some cLo₂, some cHi₂) →
+            ∀ x y : Int, rLo₁ ≤ x → x ≤ rHi₁ → cLo₂ ≤ y → y ≤ cHi₂ →
+              x < y ∧ y - x < fi.factor ∧ slinkyMod x fi.factor ≠ slinkyMod y fi.factor
+
 /-- Semantic invariant bundle certified for `slideAndFold`. -/
 structure FoldedValid (spec : PipelineSpec) (fp : FoldedPipeline) : Prop where
   base_valid : AnalyzedValid spec fp.base
@@ -266,6 +326,16 @@ structure FoldedValid (spec : PipelineSpec) (fp : FoldedPipeline) : Prop where
   scopeFolds_complete : ∀ r, 1 ≤ r → r < spec.loops.size →
     ∃ sfi sa, fp.findScopeFold? r = some sfi ∧ fp.base.findScope? r = some sa ∧
       ScopeFoldValid spec fp r sfi
+  scopeConcs_len : fp.scopeConcs.length = spec.loops.size - 1
+  scopeConcs_refs : ∀ k < fp.scopeConcs.length, ∃ sci, fp.scopeConcs[k]? = some sci ∧ sci.ref = k + 1
+  scopeConcs_complete : ∀ r, 1 ≤ r → r < spec.loops.size →
+    ∃ sa sfi sci, fp.base.findScope? r = some sa ∧ fp.findScopeFold? r = some sfi ∧
+      fp.findScopeConc? r = some sci ∧ ScopeConcValid spec fp r sa sfi sci
+  semVars_nodup : (fp.scopeConcs.flatMap fun sc => sc.semSym?.toList ++ sc.semInitVar?.toList).Nodup
+  semVars_range : ∀ sc ∈ fp.scopeConcs, ∀ v ∈ sc.semSym?.toList ++ sc.semInitVar?.toList,
+    fp.base.nextVarId ≤ v.id ∧ v.id < fp.nextVarId
+  semVars_disjoint_origMinVars : ∀ sc ∈ fp.scopeConcs, ∀ v ∈ sc.semSym?.toList ++ sc.semInitVar?.toList,
+    ∀ sfi ∈ fp.scopeFolds, ∀ mv, sfi.origMinVar? = some mv → mv.id < v.id
   bounds_complete : ∀ r < spec.loops.size, ∀ b ∈ spec.buffers,
     ∃ rawB curB, fp.rawBoundsAt r b.sym = some rawB ∧ fp.curBoundsAt r b.sym = some curB ∧
       rawB.length = b.dims.length ∧ curB.length = b.dims.length ∧
@@ -282,6 +352,30 @@ structure FoldedValid (spec : PipelineSpec) (fp : FoldedPipeline) : Prop where
   bufFolds_map : fp.bufFolds.map (·.sym) = spec.buffers.map (·.sym)
   bufFolds_valid : ∀ b ∈ spec.buffers, ∃ bf, fp.findBufFold? b.sym = some bf ∧
     BufFoldValid spec fp b bf
+
+/-- Direct `ScopeConcValid` lookup when `fp.findScopeConc? r = some sci` is already known. -/
+theorem FoldedValid.scopeConcValid {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {r : LoopRef} (hr1 : 1 ≤ r) (hrLt : r < spec.loops.size)
+    {sa : ScopeAnalysis} {sfi : ScopeFoldInfo} {sci : ScopeConcInfo}
+    (hsa : fp.base.findScope? r = some sa) (hsfi : fp.findScopeFold? r = some sfi)
+    (hsci : fp.findScopeConc? r = some sci) :
+    ScopeConcValid spec fp r sa sfi sci := by
+  obtain ⟨sa', sfi', sci', hsa', hsfi', hsci', hscv⟩ := hf.scopeConcs_complete r hr1 hrLt
+  rw [hsa'] at hsa; cases hsa; rw [hsfi'] at hsfi; cases hsfi; rw [hsci'] at hsci; cases hsci; exact hscv
+
+/-- Any semaphore variable allocated by `scheduleConcurrency` is strictly outside `OkVarAtFoldScope fp r`. -/
+theorem FoldedValid.semVar_not_okVarAtFoldScope {spec : PipelineSpec} {fp : FoldedPipeline}
+    (hf : FoldedValid spec fp) {sc : ScopeConcInfo} (hsc : sc ∈ fp.scopeConcs)
+    {v : Var} (hvMem : v ∈ sc.semSym?.toList ++ sc.semInitVar?.toList) {r : LoopRef} :
+    ¬ OkVarAtFoldScope fp r v := by
+  intro hOk
+  obtain ⟨hGeBase, _⟩ := hf.semVars_range sc hsc v hvMem
+  rcases hOk with hScope | ⟨a, sfi, mv, _, _, hFind, hOmv, rfl⟩
+  · have hLt := hScope.1
+    have hLe := hf.base_valid.san_next_le
+    omega
+  · have hLt := hf.semVars_disjoint_origMinVars sc hsc v hvMem sfi (List.mem_of_find?_eq_some hFind) v hOmv
+    omega
 
 /-- Direct `ScopeFoldValid` lookup when `fp.findScopeFold? r = some sfi` is already known. -/
 theorem FoldedValid.scopeFoldValid {spec : PipelineSpec} {fp : FoldedPipeline}

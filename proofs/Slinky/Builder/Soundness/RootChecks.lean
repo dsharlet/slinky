@@ -580,7 +580,7 @@ private theorem isPureExpr_finiteIntervalCoverCheck {L R : Expr} {ivs : List (Ex
     simp only [Expr.le, isPureExpr, Bool.and_eq_true, hpR, hpL, hpb, true_and, and_true]
     exact hpPt (.add b (.const 1)) (by simp [Expr.add, isPureExpr, hpb])⟩
 
-private def extCopyCoverPerFunc (ap : AnalyzedPipeline) (sf : SanitizedFunc) : List Stmt :=
+def extCopyCoverPerFunc (ap : AnalyzedPipeline) (sf : SanitizedFunc) : List Stmt :=
   match sf.orig.kind, sf.orig.outputs with
   | .copy _ false, [o] =>
     if o.buffer ∈ ap.spec.outputs then
@@ -612,9 +612,9 @@ private def extCopyCoverPerFunc (ap : AnalyzedPipeline) (sf : SanitizedFunc) : L
       | none => []
   | _, _ => []
 
-private def extCopyCoverChecks (ap : AnalyzedPipeline) : List Stmt := ap.sanFuncs.flatMap (extCopyCoverPerFunc ap)
+def extCopyCoverChecks (ap : AnalyzedPipeline) : List Stmt := ap.sanFuncs.flatMap (extCopyCoverPerFunc ap)
 
-private theorem emitExtCopyCoverChecks_eq (ap : AnalyzedPipeline) (body : Stmt) :
+theorem emitExtCopyCoverChecks_eq (ap : AnalyzedPipeline) (body : Stmt) :
     emitExtCopyCoverChecks ap body = if (extCopyCoverChecks ap).isEmpty then body else Stmt.mkBlock (extCopyCoverChecks ap ++ [body]) := rfl
 
 private def ExtCoverIvs (cov? : Option ExtCopyCoverKind) (d : Nat) (ivs : List (Expr × Expr)) : Prop :=
@@ -725,7 +725,7 @@ private theorem mem_extCopyCoverChecks_elim {P : Expr → Prop}
   · split at hsF <;> try simp only [List.not_mem_nil] at hsF
     rename_i outBoxes hOB; obtain ⟨sinp, hsinp, hsm⟩ := List.mem_flatMap.mp hsF; exact doConst hOB hsinp hsm
 
-private theorem extCopyCoverChecks_pure :
+theorem extCopyCoverChecks_pure :
     ∀ s ∈ extCopyCoverChecks ap, ∃ c, s = .check c ∧ isPureExpr c = true := fun _ hs =>
   mem_extCopyCoverChecks_elim ha
     (fun hsf hk ho hOut _ _ hObS hCov hget => by

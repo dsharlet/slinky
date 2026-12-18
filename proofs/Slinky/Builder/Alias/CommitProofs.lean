@@ -462,7 +462,15 @@ private def MutOk (_ : Ctx) (af' : AliasForest) : Prop :=
       (∀ d fi, fp.dimFoldAt parentSym d = some fi → allConsumersInLoop fp.base fi.loopRef childSym = true) ∧
       (∀ si, fp.slideInfoOf parentSym = some si → allConsumersInLoop fp.base si.loopRef childSym = true)) ∧
     (∀ cAP pO, fp.rawBoundsAt parent.storeAt childSym = some cAP → fp.rawBoundsAt parent.storeAt parentSym = some pO →
-      AliasEdgeMutRootBoundsProps af' parentSym tr parent sf sinp cAP pO)
+      AliasEdgeMutRootBoundsProps af' parentSym tr parent sf sinp cAP pO) ∧
+    (∀ r, 1 ≤ r → r < fp.base.spec.loops.size →
+      fp.base.spec.loops.Ancestor parent.storeAt (fp.base.spec.loops.parentOf r) →
+      (fp.base.spec.loops.Ancestor r (fp.base.resolved.storeAt childSym) ∨
+        fp.base.spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id)) →
+      fp.isStaticSerialLoop r = false →
+      tr.isPadded = false ∧
+      ∀ rC rP, fp.rawBoundsAt r childSym = some rC → fp.rawBoundsAt r parentSym = some rP →
+        proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP = true)
 
 private theorem rootChild (ctx : Ctx) : af.findRoot childSym = childSym := findRoot_of_parentOf?_none ctx.hBasic.2.1
 private theorem parRootNeChild (ctx : Ctx) : af.findRoot parentSym ≠ childSym := fun h => ctx.hBasic.2.2.1 (ctx.rootChild.trans h.symm)
@@ -571,7 +579,8 @@ private theorem preserveOldEdges (ctx : Ctx) {af' : AliasForest} (hPar : af'.par
             foldOrSlide_forward := fun h => absurd h hNoFoldBoth, foldOrSlide_unpadded := fun h => absurd h hNoFoldBoth, foldOrSlide_parentUnaliased := fun h => absurd h hNoFoldBoth
             foldOrSlide_notLoopCropped := fun h => absurd h hNoFoldBoth, foldOrSlide_foldConsumers := fun h => absurd h hNoFoldBoth, foldOrSlide_slideConsumers := fun h => absurd h hNoFoldBoth
             boundsProps := fun cAP pO h1 h2 => let hB := hOldNonExt.boundsProps cAP pO h1 h2
-              ⟨hB.multiInput_safe, hB.bwd_outputCrop_sub, fun _ => hB.notGrown_sub_orig (by simp [hTrOldNotPad]), fun pPhys hP => hB.covers_phys pPhys (hPhysP ▸ hP)⟩ } }
+              ⟨hB.multiInput_safe, hB.bwd_outputCrop_sub, fun _ => hB.notGrown_sub_orig (by simp [hTrOldNotPad]), fun pPhys hP => hB.covers_phys pPhys (hPhysP ▸ hP)⟩
+            parallel_loops_safe := hOldNonExt.parallel_loops_safe } }
     have hEkO := ep.emitKind_valid; unfold AliasEdgeEmitKindValid at hEkO ⊢
     cases hEt : trOld.emitKind <;> simp only [hEt] at hEkO ⊢ <;> try exact hEkO
     obtain ⟨hRnNO, hParDiag, hEkDiag⟩ := hShiftSub (List.any_eq_true.mpr ⟨(cOld, pOld, trOld), hOldMem, by simp [hROld, hEt]⟩)
@@ -636,7 +645,7 @@ private theorem makeNewEdge (ctx : Ctx) {af' : AliasForest} (hPar : af'.parentOf
         (ctx.diagUnch hPar parentSym ctx.parRootNeChild).trans hEkSpec.2.2.2.2.2.1, fun d hd => (hInhProps d hd).1, fun d hd => (hInhProps d hd).2⟩
   · rw [hPRootEq] at hRn; have hNE := hNonExtClause rn hRn hNI hNC
     refine
-      { noCrop_false := ?_, rootFold_shifted := ?_, boundsProps := hNE.2
+      { noCrop_false := ?_, rootFold_shifted := ?_, boundsProps := hNE.2.1, parallel_loops_safe := hNE.2.2
         foldOrSlide_forward := fun h => (hNE.1 (hPRootEq ▸ h)).1, foldOrSlide_unpadded := fun h => (hNE.1 (hPRootEq ▸ h)).2.1
         foldOrSlide_parentUnaliased := fun h => (hNE.1 (hPRootEq ▸ h)).2.2.1, foldOrSlide_notLoopCropped := fun h => (hNE.1 (hPRootEq ▸ h)).2.2.2.1
         foldOrSlide_foldConsumers := fun h => (hNE.1 (hPRootEq ▸ h)).2.2.2.2.1, foldOrSlide_slideConsumers := fun h => (hNE.1 (hPRootEq ▸ h)).2.2.2.2.2 }
@@ -731,6 +740,14 @@ private theorem finishNoGrow (ctx : Ctx) (hCNG : childSym ∉ af.wasGrown) (hCNo
 /-- Specialized finisher for all 4 unfolded mutable non-growing branches (6a-nogrow, 6b, 6c, 6d). -/
 private theorem finishUnfoldedNoGrow (ctx : Ctx) (hRnNI : rootNode.isInput = false) (hRnNC : rootNode.isConstant = false)
     (hExtOutTot : rootNode.isOutput = true → treeProducersTotalForExtOut spec af childSym = true)
+    (hParSafe : ∀ r, 1 ≤ r → r < fp.base.spec.loops.size →
+      fp.base.spec.loops.Ancestor parent.storeAt (fp.base.spec.loops.parentOf r) →
+      (fp.base.spec.loops.Ancestor r (fp.base.resolved.storeAt childSym) ∨
+        fp.base.spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id)) →
+      fp.isStaticSerialLoop r = false →
+      tr.isPadded = false ∧
+      ∀ rC rP, fp.rawBoundsAt r childSym = some rC → fp.rawBoundsAt r parentSym = some rP →
+        proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP = true)
     (hNoFoldC : hasAnyFoldOrSlide fp childSym = false) (hRnNoFold : hasAnyFoldOrSlide fp (af.findRoot parentSym) = false)
     (hParNoFold : hasAnyFoldOrSlide fp parentSym = false) (hCNG : childSym ∉ af.wasGrown)
     (hPadNew : tr.isPadded = true → treeHasNoPaddedChild af (af.findRoot parentSym) = true ∧ treeHasNoPaddedChild af childSym = true)
@@ -744,10 +761,18 @@ private theorem finishUnfoldedNoGrow (ctx : Ctx) (hRnNI : rootNode.isInput = fal
   ctx.finishNoGrow hCNG hNoFoldC hPadNew hUnpadChain hExtOutTot hChainCase (ctx.extOkOfMut hRnNI hRnNC) hPadClause
     (fun _ _ _ _ => ⟨fun hF => by simp [hRnNoFold, hParNoFold] at hF, fun cAP pO hCAP hPO => by
       rw [ctx.hParOrig.1, Option.some.injEq] at hPO; subst pO
-      obtain ⟨hSub, hMI, hOC⟩ := hBounds cAP hCAP; exact ⟨hMI, hOC, fun _ => hSub, ctx.covers_phys_of_subset cAP hCAP hSub⟩⟩)
+      obtain ⟨hSub, hMI, hOC⟩ := hBounds cAP hCAP; exact ⟨hMI, hOC, fun _ => hSub, ctx.covers_phys_of_subset cAP hCAP hSub⟩, hParSafe⟩)
 
 /-- Branch 6a-grow finisher: forward padded copy that grows internal root `parentSym`. -/
 private theorem finishGrow (ctx : Ctx) (hRnNI : rootNode.isInput = false) (hRnNO : rootNode.isOutput = false) (hRnNC : rootNode.isConstant = false)
+    (hParSafe : ∀ r, 1 ≤ r → r < fp.base.spec.loops.size →
+      fp.base.spec.loops.Ancestor parent.storeAt (fp.base.spec.loops.parentOf r) →
+      (fp.base.spec.loops.Ancestor r (fp.base.resolved.storeAt childSym) ∨
+        fp.base.spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id)) →
+      fp.isStaticSerialLoop r = false →
+      tr.isPadded = false ∧
+      ∀ rC rP, fp.rawBoundsAt r childSym = some rC → fp.rawBoundsAt r parentSym = some rP →
+        proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP = true)
     (hNoFoldC : hasAnyFoldOrSlide fp childSym = false) (hRnNoFold : hasAnyFoldOrSlide fp (af.findRoot parentSym) = false) (hParNoFold : hasAnyFoldOrSlide fp parentSym = false)
     (hParNG : parentSym ∉ af.wasGrown) (hPadT : tr.isPadded = true) (hFwdT : tr.isForward = true)
     (hNoPadBoth : treeHasNoPaddedChild af (af.findRoot parentSym) = true ∧ treeHasNoPaddedChild af childSym = true)
@@ -814,7 +839,7 @@ private theorem finishGrow (ctx : Ctx) (hRnNI : rootNode.isInput = false) (hRnNO
         refine ⟨fun hm => absurd (hMultiSpec hm).2 (by simp [hPadT]), fun _ hp => by simp [hPadT] at hp,
           fun hNG => absurd ⟨hFwdT, hPadT, List.mem_cons_self⟩ hNG, fun pPhys hP fnEnv env => by
             rw [hPhSelf] at hP; subst pPhys
-            exact boxUnion_boxEvalCovers_right (ctx.hParOrig.2.1.trans hMLen.symm) hParBnd hMBnd (boxSafe_to_true ctx.hParOrig.2.2.1) (boxSafe_to_true hMSafe)⟩⟩)
+            exact boxUnion_boxEvalCovers_right (ctx.hParOrig.2.1.trans hMLen.symm) hParBnd hMBnd (boxSafe_to_true ctx.hParOrig.2.2.1) (boxSafe_to_true hMSafe)⟩, hParSafe⟩)
   · exact ctx.preserveOldEdges (af' := af') rfl hElim
       (fun v hv => by
         have hvNeP : v ≠ parentSym := fun hEq => by
@@ -912,8 +937,33 @@ theorem tryCommitAlias_preserves {spec : PipelineSpec} {fp : FoldedPipeline} {af
     | false =>
       -- Branches 5 & 6: Mutable (internal or external output) root.
       simp only [hExtRoot, Bool.false_eq_true, ↓reduceIte, if_none_left] at hCommit
-      rcases hCommit with ⟨hExtOutBad, hNoFoldC, hCommit⟩; peel_bool hExtRoot; obtain ⟨hRnNI, hRnNC⟩ := hExtRoot
+      rcases hCommit with ⟨hExtOutBad, hParLoopBad, hNoFoldC, hCommit⟩; peel_bool hExtRoot; obtain ⟨hRnNI, hRnNC⟩ := hExtRoot
       have hExtOutTot : rootNode.isOutput = true → treeProducersTotalForExtOut spec af childSym = true := fun hO => by rw [← hRootChild]; simp [hO] at hExtOutBad; exact hExtOutBad
+      have hParSafe : ∀ r, 1 ≤ r → r < fp.base.spec.loops.size →
+          fp.base.spec.loops.Ancestor parent.storeAt (fp.base.spec.loops.parentOf r) →
+          (fp.base.spec.loops.Ancestor r (fp.base.resolved.storeAt childSym) ∨
+            fp.base.spec.loops.Ancestor r (fp.base.resolved.computeAt sf.orig.id)) →
+          fp.isStaticSerialLoop r = false →
+          tr.isPadded = false ∧
+          ∀ rC rP, fp.rawBoundsAt r childSym = some rC → fp.rawBoundsAt r parentSym = some rP →
+            proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP = true := by
+        peel_bool hParLoopBad; unfold aliasSafeAcrossParallelLoops at hParLoopBad
+        intro r hr1 hrLt hAncPar hAncAct hNS
+        have hiMem : r - 1 ∈ List.range (fp.base.spec.loops.size - 1) := List.mem_range.mpr (by unfold LoopNest.size at *; dsimp [LoopRef] at *; omega)
+        have hAll := List.all_eq_true.mp hParLoopBad (r - 1) hiMem; dsimp only at hAll
+        rw [show r - 1 + 1 = r by omega] at hAll
+        have hChInfo := findNode?_basic hfv hChildF; have hPaInfo := findNode?_basic hfv hParentF
+        have hParLt := Nat.lt_trans (LoopNest.parentOf_lt (ha.spec_eq ▸ hv.tree_wf) (Nat.ne_of_gt hr1) hrLt) hrLt
+        have hAP : fp.base.spec.loops.isAncestor parent.storeAt (fp.base.spec.loops.parentOf r) = true :=
+          (LoopNest.isAncestor_iff_Ancestor (ha.spec_eq ▸ hv.tree_wf) hParLt).mpr hAncPar
+        have hAA : (fp.base.spec.loops.isAncestor r child.storeAt || fp.base.spec.loops.isAncestor r (fp.base.resolved.computeAt sf.orig.id)) = true := by
+          rw [Bool.or_eq_true]; rcases hAncAct with hC | hF
+          · exact Or.inl ((LoopNest.isAncestor_iff_Ancestor (ha.spec_eq ▸ hv.tree_wf) (ha.spec_eq ▸ hChildStLt)).mpr (hChInfo.storeAt_eq ▸ hC))
+          · have hCompLt := (hv.func_scopes_valid sf.orig (ha.sanFuncs_props sf hSfMem).orig_mem).2.1
+            exact Or.inr ((LoopNest.isAncestor_iff_Ancestor (ha.spec_eq ▸ hv.tree_wf) (ha.spec_eq ▸ hCompLt)).mpr hF)
+        simp only [hAP, hAA, hNS, Bool.not_false, Bool.and_self, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at hAll
+        refine ⟨hAll.1, fun rC rP hRC hRP => ?_⟩
+        have h2 := hAll.2; rw [hChInfo.sym_eq, hPaInfo.sym_eq, hRC, hRP] at h2; exact h2
       cases hFoldP : (hasAnyFoldOrSlide fp (af.findRoot parentSym) || hasAnyFoldOrSlide fp parentSym) with
       | true =>
         -- Branch 5: Folded or slid parent.
@@ -934,7 +984,7 @@ theorem tryCommitAlias_preserves {spec : PipelineSpec} {fp : FoldedPipeline} {af
               fun si hSI => by unfold FoldedPipeline.slideInfoOf at hSI; rw [hBF0] at hSI; simp only [Option.bind_some] at hSI; rw [hSI] at hSlideOk; exact hSlideOk⟩,
               fun cAP pO hCAP hPO => by
                 rw [hCAP, hPO, Option.getD_some, Option.getD_some] at hSubOk; rw [hParentOrig, Option.some.injEq] at hPO; subst pO
-                exact ⟨fun hm => absurd (hMultiSpec hm).1 (by simp [hFwdT]), fun hf => by simp [hFwdT] at hf, fun _ => hSubOk, ctx.covers_phys_of_subset cAP hCAP hSubOk⟩⟩)
+                exact ⟨fun hm => absurd (hMultiSpec hm).1 (by simp [hFwdT]), fun hf => by simp [hFwdT] at hf, fun _ => hSubOk, ctx.covers_phys_of_subset cAP hCAP hSubOk⟩, hParSafe⟩)
       | false =>
         -- Branch 6: Unfolded, mutable parent.
         simp only [hFoldP, Bool.false_eq_true, ↓reduceIte, if_none_left] at hCommit; rcases hCommit with ⟨hCGrown, hCommit⟩
@@ -951,18 +1001,18 @@ theorem tryCommitAlias_preserves {spec : PipelineSpec} {fp : FoldedPipeline} {af
             · simp only [hFits, ↓reduceIte, Option.some.injEq] at hCommit; subst af'; rw [hChildOrig, hParentOrig, Option.getD_some, Option.getD_some] at hFits
               have hParEqRoot : parent = rootNode := by have hRF := hRootF; rw [findRoot_of_parentOf?_none hParUnal, hParentF, Option.some.injEq] at hRF; exact hRF
               rw [ctx.afNoGrow_pad hPadT]
-              exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hNoFoldC hRnNoFold hParNoFold hCNG (fun _ => hHasPad) (by simp [hPadT]) (by simp [CommitCtx.ChainOk, hNoChC])
+              exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hParSafe hNoFoldC hRnNoFold hParNoFold hCNG (fun _ => hHasPad) (by simp [hPadT]) (by simp [CommitCtx.ChainOk, hNoChC])
                 (fun _ => ⟨hRnNoFold, hParNoFold, fun _ => ⟨hStEq, (ctx.parOfNe (af' := ctx.afNoGrow) rfl parentSym ctx.parNeChild).trans hParUnal,
                   hParEqRoot ▸ hRnNI, hParEqRoot ▸ hRnNO, hParEqRoot ▸ hRnNC, hNoChC⟩⟩)
                 (fun cAP hCAP => by
                   rw [hStEq, hChildOrig, Option.some.injEq] at hCAP; subst cAP
                   exact ⟨hFits, fun hm => absurd (hMultiSpec hm).2 (by simp [hPadT]), fun _ hp => by simp [hPadT] at hp⟩)
             · simp only [hFits, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hCommit; subst af'
-              exact ctx.finishGrow hRnNI hRnNO hRnNC hNoFoldC hRnNoFold hParNoFold (by simpa [AliasForest.isGrown] using hParG) hPadT hFwdT hHasPad hParUnal hNoChP hNoChC hStEq
+              exact ctx.finishGrow hRnNI hRnNO hRnNC hParSafe hNoFoldC hRnNoFold hParNoFold (by simpa [AliasForest.isGrown] using hParG) hPadT hFwdT hHasPad hParUnal hNoChP hNoChC hStEq
           | false =>
             simp only [hFwdT, Bool.false_eq_true, ↓reduceIte, if_none_left, if_none_right, Option.some.injEq] at hCommit
             rcases hCommit with ⟨h6b, hSubOk, rfl⟩; peel_bool h6b; rw [ctx.afNoGrow_pad hPadT]
-            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hNoFoldC hRnNoFold hParNoFold hCNG (fun _ => hHasPad) (by simp [hPadT]) (by simp [CommitCtx.ChainOk, h6b.2])
+            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hParSafe hNoFoldC hRnNoFold hParNoFold hCNG (fun _ => hHasPad) (by simp [hPadT]) (by simp [CommitCtx.ChainOk, h6b.2])
               (fun _ => ⟨hRnNoFold, hParNoFold, fun hf => by simp [hFwdT] at hf⟩)
               (fun cAP hCAP => by
                 rw [hCAP, hParentOrig, Option.getD_some, Option.getD_some] at hSubOk
@@ -973,7 +1023,7 @@ theorem tryCommitAlias_preserves {spec : PipelineSpec} {fp : FoldedPipeline} {af
           | true =>
             simp only [hMulti, ↓reduceIte, if_none_left, if_none_right, Option.some.injEq] at hCommit
             rcases hCommit with ⟨h6c, hMultiOk, rfl⟩; peel_bool h6c; obtain ⟨⟨hFwdF, _⟩, hNoChC⟩ := h6c; rw [ctx.afNoGrow_unpad hPadT]
-            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hNoFoldC hRnNoFold hParNoFold hCNG
+            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hParSafe hNoFoldC hRnNoFold hParNoFold hCNG
               (by simp [hPadT]) (by simp [hNoChC]) (by simp [CommitCtx.ChainOk, hNoChC]) (by simp [CommitCtx.PadOk, hPadT])
               (fun cAP hCAP => by
                 rw [hCAP, hParentOrig, Option.getD_some, Option.getD_some] at hMultiOk
@@ -985,7 +1035,7 @@ theorem tryCommitAlias_preserves {spec : PipelineSpec} {fp : FoldedPipeline} {af
             obtain ⟨⟨hChainOk, hSubDiagOk⟩, hOutCropOk⟩ := h6d
             have hC1 : hasAliasChild af childSym = true → treeHasNoPaddedChild af childSym = true := fun hc => by simp [hc] at hChainOk; exact hChainOk.2
             rw [ctx.afNoGrow_unpad hPadT]
-            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hNoFoldC hRnNoFold hParNoFold hCNG (by simp [hPadT]) (fun _ => hC1)
+            exact ctx.finishUnfoldedNoGrow hRnNI hRnNC hExtOutTot hParSafe hNoFoldC hRnNoFold hParNoFold hCNG (by simp [hPadT]) (fun _ => hC1)
               (fun hc => ⟨hRnNI, hRnNC, hRnNoFold, hNoFoldC, hC1 hc, fun hSh => by
                 simp only [hSh, Bool.not_true, Bool.false_or, Bool.and_eq_true, Bool.not_eq_true'] at hSubDiagOk
                 exact ⟨hSubDiagOk.1.1.1.2, hSubDiagOk.1.2, by cases hEt : tr.emitKind <;> simp [hEt] at hSubDiagOk ⊢⟩⟩)

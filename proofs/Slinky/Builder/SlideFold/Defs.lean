@@ -63,10 +63,29 @@ structure BufferFoldInfo where
   slideInfo?  : Option SlideInfo
   deriving Repr
 
+/-- Per-loop concurrency scheduling decision produced by Stage 3a (`scheduleConcurrency`). -/
+structure ScopeConcInfo where
+  ref                 : LoopRef
+  /-- `true` if iterations of `ref` are proven data-parallel (independent); `false` if serial or pipelined. -/
+  dataParallel        : Bool
+  /-- Effective `maxWorkers` expression emitted on `.loop`:
+      - `sa.maxWorkers` when data-parallel,
+      - `.const syncStages` when semaphore-pipelined (`syncStages ≥ 2`),
+      - `.const 1` when falling back to serial execution. -/
+  effectiveMaxWorkers : Expr
+  /-- Number of pipelined synchronization stages (`0` for serial/data-parallel; `≥ 2` for pipelined). -/
+  syncStages          : Nat
+  /-- Fresh 2D semaphore buffer symbol allocated outside loop `ref` iff `syncStages ≥ 2`. -/
+  semSym?             : Option Var
+  /-- Fresh loop variable for the serial semaphore zero-initialization loop iff `syncStages ≥ 2`. -/
+  semInitVar?         : Option Var
+  deriving Repr
+
 /-- Complete Stage 3a output passed to Stage 4 (`Emit`). -/
 structure FoldedPipeline where
   base       : AnalyzedPipeline
   scopeFolds : List ScopeFoldInfo
+  scopeConcs : List ScopeConcInfo := []
   bufFolds   : List BufferFoldInfo
   nextVarId  : Nat
 
@@ -75,8 +94,23 @@ namespace FoldedPipeline
 def findScopeFold? (fp : FoldedPipeline) (r : LoopRef) : Option ScopeFoldInfo :=
   fp.scopeFolds.find? (fun sf => sf.ref == r)
 
+def findScopeConc? (fp : FoldedPipeline) (r : LoopRef) : Option ScopeConcInfo :=
+  fp.scopeConcs.find? (fun sc => sc.ref == r)
+
 def findBufFold? (fp : FoldedPipeline) (sym : Var) : Option BufferFoldInfo :=
   fp.bufFolds.find? (fun bf => bf.sym == sym)
+
+/-- Effective `maxWorkers` expression emitted for loop `r ≥ 1` (defaults to serial `.const 1`). -/
+def effectiveMaxWorkersAt (fp : FoldedPipeline) (r : LoopRef) : Expr :=
+  match fp.findScopeConc? r with
+  | some sc => sc.effectiveMaxWorkers
+  | none => .const 1
+
+/-- Whether loop `r ≥ 1` is statically scheduled as serial (`.const 1`). -/
+def isStaticSerialLoop (fp : FoldedPipeline) (r : LoopRef) : Bool :=
+  match fp.effectiveMaxWorkersAt r with
+  | .const 1 => true
+  | _ => false
 
 /-- Un-slid consumer-demand bounds of buffer `sym` at scope `r` (`0` = root). -/
 def rawBoundsAt (fp : FoldedPipeline) (r : LoopRef) (sym : Var) : Option BoxExpr :=
@@ -592,7 +626,176 @@ def applyUserFoldFactors (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo)
                 .error (.unsupportedFeature s!"user foldFactor {k} on buffer {n.sym.id} dim {d} cannot be statically verified")
             | none => .error (.invalidGraph s!"dim {d} out of range for buffer {n.sym.id}")) bfs) bufFolds
 
-/-- Full Stage 3a entry point: run sliding-window & storage-folding analysis on `ap`. -/
+/-- Ancestor `origMinVar` list computed from a `ScopeFoldInfo` list at scope `k`. -/
+def omvsOf (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo) (k : LoopRef) : List (LoopRef × Var) :=
+  sfs.filterMap fun s =>
+    if ap.spec.loops.isAncestor s.ref k then s.origMinVar?.map (s.ref, ·) else none
+
+/-- Internal buffers produced at/inside non-root loop `r`, stored strictly outside `r`,
+    and not already tiled by `loopCrops r`: cropped via `cropBuffer` to `curBoundsAt r`. -/
+def loopCropNodes (ap : AnalyzedPipeline) (r : LoopRef) : List BufferNode :=
+  let crops := ap.resolved.loopCrops r
+  let par := ap.spec.loops.parentOf r
+  ap.nodes.filter fun n =>
+    !n.isInput && !n.isOutput && !n.isConstant &&
+    !(crops.any fun p => p.1 == n.sym) &&
+    ap.spec.loops.isAncestor n.storeAt par &&
+    match ap.spec.findProducer? n.sym with
+    | some f => ap.spec.loops.isAncestor r (ap.resolved.computeAt f.id)
+    | none => false
+
+/-- Whether `maxWorkers` is statically non-parallel (`.const k` with `k ≤ 1`). -/
+def isStaticNonParallel : Expr → Bool
+  | .const k => k ≤ 1
+  | _ => false
+
+/-- Extract a static integer constant `≥ 2` from `maxWorkers`, if any. -/
+def staticMaxWorkers? : Expr → Option Nat
+  | .const k => if k ≥ 2 then some k.toNat else none
+  | _ => none
+
+/-- Check that buffer `sym` has no fold at a strict descendant of loop `r`. -/
+def noDescendantFoldAt (ap : AnalyzedPipeline) (bfs : List BufferFoldInfo)
+    (r : LoopRef) (sym : Var) : Bool :=
+  match findBufFoldList? bfs sym with
+  | some bf =>
+    bf.foldFactors.all fun fi? =>
+      match fi? with
+      | none => true
+      | some fi => fi.loopRef == r || !ap.spec.loops.isAncestor r fi.loopRef
+  | none => true
+
+/-- Check that buffer `sym` has no fold at or below loop `r`. -/
+def noFoldAtOrBelow (ap : AnalyzedPipeline) (bfs : List BufferFoldInfo)
+    (r : LoopRef) (sym : Var) : Bool :=
+  match findBufFoldList? bfs sym with
+  | some bf =>
+    bf.foldFactors.all fun fi? =>
+      match fi? with
+      | none => true
+      | some fi => !ap.spec.loops.isAncestor r fi.loopRef
+  | none => true
+
+/-- Check that interval `iv` is total, always-int at `(r, omvs)`, strictly disjoint across
+    consecutive iterations of `lv` (`proveDisjoint`), and monotonically non-decreasing in `lv`. -/
+def isMonoDisjointDim (ap : AnalyzedPipeline) (r : LoopRef) (omvs : List (LoopRef × Var))
+    (lv : Var) (step : Expr) (iv : IntervalExpr) : Bool :=
+  isTotalArithInterval iv && intervalAlwaysInt ap r omvs iv &&
+  proveDisjoint lv step iv &&
+  match iv.min, iv.max with
+  | some lo, some hi => isMonoNonDec lv lo && isMonoNonDec lv hi
+  | _, _ => false
+
+/-- Check and scale all dimension fold factors at loop `r` on `loopCropNodes ap r` for a
+    pipelined loop with `syncStages = S ≥ 2`. Returns `some bfs'` with every `fi.loopRef == r`
+    widened to `fi.factor + (S - 1) * adv`, or `none` if any buffer fails concurrency guards. -/
+def scaleBufFoldsAtLoop (ap : AnalyzedPipeline) (sa : ScopeAnalysis) (sfi : ScopeFoldInfo)
+    (omvs : List (LoopRef × Var)) (syncStages : Nat) (bfs0 : List BufferFoldInfo) :
+    Option (List BufferFoldInfo) :=
+  let r := sa.ref
+  let lv := sa.loopVar
+  let step := sa.step
+  let stepTotalOk := isTotalArithExpr step && exprAlwaysInt ap 0 [] step
+  (loopCropNodes ap r).foldlM (fun bfs n => do
+    if !noDescendantFoldAt ap bfs r n.sym then none
+    else
+      let bf ← findBufFoldList? bfs n.sym
+      let rawB ← getBoxAssoc sfi.rawBounds n.sym
+      let isSlidHere := match bf.slideInfo? with | some si => si.loopRef == r | none => false
+      let hasMonoDisj := rawB.any (isMonoDisjointDim ap r omvs lv step)
+      if !isSlidHere && !hasMonoDisj then none
+      else
+        (bf.foldFactors.zipIdx).foldlM (fun bfs' (fi?, d) =>
+          match fi? with
+          | none => some bfs'
+          | some fi =>
+            if fi.loopRef != r then some bfs'
+            else if !stepTotalOk then none
+            else
+              match rawB[d]? with
+              | none => none
+              | some rawD =>
+                let isSlidDim := match bf.slideInfo? with
+                  | some si => si.loopRef == r && si.dim == d
+                  | none => false
+                let dimOk :=
+                  isTotalArithInterval rawD && intervalAlwaysInt ap r omvs rawD &&
+                  (isSlidDim || isMonoDisjointDim ap r omvs lv step rawD)
+                if !dimOk then none
+                else
+                  match rawD.max with
+                  | none => none
+                  | some rawHi =>
+                    match exprAdvanceUpperBound lv step rawHi with
+                    | none => none
+                    | some adv =>
+                      let scaled := fi.factor + ((syncStages - 1 : Nat) : Int) * adv
+                      some (setDimFoldList bfs' n.sym d { fi with factor := scaled })) bfs) bfs0
+
+/-- Decide concurrency schedule for a single loop `r = sa.ref`:
+    1. Serial fallback (`.const 1`, `syncStages := 0`) if statically non-parallel or guards fail.
+    2. Data-parallel (`sa.maxWorkers`, `dataParallel := true`, `syncStages := 0`) if `sfi.dataParallel`
+       and all `loopCrops` & `loopCropNodes` are iteration-independent and unfolded at/below `r`.
+    3. Semaphore-pipelined (`.const S`, `dataParallel := false`, `syncStages := S ≥ 2`,
+       fresh `semSym` & `semInitVar`) if `!sfi.dataParallel`, `sa.maxWorkers` is a static constant
+       `≥ 2`, `scopeItems.length ≥ 2`, and `scaleBufFoldsAtLoop` succeeds. -/
+def scheduleConcOneLoop (ap : AnalyzedPipeline) (sa : ScopeAnalysis) (sfi : ScopeFoldInfo)
+    (omvs : List (LoopRef × Var)) (bfs : List BufferFoldInfo) (nxt : Nat) :
+    ScopeConcInfo × List BufferFoldInfo × Nat :=
+  let r := sa.ref
+  let serial : ScopeConcInfo :=
+    { ref := r, dataParallel := false, effectiveMaxWorkers := .const 1,
+      syncStages := 0, semSym? := none, semInitVar? := none }
+  if isStaticNonParallel sa.maxWorkers then
+    (serial, bfs, nxt)
+  else
+    let cropsNoFold := (ap.resolved.loopCrops r).all fun (buf, _) => noFoldAtOrBelow ap bfs r buf
+    if sfi.dataParallel then
+      let cropNodesOk := (loopCropNodes ap r).all fun n =>
+        noFoldAtOrBelow ap bfs r n.sym &&
+        match getBoxAssoc sfi.rawBounds n.sym with
+        | some rawB => rawB.any (isMonoDisjointDim ap r omvs sa.loopVar sa.step)
+        | none => false
+      if cropsNoFold && cropNodesOk then
+        ({ ref := r, dataParallel := true, effectiveMaxWorkers := sa.maxWorkers,
+           syncStages := 0, semSym? := none, semInitVar? := none }, bfs, nxt)
+      else
+        (serial, bfs, nxt)
+    else
+      let numItems := (ap.resolved.scopeItems r).length
+      match staticMaxWorkers? sa.maxWorkers with
+      | some maxCap =>
+        let S := min numItems maxCap
+        if S ≥ 2 && cropsNoFold then
+          match scaleBufFoldsAtLoop ap sa sfi omvs S bfs with
+          | some bfs' =>
+            ({ ref := r, dataParallel := false, effectiveMaxWorkers := .const S,
+               syncStages := S, semSym? := some ⟨nxt⟩, semInitVar? := some ⟨nxt + 1⟩ },
+             bfs', nxt + 2)
+          | none => (serial, bfs, nxt)
+        else
+          (serial, bfs, nxt)
+      | none => (serial, bfs, nxt)
+
+/-- Stage 3a post-pass: assign concurrency schedules (`ScopeConcInfo`), scale ring-buffer fold
+    factors for pipelined semaphore loops, and allocate fresh `(semSym, semInitVar)` pairs. -/
+def scheduleConcurrency (ap : AnalyzedPipeline) (sfs : List ScopeFoldInfo)
+    (bfs0 : List BufferFoldInfo) (nxt0 : Nat) :
+    List ScopeConcInfo × List BufferFoldInfo × Nat :=
+  (List.range (ap.spec.loops.size - 1)).foldl (fun (scs, bfs, nxt) i =>
+    let r : LoopRef := i + 1
+    match ap.findScope? r, sfs.find? (fun s => s.ref == r) with
+    | some sa, some sfi =>
+      let omvs := omvsOf ap sfs r
+      let (sci, bfs', nxt') := scheduleConcOneLoop ap sa sfi omvs bfs nxt
+      (scs ++ [sci], bfs', nxt')
+    | _, _ =>
+      let serial : ScopeConcInfo :=
+        { ref := r, dataParallel := false, effectiveMaxWorkers := .const 1,
+          syncStages := 0, semSym? := none, semInitVar? := none }
+      (scs ++ [serial], bfs, nxt)) ([], bfs0, nxt0)
+
+/-- Full Stage 3a entry point: run sliding-window, storage-folding, and concurrency scheduling on `ap`. -/
 def slideAndFold (ap : AnalyzedPipeline) : Except BuildError FoldedPipeline := do
   let initBufFolds : List BufferFoldInfo :=
     ap.nodes.map fun n =>
@@ -600,12 +803,14 @@ def slideAndFold (ap : AnalyzedPipeline) : Except BuildError FoldedPipeline := d
         foldFactors := List.replicate n.expr.dims.length none
         slideInfo? := none }
   let (sfs, bfs1, nxt1) ← slideAndFoldAllLoops ap initBufFolds ap.nextVarId
-  let bfs2 ← applyUserFoldFactors ap sfs bfs1 ⟨nxt1⟩
+  let (scs, bfs2, nxt2) := scheduleConcurrency ap sfs bfs1 nxt1
+  let bfs3 ← applyUserFoldFactors ap sfs bfs2 ⟨nxt2⟩
   .ok {
     base := ap
     scopeFolds := sfs
-    bufFolds := bfs2
-    nextVarId := nxt1
+    scopeConcs := scs
+    bufFolds := bfs3
+    nextVarId := nxt2
   }
 
 end Slinky.Builder

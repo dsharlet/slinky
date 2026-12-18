@@ -75,6 +75,14 @@ def main : IO UInt32 := do
       let (_, st') := ((collectReachable name).run privEnv).run st
       st := st'
     | _ => pure ()
+  let requiredTheorems : Array Name := #[
+    `Slinky.Builder.buildPipeline_sound,
+    `Slinky.Builder.buildPipeline_complete,
+    `Slinky.Builder.buildPipeline_concSound
+  ]
+  for req in requiredTheorems do
+    if !env.contains req then
+      failures := failures.push s!"missing required top-level theorem: {req}"
   if targets.isEmpty then
     IO.eprintln "[FAIL] Axiom audit found 0 declarations in Slinky.* (is Slinky built?)"
     return 1

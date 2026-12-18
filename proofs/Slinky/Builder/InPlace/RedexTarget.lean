@@ -500,7 +500,7 @@ theorem TryAliasInv.evalDimsA (hInv : Inv aliasesA shadowed φ stOpt stOrig envO
   exact ⟨by rw [evalDimExprs_env_congr_mentions _ _ stOpt 1 DimVal.unfolded (env₂ := envAOpt) fun v hv => (hInv.unshadowed_eq v (hN v hv)).1]; exact hInv.dimsA_eval_opt stOpt,
          by rw [evalDimExprs_env_congr_mentions _ _ stOrig 1 DimVal.unfolded (env₂ := envAOrig) fun v hv => (hInv.unshadowed_eq v (hN v hv)).2]; exact hInv.dimsA_eval_orig stOrig⟩
 
-private theorem TryAliasInv.allocStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
+theorem TryAliasInv.allocStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
     {symB : Var} {dims : List DimVal} {es : Int} {storage : MemoryType}
     {idX idXOrig : AllocId} {bXOpt bXOrig : BufferVal} {hXOpt hXOrig : Heap}
     (hSymBNeA : symB ≠ symA)
@@ -546,7 +546,7 @@ private theorem TryAliasInv.allocExit (hInv : Inv aliasesA shadowed φ stOpt stO
       · simp only [beq_false_of_ne hX, Bool.false_eq_true, ↓reduceIte] at h1; exact Or.inl ⟨hNe, h1⟩
     · exact Or.inr ⟨Nat.le_trans (heapMetaPreserved_length_le hM1Alloc) hGe1, Nat.le_trans (heapMetaPreserved_length_le hM2Alloc) hGe2⟩
 
-private theorem TryAliasInv.makeBufferStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
+theorem TryAliasInv.makeBufferStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
     {sym : Var} {baseE? : Option Expr} {baseOpt? : Option RuntimeVal} {esV : Int}
     {dimsV : List DimVal} {bufOpt bufOrig : BufferVal}
     (hSymNeA : sym ≠ symA) (hBaseNA : optExprMentionsAny aliasesA baseE? = false) (hPBase : isPureOptExpr baseE? = true)
@@ -571,7 +571,7 @@ private theorem TryAliasInv.makeBufferStep (hInv : Inv aliasesA shadowed φ stOp
           exact evalExpr_noAllocId fnEnv (fun _ => true) idA be envOpt stOpt stOpt (.ptr (some p)) hPBase
             (fun u rvu hu hm hId => not_mem_of_any_false hBaseNA hm (hInv.idA_tracked u rvu hu hId)) hbv (hEqB.symm.trans hHas))
 
-private theorem TryAliasInv.letStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
+theorem TryAliasInv.letStep (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
     {lets : List (Var × Expr)} {envOpt₁ envOrig₁ : Env}
     (hPLets : isPureExprLets lets = true) (hNoSymA : lets.any (fun p => p.1 == symA) = false)
     (hNoMA : exprLetsMentionsAny aliasesA lets = false)
@@ -683,15 +683,15 @@ private theorem option_ite_map_eq_some {α β : Type} {c : Bool} {x : Option α}
   | false => simp only [Bool.false_eq_true, ↓reduceIte, Option.map_eq_some_iff] at h; exact ⟨rfl, h⟩
   | true => simp at h
 
-private theorem tryAlias_ne_inv {sym symA : Var} {x : Option Stmt} {f : Stmt → Stmt} {s' : Stmt}
+theorem tryAlias_ne_inv {sym symA : Var} {x : Option Stmt} {f : Stmt → Stmt} {s' : Stmt}
     (h : (if sym == symA then none else x.map f) = some s') : sym ≠ symA ∧ ∃ a, x = some a ∧ f a = s' := by
   obtain ⟨hF, hM⟩ := option_ite_map_eq_some h; exact ⟨beq_eq_false_iff_ne.mp hF, hM⟩
 
-private theorem backing_eq_or_none_imp {b src : BufferVal} (h : b.backing = src.backing ∨ b.backing = .none) :
+theorem backing_eq_or_none_imp {b src : BufferVal} (h : b.backing = src.backing ∨ b.backing = .none) :
     ∀ id, b.backing = .alloc id → src.backing = .alloc id :=
   fun _ hBk => h.elim (· ▸ hBk) (fun hN => by rw [hN] at hBk; cases hBk)
 
-private theorem tryAliasTarget_allocate_inv {symA symB : Var} {storageA storageB : MemoryType}
+theorem tryAliasTarget_allocate_inv {symA symB : Var} {storageA storageB : MemoryType}
     {esA esB : Expr} {dimsA dimsB : List DimExpr} {aliasesA shadowed : List Var} {bodyB s' : Stmt}
     (h : tryAliasTarget symA storageA esA dimsA aliasesA shadowed (.allocate symB storageB esB dimsB bodyB) = some s') :
     (symB ∉ aliasesA ∧ checkBodyBForInPlace aliasesA [symB] bodyB = true ∧
@@ -713,7 +713,7 @@ private theorem tryAliasTarget_allocate_inv {symA symB : Var} {storageA storageB
       | crop bounds => dsimp only at hDir; split at hDir <;> [skip; cases hDir]; peel_monad at hDir; exact Or.inl ⟨varIn_eq_false.mp hNotIn.1, ‹_›, Or.inr ⟨bounds, rfl, hDir.symm⟩⟩
   · obtain ⟨hNe, bodyB', hTryB, hEq⟩ := tryAlias_ne_inv h; exact Or.inr ⟨hNe, bodyB', hTryB, hEq.symm⟩
 
-private theorem checkDimCropCompat_shape {dimsA dimsB : List DimExpr} (hLenEq : dimsA.length = dimsB.length)
+theorem checkDimCropCompat_shape {dimsA dimsB : List DimExpr} (hLenEq : dimsA.length = dimsB.length)
     (hDimCompat : ∀ i < dimsA.length, ∀ dA dB, dimsA[i]? = some dA → dimsB[i]? = some dB → checkDimCropCompat dA dB = true) :
     ∀ dB ∈ dimsB, dB.stride.isNone = true ∧ dB.foldFactor.isNone = true ∧
       dB.bounds.min.isSome = true ∧ dB.bounds.max.isSome = true := fun dB hdB => by
@@ -734,7 +734,7 @@ variable {fnEnv : PureExprEnv} {n₀ : Nat} {symA symB : Var} {storageA : Memory
 
 local notation "Inv" => TryAliasInv fnEnv n₀ symA storageA esA dimsA idA idAOrig bufAOpt bufAOrig esValA rawDimsA envAOpt envAOrig
 
-private theorem direct_clone_phase1 (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
+theorem direct_clone_phase1 (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
     (hSymBNotA : symB ∉ aliasesA) (hPDA : dimsA.all isPureDimExpr = true) (hStrNone : dimsA.all (fun d => d.stride.isNone) = true)
     (hDAOpt : evalDimExprs fnEnv (fun _ => true) envOpt stOpt dimsA 1 DimVal.unfolded = .ok (rawDimsA, stOpt))
     (hAllocOrig : stOrig.heap.alloc (dropTrailingBroadcasts rawDimsA) esValA storageA = (idB, bufBOrig, hNewOrig)) :
@@ -748,7 +748,7 @@ private theorem direct_clone_phase1 (hInv : Inv aliasesA shadowed φ stOpt stOri
   exact phase1Inv_of_direct_hit hInv hSymBNotA hAllocOrig (by rw [hInv.bufA_opt_val]) (by rw [hInv.bufA_opt_val, hB2]; exact ⟨rfl, rfl, rfl⟩)
     (hInv.env_rel.range_ok symA bufAOpt hInv.env_symA.1) (by rw [hInv.bufA_opt_val, hDropEq]; intro d hd; rw [hStrOne d hd]; omega) (Or.inl rfl)
 
-private theorem direct_crop_phase1 (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
+theorem direct_crop_phase1 (hInv : Inv aliasesA shadowed φ stOpt stOrig envOpt envOrig)
     (hSymBNotA : symB ∉ aliasesA) (hPDA : dimsA.all isPureDimExpr = true) (hPDB : dimsB.all isPureDimExpr = true)
     (hLenEq : dimsA.length = dimsB.length)
     (hDimCompat : ∀ i < dimsA.length, ∀ dA dB, dimsA[i]? = some dA → dimsB[i]? = some dB → checkDimCropCompat dA dB = true)

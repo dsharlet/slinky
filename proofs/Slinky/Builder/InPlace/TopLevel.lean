@@ -192,7 +192,7 @@ private theorem alloc_step_enter (hSt : TopStateRel(n₀, φ, stOpt, stOrig)) (h
       heapMetaPreserved_freeIfAlive_of_ge (heapMetaPreserved_trans hM1 hB.2.2.1) (Nat.le_refl _),
       heapMetaPreserved_freeIfAlive_of_ge (heapMetaPreserved_trans hM2 hB.2.2.2) (Nat.le_refl _)⟩⟩
 
-private theorem alloc_direct_enter {symA : Var} {storageA : MemoryType} {esA : Expr} {dimsA : List DimExpr}
+theorem alloc_direct_enter {symA : Var} {storageA : MemoryType} {esA : Expr} {dimsA : List DimExpr}
     {esValA : Int} {rawDimsA : List DimVal}
     (hSt : TopStateRel(n₀, φ, stOpt, stOrig)) (hE : TopEnvRel(n₀, φ, stOpt.heap, envOpt, envOrig))
     (hPEs : isPureExpr esA = true) (hPDims : dimsA.all isPureDimExpr = true)

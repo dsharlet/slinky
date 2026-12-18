@@ -70,7 +70,15 @@ public def main : IO UInt32 := do
     ("BuildPipeline.AliasInPlace (in-place single + 2-call chain reuse, live-after-use guard, stmtIsPureSeq)",
       Slinky.Examples.BuildPipelineTests.runAliasInPlaceBuildTest),
     ("BuildPipeline.ImplementCopies (lowers strided & coupled padded copies into primitive loops)",
-      Slinky.Examples.BuildPipelineTests.runImplementCopiesBuildTest)
+      Slinky.Examples.BuildPipelineTests.runImplementCopiesBuildTest),
+    ("BuildPipeline.DataParallel (parallel loop closure + adversarial out-of-order execution)",
+      Slinky.Examples.ConcurrentBuildTests.runDataParallelBuildTest),
+    ("BuildPipeline.PipelinedStencil (semaphore sync + backpressure row S + scaled fold + adversarial scheduling)",
+      Slinky.Examples.ConcurrentBuildTests.runPipelinedStencilBuildTest),
+    ("BuildPipeline.SerialFallbackOuterScratch (demotes non-disjoint outer scratch loop to serial)",
+      Slinky.Examples.ConcurrentBuildTests.runSerialFallbackOuterScratchTest),
+    ("BuildPipeline.ParallelAliasedCopy (parallel loop copy aliasing + out-of-order execution)",
+      Slinky.Examples.ConcurrentBuildTests.runParallelAliasedCopyTest)
   ]
   let mut failed : Nat := 0
   for (name, ok) in checks do

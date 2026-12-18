@@ -1119,4 +1119,202 @@ theorem findWarmupShift_sound {lv : Var} {step origLMin : Expr} {curShift sh : I
     omega
   | _ => cases hWS
 
+/-! ### Section 6: Concurrency Bounds Provers (`exprAdvanceUpperBound`, `proveTileInterval`) -/
+
+def exprAdvanceFallback (lv : Var) (step e : Expr) : Option Int :=
+  let prev := substVar lv (.sub (.var lv) step) e
+  constExtentUpperBound lv step ⟨some (.add prev (.const 1)), some e⟩
+
+/-- Sound non-negative constant upper bound `adv ≥ 0` on `e(lv) - e(lv - step)` for a total
+    arithmetic expression `e`. Peels `min`/`max` clamping and additive offsets so stencil halo
+    bounds like `min (min N lv + 1) M` yield tight per-iteration advance bounds. -/
+def exprAdvanceUpperBound (lv : Var) (step : Expr) : Expr → Option Int
+  | .binOp .min a b =>
+    if !exprMentionsVar lv (.binOp .min a b) then some 0
+    else match exprAdvanceUpperBound lv step a, exprAdvanceUpperBound lv step b with
+      | some advA, some advB => some (max advA advB)
+      | _, _ => exprAdvanceFallback lv step (.binOp .min a b)
+  | .binOp .max a b =>
+    if !exprMentionsVar lv (.binOp .max a b) then some 0
+    else match exprAdvanceUpperBound lv step a, exprAdvanceUpperBound lv step b with
+      | some advA, some advB => some (max advA advB)
+      | _, _ => exprAdvanceFallback lv step (.binOp .max a b)
+  | .binOp .add a b =>
+    if !exprMentionsVar lv (.binOp .add a b) then some 0
+    else match exprAdvanceUpperBound lv step a, exprAdvanceUpperBound lv step b with
+      | some advA, some advB => some (advA + advB)
+      | _, _ => exprAdvanceFallback lv step (.binOp .add a b)
+  | .binOp .sub a b =>
+    if !exprMentionsVar lv (.binOp .sub a b) then some 0
+    else if !exprMentionsVar lv b then
+      match exprAdvanceUpperBound lv step a with
+      | some advA => some advA
+      | none => exprAdvanceFallback lv step (.binOp .sub a b)
+    else exprAdvanceFallback lv step (.binOp .sub a b)
+  | e =>
+    if !exprMentionsVar lv e then some 0
+    else exprAdvanceFallback lv step e
+
+private theorem exprAdvanceFallback_sound {lv : Var} {step e : Expr} {adv : Int}
+    (hAdv : exprAdvanceFallback lv step e = some adv) :
+    0 ≤ adv ∧ ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal vPrev vCur : Int),
+      isTotalArithExpr e = true → isTotalArithExpr step = true → exprMentionsVar lv step = false →
+      evalPureInt fnEnv ρ step = .ok stepVal →
+      (∀ v, exprMentionsVar v step = true → ∃ val : Int, ρ v = some (.int val)) →
+      (∀ v, exprMentionsVar v e = true → v ≠ lv → ∃ val : Int, ρ v = some (.int val)) →
+      evalPureInt fnEnv (ρ.set lv (.int (lvVal - stepVal))) e = .ok vPrev →
+      evalPureInt fnEnv (ρ.set lv (.int lvVal)) e = .ok vCur →
+      vCur - vPrev ≤ adv := by
+  obtain ⟨hPos, hUB⟩ := constExtentUpperBound_sound hAdv
+  refine ⟨by omega, fun fnEnv ρ lvVal stepVal vPrev vCur hET hStT hStNm hStEv hEnvSt hEnvE hPrev hCur => ?_⟩
+  set ρ' := ρ.set lv (.int lvVal)
+  have hReplT : isTotalArithExpr (.sub (.var lv) step) = true := by simp [Expr.sub, isTotalArithExpr, hStT]
+  have hPrevT : isTotalArithExpr (substVar lv (.sub (.var lv) step) e) = true := isTotalArithExpr_substVar hReplT hET
+  have hSt' : evalPureInt fnEnv ρ' step = .ok stepVal := by rw [evalPureInt_set_nonmention _ _ _ hStNm]; exact hStEv
+  have hReplEv : evalPureInt fnEnv ρ' (.sub (.var lv) step) = .ok (lvVal - stepVal) :=
+    evalPureInt_binOp (op := .sub) (isTotalArithExpr_isPure hStT) (evalPureInt_var_ok (Env.set_same ..)) hSt'
+  have hSetOw : ρ'.set lv (.int (lvVal - stepVal)) = ρ.set lv (.int (lvVal - stepVal)) := by
+    funext w; by_cases hw : w = lv <;> simp [ρ', Env.set, hw]
+  have hEvPrev' : evalPureInt fnEnv ρ' (substVar lv (.sub (.var lv) step) e) = .ok vPrev := by
+    rw [evalPureInt_substVar hReplT hReplEv hET, hSetOw]; exact hPrev
+  have hEvIv : evalPureInterval fnEnv ρ' ⟨some (.add (substVar lv (.sub (.var lv) step) e) (.const 1)), some e⟩ =
+      .ok (some (vPrev + 1), some vCur) :=
+    (evalPureInterval_iff ..).mpr ⟨evalPureInt_binOp (op := .add) rfl hEvPrev' (evalPureInt_const_ok ..), hCur⟩
+  have hBound := hUB fnEnv ρ' lvVal stepVal (vPrev + 1) vCur
+    (by simp [isTotalArithInterval, Expr.add, isTotalArithExpr, hPrevT, hET]) (Env.set_same ..) hSt'
+    (fun _ hMin v hvm => by
+      cases hMin; simp only [Expr.add, exprMentionsVar, Bool.or_false] at hvm
+      rcases exprMentionsVar_substVar e hET hvm with ⟨hve, _⟩ | ⟨_, hvr⟩
+      · exact intEnv_set hEnvE v hve
+      · simp only [Expr.sub, exprMentionsVar, Bool.or_eq_true, beq_iff_eq] at hvr
+        rcases hvr with rfl | hvs
+        · exact ⟨lvVal, Env.set_same ..⟩
+        · have hne : v ≠ lv := fun heq => by subst heq; simp [hvs] at hStNm
+          obtain ⟨val, hval⟩ := hEnvSt v hvs; exact ⟨val, by dsimp only [ρ']; rw [Env.set_ne _ _ hne]; exact hval⟩)
+    (fun _ hMax v hvm => by cases hMax; exact intEnv_set hEnvE v hvm) hEvIv
+  omega
+
+private theorem exprAdvance_noMent {lv : Var} {step : Expr} (e : Expr) (hnm : exprMentionsVar lv e = false) :
+    0 ≤ (0 : Int) ∧ ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal vPrev vCur : Int),
+      isTotalArithExpr e = true → isTotalArithExpr step = true → exprMentionsVar lv step = false →
+      evalPureInt fnEnv ρ step = .ok stepVal →
+      (∀ v, exprMentionsVar v step = true → ∃ val : Int, ρ v = some (.int val)) →
+      (∀ v, exprMentionsVar v e = true → v ≠ lv → ∃ val : Int, ρ v = some (.int val)) →
+      evalPureInt fnEnv (ρ.set lv (.int (lvVal - stepVal))) e = .ok vPrev →
+      evalPureInt fnEnv (ρ.set lv (.int lvVal)) e = .ok vCur →
+      vCur - vPrev ≤ 0 :=
+  ⟨le_refl 0, fun _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 => by
+    rw [evalPureInt_set_nonmention _ _ _ hnm] at h1 h2; rw [h1, Except.ok.injEq] at h2; omega⟩
+
+/-- Soundness of `exprAdvanceUpperBound`: `adv ≥ 0` and `e(lv) - e(lv - step) ≤ adv`. -/
+theorem exprAdvanceUpperBound_sound {lv : Var} {step : Expr} :
+    ∀ {e : Expr} {adv : Int}, exprAdvanceUpperBound lv step e = some adv →
+      0 ≤ adv ∧ ∀ (fnEnv : PureExprEnv) (ρ : Env) (lvVal stepVal vPrev vCur : Int),
+        isTotalArithExpr e = true → isTotalArithExpr step = true → exprMentionsVar lv step = false →
+        evalPureInt fnEnv ρ step = .ok stepVal →
+        (∀ v, exprMentionsVar v step = true → ∃ val : Int, ρ v = some (.int val)) →
+        (∀ v, exprMentionsVar v e = true → v ≠ lv → ∃ val : Int, ρ v = some (.int val)) →
+        evalPureInt fnEnv (ρ.set lv (.int (lvVal - stepVal))) e = .ok vPrev →
+        evalPureInt fnEnv (ρ.set lv (.int lvVal)) e = .ok vCur →
+        vCur - vPrev ≤ adv
+  | .binOp .min a b, adv, hAdv => by
+    unfold exprAdvanceUpperBound at hAdv
+    split at hAdv
+    · rename_i hnm; simp_bool at hnm; cases hAdv; exact exprAdvance_noMent _ hnm
+    · cases ha : exprAdvanceUpperBound lv step a with
+      | none => rw [ha] at hAdv; exact exprAdvanceFallback_sound hAdv
+      | some advA =>
+        cases hb : exprAdvanceUpperBound lv step b with
+        | none => rw [ha, hb] at hAdv; exact exprAdvanceFallback_sound hAdv
+        | some advB =>
+          rw [ha, hb] at hAdv; cases hAdv
+          obtain ⟨hA0, hAB⟩ := exprAdvanceUpperBound_sound ha
+          obtain ⟨hB0, hBB⟩ := exprAdvanceUpperBound_sound hb
+          refine ⟨by omega, fun fnEnv ρ lvVal stepVal vPrev vCur hET hStT hStNm hStEv hEnvSt hEnvE h1 h2 => ?_⟩
+          simp only [isTotalArithExpr, Bool.and_eq_true] at hET
+          have hEnvA := fun v (hv : exprMentionsVar v a = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          have hEnvB := fun v (hv : exprMentionsVar v b = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          obtain ⟨va1, vb1, hva1, hvb1, hv1⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h1
+          obtain ⟨va2, vb2, hva2, hvb2, hv2⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h2
+          have := hAB fnEnv ρ lvVal stepVal va1 va2 hET.1 hStT hStNm hStEv hEnvSt hEnvA hva1 hva2
+          have := hBB fnEnv ρ lvVal stepVal vb1 vb2 hET.2 hStT hStNm hStEv hEnvSt hEnvB hvb1 hvb2
+          rw [hv1, hv2]; simp only [evalIntBinOp]; omega
+  | .binOp .max a b, adv, hAdv => by
+    unfold exprAdvanceUpperBound at hAdv
+    split at hAdv
+    · rename_i hnm; simp_bool at hnm; cases hAdv; exact exprAdvance_noMent _ hnm
+    · cases ha : exprAdvanceUpperBound lv step a with
+      | none => rw [ha] at hAdv; exact exprAdvanceFallback_sound hAdv
+      | some advA =>
+        cases hb : exprAdvanceUpperBound lv step b with
+        | none => rw [ha, hb] at hAdv; exact exprAdvanceFallback_sound hAdv
+        | some advB =>
+          rw [ha, hb] at hAdv; cases hAdv
+          obtain ⟨hA0, hAB⟩ := exprAdvanceUpperBound_sound ha
+          obtain ⟨hB0, hBB⟩ := exprAdvanceUpperBound_sound hb
+          refine ⟨by omega, fun fnEnv ρ lvVal stepVal vPrev vCur hET hStT hStNm hStEv hEnvSt hEnvE h1 h2 => ?_⟩
+          simp only [isTotalArithExpr, Bool.and_eq_true] at hET
+          have hEnvA := fun v (hv : exprMentionsVar v a = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          have hEnvB := fun v (hv : exprMentionsVar v b = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          obtain ⟨va1, vb1, hva1, hvb1, hv1⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h1
+          obtain ⟨va2, vb2, hva2, hvb2, hv2⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h2
+          have := hAB fnEnv ρ lvVal stepVal va1 va2 hET.1 hStT hStNm hStEv hEnvSt hEnvA hva1 hva2
+          have := hBB fnEnv ρ lvVal stepVal vb1 vb2 hET.2 hStT hStNm hStEv hEnvSt hEnvB hvb1 hvb2
+          rw [hv1, hv2]; simp only [evalIntBinOp]; omega
+  | .binOp .add a b, adv, hAdv => by
+    unfold exprAdvanceUpperBound at hAdv
+    split at hAdv
+    · rename_i hnm; simp_bool at hnm; cases hAdv; exact exprAdvance_noMent _ hnm
+    · cases ha : exprAdvanceUpperBound lv step a with
+      | none => rw [ha] at hAdv; exact exprAdvanceFallback_sound hAdv
+      | some advA =>
+        cases hb : exprAdvanceUpperBound lv step b with
+        | none => rw [ha, hb] at hAdv; exact exprAdvanceFallback_sound hAdv
+        | some advB =>
+          rw [ha, hb] at hAdv; cases hAdv
+          obtain ⟨hA0, hAB⟩ := exprAdvanceUpperBound_sound ha
+          obtain ⟨hB0, hBB⟩ := exprAdvanceUpperBound_sound hb
+          refine ⟨by omega, fun fnEnv ρ lvVal stepVal vPrev vCur hET hStT hStNm hStEv hEnvSt hEnvE h1 h2 => ?_⟩
+          simp only [isTotalArithExpr, Bool.and_eq_true] at hET
+          have hEnvA := fun v (hv : exprMentionsVar v a = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          have hEnvB := fun v (hv : exprMentionsVar v b = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          obtain ⟨va1, vb1, hva1, hvb1, hv1⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h1
+          obtain ⟨va2, vb2, hva2, hvb2, hv2⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h2
+          have := hAB fnEnv ρ lvVal stepVal va1 va2 hET.1 hStT hStNm hStEv hEnvSt hEnvA hva1 hva2
+          have := hBB fnEnv ρ lvVal stepVal vb1 vb2 hET.2 hStT hStNm hStEv hEnvSt hEnvB hvb1 hvb2
+          rw [hv1, hv2]; simp only [evalIntBinOp]; omega
+  | .binOp .sub a b, adv, hAdv => by
+    unfold exprAdvanceUpperBound at hAdv
+    split at hAdv
+    · rename_i hnm; simp_bool at hnm; cases hAdv; exact exprAdvance_noMent _ hnm
+    · split at hAdv
+      · rename_i hnmB; simp_bool at hnmB
+        cases ha : exprAdvanceUpperBound lv step a with
+        | none => rw [ha] at hAdv; exact exprAdvanceFallback_sound hAdv
+        | some advA =>
+          rw [ha] at hAdv; cases hAdv
+          obtain ⟨hA0, hAB⟩ := exprAdvanceUpperBound_sound ha
+          refine ⟨hA0, fun fnEnv ρ lvVal stepVal vPrev vCur hET hStT hStNm hStEv hEnvSt hEnvE h1 h2 => ?_⟩
+          simp only [isTotalArithExpr, Bool.and_eq_true] at hET
+          have hEnvA := fun v (hv : exprMentionsVar v a = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          have hEnvB := fun v (hv : exprMentionsVar v b = true) hne => hEnvE v (by simp [exprMentionsVar, hv]) hne
+          obtain ⟨va1, vb1, hva1, hvb1, hv1⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h1
+          obtain ⟨va2, vb2, hva2, hvb2, hv2⟩ := evalPureInt_binOp_unpack hET.1 hET.2 (intEnv_set hEnvA) (intEnv_set hEnvB) h2
+          rw [evalPureInt_set_nonmention _ _ _ hnmB] at hvb1 hvb2
+          rw [hvb1, Except.ok.injEq] at hvb2
+          have := hAB fnEnv ρ lvVal stepVal va1 va2 hET.1 hStT hStNm hStEv hEnvSt hEnvA hva1 hva2
+          rw [hv1, hv2]; simp only [evalIntBinOp]; omega
+      · exact exprAdvanceFallback_sound hAdv
+  | .const _, _, hAdv | .var _, _, hAdv | .not _, _, hAdv | .select _ _ _, _, hAdv
+  | .bufField _ _, _, hAdv | .constBuf _, _, hAdv | .letE _ _, _, hAdv
+  | .call _ _, _, hAdv | .intrinsic _ _, _, hAdv
+  | .binOp .mul _ _, _, hAdv
+  | .binOp .div _ _, _, hAdv | .binOp .mod _ _, _, hAdv | .binOp .eq _ _, _, hAdv
+  | .binOp .ne _ _, _, hAdv | .binOp .lt _ _, _, hAdv | .binOp .le _ _, _, hAdv
+  | .binOp .and _ _, _, hAdv | .binOp .or _ _, _, hAdv => by
+    unfold exprAdvanceUpperBound at hAdv
+    split at hAdv
+    · rename_i hnm; simp_bool at hnm; cases hAdv; exact exprAdvance_noMent _ hnm
+    · exact exprAdvanceFallback_sound hAdv
+
 end Slinky.Builder

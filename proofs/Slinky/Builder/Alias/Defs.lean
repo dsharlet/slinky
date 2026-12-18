@@ -594,6 +594,26 @@ def treeProducersTotalForExtOut (spec : PipelineSpec) (af : AliasForest) (treeRo
       | none => false
     else true
 
+/-- Check that aliasing `child` onto mutable-rooted `parent` via copy `sf` and transform `tr`
+    is safe across every non-static-serial loop `r` strictly inside `parent.storeAt` where either
+    `child` is stored or `sf` executes:
+    - forbids padded alias copies writing into outer-stored roots inside parallel loops, and
+    - requires `mapChildBoxToParent tr (rawBoundsAt r child) parentRank ⊆ rawBoundsAt r parent`. -/
+def aliasSafeAcrossParallelLoops (fp : FoldedPipeline) (sf : SanitizedFunc)
+    (child parent : BufferNode) (tr : AliasTransform) : Bool :=
+  let ap := fp.base
+  let loops := ap.spec.loops
+  (List.range (loops.size - 1)).all fun i =>
+    let r : LoopRef := i + 1
+    if loops.isAncestor parent.storeAt (loops.parentOf r) &&
+       (loops.isAncestor r child.storeAt || loops.isAncestor r (ap.resolved.computeAt sf.orig.id)) &&
+       !fp.isStaticSerialLoop r then
+      !tr.isPadded &&
+      match fp.rawBoundsAt r child.sym, fp.rawBoundsAt r parent.sym with
+      | some rC, some rP => proveBoxSubset (mapChildBoxToParent tr rC parent.expr.dims.length) rP
+      | _, _ => false
+    else true
+
 /-- Try to commit `childSym` aliasing `parentSym` via `tr`, returning updated `AliasForest`
     if every soundness check passes. -/
 def tryCommitAlias (fp : FoldedPipeline) (af : AliasForest)
@@ -658,6 +678,9 @@ def tryCommitAlias (fp : FoldedPipeline) (af : AliasForest)
                   eliminatedEdges := (sf.orig.id, tr.inputIdx) :: af.eliminatedEdges }
           -- 4b. External output root: every buffer in `childRoot`'s tree must have a total producer.
           else if rootNode.isOutput && !treeProducersTotalForExtOut spec af childRoot then
+            none
+          -- 4c. Parallel-loop safety for mutable-rooted aliases.
+          else if !aliasSafeAcrossParallelLoops fp sf child parent tr then
             none
           -- 5. Folding & sliding compatibility.
           else if hasAnyFoldOrSlide fp childSym then

@@ -24,6 +24,7 @@ public import Slinky.Builder.SlideFold.Valid
 public import Slinky.Builder.Alias.Valid
 public import Slinky.Builder.LowerCopy
 public import Slinky.Builder.InPlace.Refines
+public import Slinky.Builder.Concurrency.Closure
 
 @[expose] public section
 
@@ -172,19 +173,6 @@ def scopeOwnedNodes (ap : AnalyzedPipeline) (r : LoopRef) : List BufferNode :=
     (ap.spec.findProducer? n.sym).isSome &&
     n.storeAt == r
 
-/-- Internal buffers produced at/inside non-root loop `r`, stored strictly outside `r`,
-    and not already tiled by `loopCrops r`: cropped via `cropBuffer` to `scopeBoundsAt r`. -/
-def loopCropNodes (ap : AnalyzedPipeline) (r : LoopRef) : List BufferNode :=
-  let crops := ap.resolved.loopCrops r
-  let par := ap.spec.loops.parentOf r
-  ap.nodes.filter fun n =>
-    !n.isInput && !n.isOutput && !n.isConstant &&
-    !(crops.any fun p => p.1 == n.sym) &&
-    ap.spec.loops.isAncestor n.storeAt par &&
-    match ap.spec.findProducer? n.sym with
-    | some f => ap.spec.loops.isAncestor r (ap.resolved.computeAt f.id)
-    | none => false
-
 /-- Wrap `body` in `cropBuffer` statements for all untiled internal buffers produced in `r`
     and stored strictly outside `r`, using Stage 3a slid production bounds `al.folded.curBoundsAt r`
     and skipping read-only external-input / constant-rooted aliases (`noCrop = true`). -/
@@ -198,6 +186,80 @@ def isStaticPosConst : Expr → Bool
   | .const k => k > 0
   | _ => false
 
+/-- Partition a list of scope-item statements into `S` contiguous pipeline stages:
+    each of stages `0 .. S - 2` holds one scope item, and stage `S - 1` holds the tail.
+    Preserves topological order and flattens identically to `stmts` whenever `1 ≤ S`. -/
+def partitionSyncStages (S : Nat) (stmts : List Stmt) : List (List Stmt) :=
+  if S == 0 then []
+  else ((stmts.take (S - 1)).map fun s => [s]) ++ [stmts.drop (S - 1)]
+
+theorem partitionSyncStages_length {S : Nat} {stmts : List Stmt} (hPos : 1 ≤ S) (hLe : S ≤ stmts.length) :
+    (partitionSyncStages S stmts).length = S := by
+  unfold partitionSyncStages
+  have hNe : (S == 0) = false := beq_false_of_ne (by omega)
+  simp only [hNe, Bool.false_eq_true, ↓reduceIte, List.length_append, List.length_map, List.length_take,
+    List.length_singleton]
+  omega
+
+theorem partitionSyncStages_flatten {S : Nat} {stmts : List Stmt} (hPos : 1 ≤ S) :
+    (partitionSyncStages S stmts).flatten = stmts := by
+  unfold partitionSyncStages
+  have hNe : (S == 0) = false := beq_false_of_ne (by omega)
+  simp only [hNe, Bool.false_eq_true, ↓reduceIte, List.flatten_append, List.flatten_singleton]
+  have hSing : ∀ xs : List Stmt, (xs.map fun s => [s]).flatten = xs := fun xs => by
+    induction xs with | nil => rfl | cons x r ih => simp [ih]
+  rw [hSing, List.take_append_drop]
+
+/-- Pointer expression `buffer_at(semSym, row, col)` for a 2D pipeline-stage semaphore table. -/
+def semPtrExpr (semSym : Var) (row col : Expr) : Expr :=
+  .bufferAt semSym [some row, some col]
+
+/-- Wrap pipeline stage `s` (`0 ≤ s < S`) of a synchronized parallel loop with atomic
+    `semaphore_wait` (including backpressure row `S` at stage `0`) and `semaphore_signal`
+    (including backpressure row `S` at stage `S - 1`). -/
+def emitSyncStage (semSym lv : Var) (lbMinE stepE : Expr) (S s : Nat) (stageStmts : List Stmt) : Stmt :=
+  let kE := Expr.div (.sub (.var lv) lbMinE) stepE
+  let waitArgs : List (Option Expr) :=
+    if s == 0 then
+      [some (semPtrExpr semSym (.const 0) (.sub kE (.const 1))), some (.const 1),
+       some (semPtrExpr semSym (.const S) (.sub kE (.const S))), some (.const 1)]
+    else
+      [some (semPtrExpr semSym (.const s) (.sub kE (.const 1))), some (.const 1)]
+  let sigArgs : List (Option Expr) :=
+    if s + 1 == S then
+      [some (semPtrExpr semSym (.const s) kE), some (.const 1),
+       some (semPtrExpr semSym (.const S) kE), some (.const 1)]
+    else
+      [some (semPtrExpr semSym (.const s) kE), some (.const 1)]
+  Stmt.mkBlock ([.check (.intrinsic .semaphoreWait waitArgs)] ++ stageStmts ++
+    [.check (.intrinsic .semaphoreSignal sigArgs)])
+
+/-- Allocate and initialize the 2D semaphore table `[0..S] × [-S..max(numItersM1, -1)]` around
+    `loopStmt` when `sci.syncStages ≥ 2`; otherwise return `loopStmt` unchanged. -/
+def emitSyncBuffers (sci : ScopeConcInfo) (sa : ScopeAnalysis) (sfi : ScopeFoldInfo)
+    (loopStmt : Stmt) : Stmt :=
+  if 2 ≤ sci.syncStages then
+    match sci.semSym?, sci.semInitVar? with
+    | some semSym, some initVar =>
+      let S : Nat := sci.syncStages
+      let lbMinE := sfi.loopBounds.min.getD (.const 0)
+      let lbMaxE := sfi.loopBounds.max.getD (.const 0)
+      let numItersM1 := Expr.div (.sub lbMaxE lbMinE) sa.step
+      let colMax := Expr.max numItersM1 (.const (-1))
+      let semDims : List DimExpr :=
+        [ { bounds := ⟨some (.const 0), some (.const S)⟩, stride := none, foldFactor := none },
+          { bounds := ⟨some (.const (-(S : Int))), some colMax⟩, stride := none, foldFactor := none } ]
+      let initStageUnblocks : List Stmt := (List.range S).map fun (s : Nat) =>
+        .check (.intrinsic .semaphoreInit [some (semPtrExpr semSym (.const (s : Int)) (.const (-1))), some (.const 1)])
+      let initBackpressure : List Stmt := (List.range S).map fun (j : Nat) =>
+        .check (.intrinsic .semaphoreInit [some (semPtrExpr semSym (.const (S : Int)) (.const (-((j + 1 : Nat) : Int)))), some (.const 1)])
+      let initIterBody : Stmt := Stmt.mkBlock ((List.range (S + 1)).map fun (s : Nat) =>
+        .check (.intrinsic .semaphoreInit [some (semPtrExpr semSym (.const (s : Int)) (.var initVar)), some (.const 0)]))
+      let initLoop : Stmt := .loop initVar (.const 1) ⟨some (.const 0), some numItersM1⟩ (some (.const 1)) initIterBody
+      .allocate semSym .stack (.const 1) semDims (Stmt.mkBlock (initStageUnblocks ++ initBackpressure ++ [initLoop, loopStmt]))
+    | _, _ => loopStmt
+  else loopStmt
+
 /-- Recursively emit scope `r` (`0` = root, `r ≥ 1` = loop node) with fuel `fuel`. -/
 def makeLoop (al : AliasedPipeline) : Nat → LoopRef → Stmt
   | 0, _ => .nop
@@ -208,22 +270,38 @@ def makeLoop (al : AliasedPipeline) : Nat → LoopRef → Stmt
       match item with
       | .directFunc fid => match ap.findSanFunc? fid with | some sf => emitFunc al sf | none => .nop
       | .childLoop childRef => makeLoop al fuel childRef
-    let body0 := Stmt.mkBlock itemStmts
     let ownedSorted := sortNodesByAliasDepth al.forest (scopeOwnedNodes ap r)
-    let body1 := ownedSorted.foldr (emitBufferDecl al) body0
-    if r == 0 then body1
+    if r == 0 then
+      ownedSorted.foldr (emitBufferDecl al) (Stmt.mkBlock itemStmts)
     else
       match ap.findScope? r, fp.findScopeFold? r with
       | some sa, some sfi =>
+        let sci? := fp.findScopeConc? r
+        let body0 := match sci? with
+          | some sci =>
+            if 2 ≤ sci.syncStages then
+              match sci.semSym? with
+              | some semSym =>
+                let stages := partitionSyncStages sci.syncStages itemStmts
+                Stmt.mkBlock ((stages.zipIdx).map fun (stgs, s) =>
+                  emitSyncStage semSym sa.loopVar (sfi.loopBounds.min.getD (.const 0)) sa.step sci.syncStages s stgs)
+              | none => Stmt.mkBlock itemStmts
+            else Stmt.mkBlock itemStmts
+          | none => Stmt.mkBlock itemStmts
+        let body1 := ownedSorted.foldr (emitBufferDecl al) body0
         let tile : IntervalExpr := ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩
         let body2 := emitLoopCrops al r body1
         let body3 := (ap.resolved.loopCrops r).foldr (fun (buf, dim) acc => .cropDim buf buf dim tile acc) body2
-        let loopStmt : Stmt := .loop sa.loopVar sa.maxWorkers sfi.loopBounds (some sa.step) body3
-        let withOrigMin : Stmt := match sfi.origMinVar? with
-          | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] loopStmt false false none
+        let effMW := fp.effectiveMaxWorkersAt r
+        let loopStmt : Stmt := .loop sa.loopVar effMW sfi.loopBounds (some sa.step) body3
+        let withSync : Stmt := match sci? with
+          | some sci => emitSyncBuffers sci sa sfi loopStmt
           | none => loopStmt
+        let withOrigMin : Stmt := match sfi.origMinVar? with
+          | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] withSync false false none
+          | none => withSync
         if isStaticPosConst sa.step then withOrigMin else Stmt.mkBlock [.check (.lt (.const 0) sa.step), withOrigMin]
-      | _, _ => body1
+      | _, _ => ownedSorted.foldr (emitBufferDecl al) (Stmt.mkBlock itemStmts)
 
 /-! ### Runtime Check Expressions -/
 
@@ -409,12 +487,13 @@ def emitRawPipeline (al : AliasedPipeline) : Pipeline :=
   { args := spec.args, inputs := spec.inputs, outputs := spec.outputs, body := s8 }
 
 /-- Post-emission verified passes: in-place buffer reuse (`aliasInPlace`, skipped when
-    `spec.options.noAliasBuffers = true`) followed by copy lowering (`implementCopies`). -/
+    `spec.options.noAliasBuffers = true`), copy lowering (`implementCopies`), and parallel-loop
+    closure wrapping (`wrapPipelineClosures`). -/
 def optimizePipeline (spec : PipelineSpec) (startVarId : Nat) (pipe : Pipeline) : Pipeline :=
   let s1 := if spec.options.noAliasBuffers then pipe.body else aliasInPlace pipe.body
   let nextId := max startVarId (stmtMaxVarId s1 + 1)
   let s2 := implementCopies s1 nextId
-  { pipe with body := s2 }
+  wrapPipelineClosures { pipe with body := s2 }
 
 /-- **Verified DAG-Based `build_pipeline`**:
     Stage 1 (`resolveSchedule`) → Stage 2 (`analyzePipeline`) → Stage 3a (`slideAndFold`) →
@@ -521,36 +600,95 @@ theorem allCallsInSpec_emitLoopCrops {r : LoopRef} {body : Stmt}
     (h : AllCallsInSpec spec body) : AllCallsInSpec spec (emitLoopCrops al r body) := by
   unfold emitLoopCrops; exact allCallsInSpec_foldr (fun _ _ hs => by repeat first | exact hs | split) h
 
+theorem allCallsInSpec_emitSyncStage {semSym lv : Var} {lbMinE stepE : Expr} {S s : Nat}
+    {stageStmts : List Stmt} (h : ∀ st ∈ stageStmts, AllCallsInSpec spec st) :
+    AllCallsInSpec spec (emitSyncStage semSym lv lbMinE stepE S s stageStmts) := by
+  unfold emitSyncStage; refine allCallsInSpec_mkBlock fun st hst => ?_
+  simp only [List.mem_append, List.mem_singleton] at hst
+  rcases hst with (rfl | hm) | rfl
+  · trivial
+  · exact h st hm
+  · trivial
+
+theorem allCallsInSpec_emitSyncBuffers {sci : ScopeConcInfo} {sa : ScopeAnalysis} {sfi : ScopeFoldInfo}
+    {loopStmt : Stmt} (h : AllCallsInSpec spec loopStmt) :
+    AllCallsInSpec spec (emitSyncBuffers sci sa sfi loopStmt) := by
+  unfold emitSyncBuffers; dsimp only
+  split; swap; · exact h
+  cases sci.semSym? <;> try exact h
+  cases sci.semInitVar? <;> try exact h
+  refine allCallsInSpec_mkBlock fun st hst => ?_
+  simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hst
+  rcases hst with (hm | hm) | (rfl | rfl)
+  · rcases List.mem_map.mp hm with ⟨_, _, rfl⟩; trivial
+  · rcases List.mem_map.mp hm with ⟨_, _, rfl⟩; trivial
+  · exact allCallsInSpec_mkBlock fun st' h' => by rcases List.mem_map.mp h' with ⟨_, _, rfl⟩; trivial
+  · exact h
+
 theorem allCallsInSpec_makeLoop (hal : AliasedValid spec al) :
     ∀ (fuel : Nat) (r : LoopRef), AllCallsInSpec spec (makeLoop al fuel r)
   | 0, _ => trivial
   | fuel + 1, r => by
     unfold makeLoop; dsimp only
-    suffices hB1 : AllCallsInSpec spec ((sortNodesByAliasDepth al.forest (scopeOwnedNodes al.ap r)).foldr
-        (emitBufferDecl al) (Stmt.mkBlock ((al.ap.resolved.scopeItems r).map fun item => match item with
-          | .directFunc fid => match al.ap.findSanFunc? fid with | some sf => emitFunc al sf | none => .nop
-          | .childLoop childRef => makeLoop al fuel childRef))) by
-      split; · exact hB1
-      split; swap; · exact hB1
-      rename_i _ sfi _ _
-      have hW : ∀ {s}, AllCallsInSpec spec s → AllCallsInSpec spec (match sfi.origMinVar? with
-          | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] s false false none | none => s) :=
-        fun hs => by cases sfi.origMinVar? <;> exact hs
-      split
-      · exact hW (allCallsInSpec_foldr (fun _ _ hs => hs) (allCallsInSpec_emitLoopCrops hB1))
-      · exact allCallsInSpec_mkBlock fun s hs => by
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
-          rcases hs with rfl | rfl; · trivial
-          exact hW (allCallsInSpec_foldr (fun _ _ hs => hs) (allCallsInSpec_emitLoopCrops hB1))
-    refine allCallsInSpec_foldr (fun _ _ => allCallsInSpec_emitBufferDecl) (allCallsInSpec_mkBlock fun s hs => ?_)
-    rw [List.mem_map] at hs; rcases hs with ⟨item, _, rfl⟩
-    cases item with
-    | directFunc fid =>
-      dsimp only
-      cases hsf : al.ap.findSanFunc? fid with
-      | none => trivial
-      | some sf => exact allCallsInSpec_emitFunc hal (List.mem_of_find?_eq_some hsf)
-    | childLoop childRef => exact allCallsInSpec_makeLoop hal fuel childRef
+    set itemStmts := (al.ap.resolved.scopeItems r).map fun item => match item with
+      | .directFunc fid => match al.ap.findSanFunc? fid with | some sf => emitFunc al sf | none => .nop
+      | .childLoop childRef => makeLoop al fuel childRef
+    have hItems : ∀ s ∈ itemStmts, AllCallsInSpec spec s := by
+      intro s hs; rw [List.mem_map] at hs; rcases hs with ⟨item, _, rfl⟩
+      cases item with
+      | directFunc fid =>
+        dsimp only
+        cases hsf : al.ap.findSanFunc? fid with
+        | none => trivial
+        | some sf => exact allCallsInSpec_emitFunc hal (List.mem_of_find?_eq_some hsf)
+      | childLoop childRef => exact allCallsInSpec_makeLoop hal fuel childRef
+    have hMkB0 : AllCallsInSpec spec (Stmt.mkBlock itemStmts) := allCallsInSpec_mkBlock hItems
+    split; · exact allCallsInSpec_foldr (fun _ _ => allCallsInSpec_emitBufferDecl) hMkB0
+    split; swap; · exact allCallsInSpec_foldr (fun _ _ => allCallsInSpec_emitBufferDecl) hMkB0
+    rename_i sa sfi _ _
+    set body0 := match al.folded.findScopeConc? r with
+      | some sci => if 2 ≤ sci.syncStages then match sci.semSym? with
+          | some semSym => Stmt.mkBlock (((partitionSyncStages sci.syncStages itemStmts).zipIdx).map fun (stgs, s) =>
+              emitSyncStage semSym sa.loopVar (sfi.loopBounds.min.getD (.const 0)) sa.step sci.syncStages s stgs)
+          | none => Stmt.mkBlock itemStmts else Stmt.mkBlock itemStmts
+      | none => Stmt.mkBlock itemStmts
+    have hBody0 : AllCallsInSpec spec body0 := by
+      dsimp only [body0]
+      cases al.folded.findScopeConc? r with
+      | none => exact hMkB0
+      | some sci =>
+        dsimp only; split; swap; · exact hMkB0
+        cases sci.semSym? with
+        | none => exact hMkB0
+        | some semSym =>
+          refine allCallsInSpec_mkBlock fun st hst => ?_
+          rcases List.mem_map.mp hst with ⟨⟨stgs, s⟩, hm, rfl⟩
+          refine allCallsInSpec_emitSyncStage fun u hu => hItems u ?_
+          have hMemStgs : stgs ∈ partitionSyncStages sci.syncStages itemStmts := by
+            obtain ⟨idx, hidx, hEq⟩ := List.getElem_of_mem hm
+            rw [List.getElem_zipIdx] at hEq
+            have hFst := congrArg Prod.fst hEq; dsimp only at hFst
+            rw [← hFst]; exact List.getElem_mem (by simpa using hidx)
+          have hFlat : u ∈ (partitionSyncStages sci.syncStages itemStmts).flatten := List.mem_flatten.mpr ⟨stgs, hMemStgs, hu⟩
+          rwa [partitionSyncStages_flatten (by omega)] at hFlat
+    set body1 := (sortNodesByAliasDepth al.forest (scopeOwnedNodes al.ap r)).foldr (emitBufferDecl al) body0
+    have hB1 : AllCallsInSpec spec body1 := allCallsInSpec_foldr (fun _ _ => allCallsInSpec_emitBufferDecl) hBody0
+    set loopStmt : Stmt := .loop sa.loopVar (al.folded.effectiveMaxWorkersAt r) sfi.loopBounds (some sa.step)
+      ((al.ap.resolved.loopCrops r).foldr (fun (buf, dim) acc => .cropDim buf buf dim
+        ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ acc) (emitLoopCrops al r body1))
+    have hLoop : AllCallsInSpec spec loopStmt := allCallsInSpec_foldr (fun _ _ hs => hs) (allCallsInSpec_emitLoopCrops hB1)
+    set withSync : Stmt := match al.folded.findScopeConc? r with | some sci => emitSyncBuffers sci sa sfi loopStmt | none => loopStmt
+    have hSync : AllCallsInSpec spec withSync := by
+      dsimp only [withSync]; cases al.folded.findScopeConc? r with | none => exact hLoop | some sci => exact allCallsInSpec_emitSyncBuffers hLoop
+    have hW : AllCallsInSpec spec (match sfi.origMinVar? with
+        | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] withSync false false none | none => withSync) := by
+      cases sfi.origMinVar? <;> exact hSync
+    split
+    · exact hW
+    · exact allCallsInSpec_mkBlock fun s hs => by
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+        rcases hs with rfl | rfl; · trivial
+        exact hW
 
 theorem emitRawPipeline_allCallsInSpec (hal : AliasedValid spec al) :
     AllCallsInSpec spec (emitRawPipeline al).body := by
@@ -997,5 +1135,354 @@ theorem evalExpr_boxEndpointsEvalCheckExpr_iff {box : BoxExpr}
       exact ⟨⟨lo?, hLo⟩, ⟨hi?, hHi⟩, eRest, rfl⟩
 
 end EvalCheckExprs
+
+/-! ### `stmtHasNoClosures` Preservation for Emission & Optimization Passes -/
+
+section NoClosures
+
+private theorem stmtListHasNoClosures_iff :
+    ∀ {xs : List Stmt}, stmtListHasNoClosures xs = true ↔ ∀ s ∈ xs, stmtHasNoClosures s = true
+  | [] => by simp [stmtListHasNoClosures]
+  | s :: rest => by
+    simp only [stmtListHasNoClosures, Bool.and_eq_true, stmtListHasNoClosures_iff, List.mem_cons]
+    exact ⟨fun ⟨h1, h2⟩ x hx => hx.elim (fun h => h ▸ h1) (h2 x),
+           fun h => ⟨h s (Or.inl rfl), fun x hx => h x (Or.inr hx)⟩⟩
+
+private theorem stmtHasNoClosures_foldr {α : Type _} {f : α → Stmt → Stmt} {xs : List α} {b : Stmt}
+    (hf : ∀ a s, stmtHasNoClosures s = true → stmtHasNoClosures (f a s) = true)
+    (hb : stmtHasNoClosures b = true) : stmtHasNoClosures (xs.foldr f b) = true := by
+  induction xs with | nil => exact hb | cons a _ ih => exact hf a _ ih
+
+private theorem stmtHasNoClosures_mkBlock {xs : List Stmt}
+    (h : ∀ s ∈ xs, stmtHasNoClosures s = true) : stmtHasNoClosures (Stmt.mkBlock xs) = true := by
+  unfold Stmt.mkBlock; dsimp only
+  suffices ∀ flat : List Stmt, (∀ s ∈ flat, stmtHasNoClosures s = true) →
+      stmtHasNoClosures (match flat with | [] => .nop | [s] => s | xs => .block xs) = true by
+    refine this _ fun s hs => ?_
+    rw [List.mem_flatMap] at hs; rcases hs with ⟨x, hx, hm⟩; have hxN := h x hx
+    cases x with
+    | nop => simp at hm
+    | block _ => exact stmtListHasNoClosures_iff.mp hxN s hm
+    | _ => simp only [List.mem_singleton] at hm; subst hm; exact hxN
+  rintro (_ | ⟨a, _ | ⟨b, bs⟩⟩) hFlat
+  · rfl
+  · exact hFlat a List.mem_cons_self
+  · exact stmtListHasNoClosures_iff.mpr hFlat
+
+private theorem stmtHasNoClosures_wrapChecks {cs : List Stmt} {b : Stmt}
+    (hC : ∀ c ∈ cs, stmtHasNoClosures c = true) (hb : stmtHasNoClosures b = true) :
+    stmtHasNoClosures (if cs.isEmpty then b else Stmt.mkBlock (cs ++ [b])) = true := by
+  split; · exact hb
+  exact stmtHasNoClosures_mkBlock fun s hs => by
+    simp only [List.mem_append, List.mem_singleton] at hs; rcases hs with h1 | rfl; exact hC s h1; exact hb
+
+private theorem stmtHasNoClosures_optChecks {p : Bool} {cs : List Stmt} {b : Stmt}
+    (hC : ∀ c ∈ cs, stmtHasNoClosures c = true) (hb : stmtHasNoClosures b = true) :
+    stmtHasNoClosures (if p then b else if cs.isEmpty then b else Stmt.mkBlock (cs ++ [b])) = true := by
+  split; · exact hb
+  exact stmtHasNoClosures_wrapChecks hC hb
+
+private theorem stmtHasNoClosures_ifLetFalse {p : Bool} {ls : List (Var × Expr)} {b : Stmt}
+    {i2 : Bool} {m : Option Nat} (hb : stmtHasNoClosures b = true) :
+    stmtHasNoClosures (if p then b else .letStmt ls b false i2 m) = true := by
+  split; · exact hb
+  simpa [stmtHasNoClosures] using hb
+
+theorem stmtHasNoClosures_emitCopyEdge {al : AliasedPipeline} {copyOp : Option CopyOpId} {o : FuncOutput}
+    {sinp : SanitizedFuncInput} {padSym? : Option Var} :
+    stmtHasNoClosures (emitCopyEdge al copyOp o sinp padSym?) = true := by
+  unfold emitCopyEdge; dsimp only; split <;> split <;> split <;> rfl
+
+theorem stmtHasNoClosures_emitFunc {al : AliasedPipeline} {sf : SanitizedFunc} :
+    stmtHasNoClosures (emitFunc al sf) = true := by
+  unfold emitFunc
+  cases sf.orig.kind with
+  | call _ _ _ => rfl
+  | copy _ _ =>
+    dsimp only; split <;> try rfl
+    split
+    · split <;> first | exact stmtHasNoClosures_emitCopyEdge | rfl
+    · exact stmtHasNoClosures_mkBlock fun s hs => by
+        rw [List.mem_filterMap] at hs; rcases hs with ⟨_, _, hEq⟩
+        split at hEq; · cases hEq
+        simp only [Option.some.injEq] at hEq; subst hEq; exact stmtHasNoClosures_emitCopyEdge
+
+theorem stmtHasNoClosures_emitBufferDecl {al : AliasedPipeline} {n : BufferNode} {body : Stmt}
+    (h : stmtHasNoClosures body = true) : stmtHasNoClosures (emitBufferDecl al n body) = true := by
+  have hC : stmtHasNoClosures (match n.uncroppedSym with | some u => .cloneBuffer u n.sym body | none => body) = true := by
+    cases n.uncroppedSym <;> exact h
+  unfold emitBufferDecl; dsimp only; repeat first | exact hC | split
+
+theorem stmtHasNoClosures_emitSyncStage {semSym lv : Var} {lbMinE stepE : Expr} {S s : Nat}
+    {stageStmts : List Stmt} (h : ∀ st ∈ stageStmts, stmtHasNoClosures st = true) :
+    stmtHasNoClosures (emitSyncStage semSym lv lbMinE stepE S s stageStmts) = true := by
+  unfold emitSyncStage; refine stmtHasNoClosures_mkBlock fun st hst => ?_
+  simp only [List.mem_append, List.mem_singleton] at hst
+  rcases hst with (rfl | hm) | rfl
+  · rfl
+  · exact h st hm
+  · rfl
+
+theorem stmtHasNoClosures_emitSyncBuffers {sci : ScopeConcInfo} {sa : ScopeAnalysis} {sfi : ScopeFoldInfo}
+    {loopStmt : Stmt} (h : stmtHasNoClosures loopStmt = true) :
+    stmtHasNoClosures (emitSyncBuffers sci sa sfi loopStmt) = true := by
+  unfold emitSyncBuffers; dsimp only
+  split; swap; · exact h
+  cases sci.semSym? <;> try exact h
+  cases sci.semInitVar? <;> try exact h
+  refine stmtHasNoClosures_mkBlock fun st hst => ?_
+  simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hst
+  rcases hst with (hm | hm) | (rfl | rfl)
+  · rcases List.mem_map.mp hm with ⟨_, _, rfl⟩; rfl
+  · rcases List.mem_map.mp hm with ⟨_, _, rfl⟩; rfl
+  · exact stmtHasNoClosures_mkBlock fun st' h' => by rcases List.mem_map.mp h' with ⟨_, _, rfl⟩; rfl
+  · exact h
+
+theorem stmtHasNoClosures_makeLoop (al : AliasedPipeline) :
+    ∀ (fuel : Nat) (r : LoopRef), stmtHasNoClosures (makeLoop al fuel r) = true
+  | 0, _ => rfl
+  | fuel + 1, r => by
+    unfold makeLoop; dsimp only
+    set itemStmts := (al.ap.resolved.scopeItems r).map fun item => match item with
+      | .directFunc fid => match al.ap.findSanFunc? fid with | some sf => emitFunc al sf | none => .nop
+      | .childLoop childRef => makeLoop al fuel childRef
+    have hItems : ∀ s ∈ itemStmts, stmtHasNoClosures s = true := by
+      intro s hs; rw [List.mem_map] at hs; rcases hs with ⟨item, _, rfl⟩
+      cases item with
+      | directFunc fid =>
+        dsimp only; cases al.ap.findSanFunc? fid with | none => rfl | some sf => exact stmtHasNoClosures_emitFunc
+      | childLoop childRef => exact stmtHasNoClosures_makeLoop al fuel childRef
+    have hMkB0 := stmtHasNoClosures_mkBlock hItems
+    split; · exact stmtHasNoClosures_foldr (fun _ _ => stmtHasNoClosures_emitBufferDecl) hMkB0
+    split; swap; · exact stmtHasNoClosures_foldr (fun _ _ => stmtHasNoClosures_emitBufferDecl) hMkB0
+    rename_i sa sfi _ _
+    set body0 := match al.folded.findScopeConc? r with
+      | some sci => if 2 ≤ sci.syncStages then match sci.semSym? with
+          | some semSym => Stmt.mkBlock (((partitionSyncStages sci.syncStages itemStmts).zipIdx).map fun (stgs, s) =>
+              emitSyncStage semSym sa.loopVar (sfi.loopBounds.min.getD (.const 0)) sa.step sci.syncStages s stgs)
+          | none => Stmt.mkBlock itemStmts else Stmt.mkBlock itemStmts
+      | none => Stmt.mkBlock itemStmts
+    have hBody0 : stmtHasNoClosures body0 = true := by
+      dsimp only [body0]
+      cases al.folded.findScopeConc? r with
+      | none => exact hMkB0
+      | some sci =>
+        dsimp only; split; swap; · exact hMkB0
+        cases sci.semSym? with
+        | none => exact hMkB0
+        | some semSym =>
+          refine stmtHasNoClosures_mkBlock fun st hst => ?_
+          rcases List.mem_map.mp hst with ⟨⟨stgs, s⟩, hm, rfl⟩
+          refine stmtHasNoClosures_emitSyncStage fun u hu => hItems u ?_
+          have hMemStgs : stgs ∈ partitionSyncStages sci.syncStages itemStmts := by
+            obtain ⟨idx, hidx, hEq⟩ := List.getElem_of_mem hm
+            rw [List.getElem_zipIdx] at hEq
+            have hFst := congrArg Prod.fst hEq; dsimp only at hFst
+            rw [← hFst]; exact List.getElem_mem (by simpa using hidx)
+          have hFlat : u ∈ (partitionSyncStages sci.syncStages itemStmts).flatten := List.mem_flatten.mpr ⟨stgs, hMemStgs, hu⟩
+          rwa [partitionSyncStages_flatten (by omega)] at hFlat
+    set body1 := (sortNodesByAliasDepth al.forest (scopeOwnedNodes al.ap r)).foldr (emitBufferDecl al) body0
+    have hB1 : stmtHasNoClosures body1 = true := stmtHasNoClosures_foldr (fun _ _ => stmtHasNoClosures_emitBufferDecl) hBody0
+    have hB2 : stmtHasNoClosures (emitLoopCrops al r body1) = true :=
+      stmtHasNoClosures_foldr (fun _ _ hs => by repeat first | exact hs | split) hB1
+    set loopStmt : Stmt := .loop sa.loopVar (al.folded.effectiveMaxWorkersAt r) sfi.loopBounds (some sa.step)
+      ((al.ap.resolved.loopCrops r).foldr (fun (buf, dim) acc => .cropDim buf buf dim
+        ⟨some (.var sa.loopVar), some (.sub (.add (.var sa.loopVar) sa.step) (.const 1))⟩ acc) (emitLoopCrops al r body1))
+    have hLoop : stmtHasNoClosures loopStmt = true := stmtHasNoClosures_foldr (fun _ _ hs => hs) hB2
+    set withSync : Stmt := match al.folded.findScopeConc? r with | some sci => emitSyncBuffers sci sa sfi loopStmt | none => loopStmt
+    have hSync : stmtHasNoClosures withSync = true := by
+      dsimp only [withSync]; cases al.folded.findScopeConc? r with | none => exact hLoop | some sci => exact stmtHasNoClosures_emitSyncBuffers hLoop
+    have hW : stmtHasNoClosures (match sfi.origMinVar? with
+        | some mv => .letStmt [(mv, sfi.loopBounds.min.getD (.const 0))] withSync false false none | none => withSync) = true := by
+      cases sfi.origMinVar? <;> simpa [stmtHasNoClosures] using hSync
+    split
+    · exact hW
+    · exact stmtHasNoClosures_mkBlock fun s hs => by
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+        rcases hs with rfl | rfl; · rfl
+        exact hW
+
+local macro "crush_checks_nc" h:ident : tactic =>
+  `(tactic| (
+    revert $h:ident; intro h__
+    repeat (
+      (try dsimp only at h__)
+      first
+        | rfl | (exfalso; exact List.not_mem_nil h__)
+        | (rw [List.mem_append] at h__; rcases h__ with h__ | h__)
+        | (rw [List.mem_flatMap] at h__; rcases h__ with ⟨_, _, h__⟩)
+        | (rw [List.mem_map] at h__; rcases h__ with ⟨_, _, h__⟩; rw [← h__]; try dsimp only; rfl)
+        | (rw [List.mem_cons] at h__; rcases h__ with h__ | h__; rw [h__]; try dsimp only; rfl)
+        | split at h__)))
+
+theorem emitRawPipeline_hasNoClosures (al : AliasedPipeline) :
+    stmtHasNoClosures (emitRawPipeline al).body = true := by
+  unfold emitRawPipeline; dsimp only
+  refine stmtHasNoClosures_optChecks (fun c hc => ?_) ?_
+  · unfold checkBufferStmts at hc; crush_checks_nc hc
+  unfold defineSpecLets; refine stmtHasNoClosures_ifLetFalse ?_
+  refine stmtHasNoClosures_optChecks (fun c hc => ?_) ?_
+  · unfold checkBufferConstraintStmts at hc; crush_checks_nc hc
+  unfold Sanitizer.defineReplacements defineHoistedScalars defineConstants; dsimp only
+  refine stmtHasNoClosures_ifLetFalse (stmtHasNoClosures_ifLetFalse (stmtHasNoClosures_ifLetFalse ?_))
+  unfold addInputChecks; refine stmtHasNoClosures_optChecks (fun c hc => ?_) ?_
+  · crush_checks_nc hc
+  unfold emitExtCopyCoverChecks; dsimp only; refine stmtHasNoClosures_wrapChecks (fun c hc => ?_) ?_
+  · crush_checks_nc hc
+  unfold emitAliasCropChecks; dsimp only; refine stmtHasNoClosures_wrapChecks (fun c hc => ?_) ?_
+  · crush_checks_nc hc
+  unfold emitExtOutAliasClones
+  exact stmtHasNoClosures_foldr (fun _ _ hs => by dsimp only; split <;> exact hs) (stmtHasNoClosures_makeLoop al _ 0)
+
+private theorem tryAliasTarget_hasNoClosures {symA : Var} {storageA : MemoryType} {esA : Expr}
+    {dimsA : List DimExpr} :
+    ∀ (aliasesA shadowed : List Var) (s s' : Stmt),
+      stmtHasNoClosures s = true →
+      tryAliasTarget symA storageA esA dimsA aliasesA shadowed s = some s' →
+      stmtHasNoClosures s' = true
+  | aliasesA, shadowed, .allocate symB storageB esB dimsB bodyB, s', hNC, h => by
+    unfold tryAliasTarget at h; dsimp only at h
+    split at h
+    · rename_i d h1; simp only [Option.some.injEq] at h; subst h
+      split at h1; swap; · cases h1
+      split at h1
+      · split at h1
+        · simp only [Option.some.injEq] at h1; subst h1; exact hNC
+        · cases h1
+      · split at h1
+        · simp only [Option.some.injEq] at h1; subst h1; exact hNC
+        · cases h1
+      · cases h1
+    · split at h; · cases h
+      rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+      exact tryAliasTarget_hasNoClosures _ _ bodyB b' hNC hb'
+  | _, _, .makeBuffer _ _ _ _ body, _, hNC, h => by
+    unfold tryAliasTarget at h; split at h; · cases h
+    rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+    exact tryAliasTarget_hasNoClosures _ _ body b' hNC hb'
+  | _, _, .cloneBuffer _ _ body, _, hNC, h
+  | _, _, .cropBuffer _ _ _ body, _, hNC, h
+  | _, _, .cropDim _ _ _ _ body, _, hNC, h
+  | _, _, .sliceBuffer _ _ _ body, _, hNC, h
+  | _, _, .sliceDim _ _ _ _ body, _, hNC, h
+  | _, _, .transpose _ _ _ body, _, hNC, h => by
+    unfold tryAliasTarget at h; split at h; · cases h
+    rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+    exact tryAliasTarget_hasNoClosures _ _ body b' hNC hb'
+  | _, _, .letStmt lets body isCl isCo maxS, _, hNC, h => by
+    unfold tryAliasTarget at h; split at h; · cases h
+    rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+    simp only [stmtHasNoClosures, Bool.and_eq_true] at hNC ⊢
+    exact ⟨hNC.1, tryAliasTarget_hasNoClosures _ _ body b' hNC.2 hb'⟩
+  | _, _, .nop, _, _, h | _, _, .callStmt _ _ _ _ _, _, _, h | _, _, .copyStmt _ _ _ _ _ _, _, _, h
+  | _, _, .block _, _, _, h | _, _, .loop _ _ _ _ _, _, _, h | _, _, .async _ _ _, _, _, h
+  | _, _, .check _, _, _, h => by simp [tryAliasTarget] at h
+
+private theorem aliasInPlaceStep_hasNoClosures_aux :
+    (∀ (s s' : Stmt), stmtHasNoClosures s = true → aliasInPlaceStep s = some s' → stmtHasNoClosures s' = true) ∧
+    (∀ (ss ss' : List Stmt), stmtListHasNoClosures ss = true → aliasInPlaceStepList ss = some ss' → stmtListHasNoClosures ss' = true) := by
+  suffices ∀ n,
+      (∀ (s : Stmt), sizeOf s ≤ n → ∀ s', stmtHasNoClosures s = true → aliasInPlaceStep s = some s' → stmtHasNoClosures s' = true) ∧
+      (∀ (ss : List Stmt), sizeOf ss ≤ n → ∀ ss', stmtListHasNoClosures ss = true → aliasInPlaceStepList ss = some ss' → stmtListHasNoClosures ss' = true) by
+    exact ⟨fun s => (this (sizeOf s)).1 s le_rfl, fun ss => (this (sizeOf ss)).2 ss le_rfl⟩
+  intro n; induction n using Nat.strong_induction_on with
+  | ind n ih =>
+    constructor
+    · intro s hle s' hNC h
+      cases s with
+      | allocate sym storage es dims body =>
+        unfold aliasInPlaceStep at h
+        cases hT : tryAliasTarget sym storage es dims [sym] [sym] body with
+        | some b' => simp only [hT, Option.some.injEq] at h; subst h; exact tryAliasTarget_hasNoClosures [sym] [sym] body b' hNC hT
+        | none =>
+          simp only [hT] at h; rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+          exact (ih _ (by simp at hle; omega)).1 body le_rfl b' hNC hb'
+      | letStmt lets body isCl isCo maxS =>
+        unfold aliasInPlaceStep at h; rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+        simp only [stmtHasNoClosures, Bool.and_eq_true] at hNC ⊢
+        exact ⟨hNC.1, (ih _ (by simp at hle; omega)).1 body le_rfl b' hNC.2 hb'⟩
+      | block stmts =>
+        unfold aliasInPlaceStep at h; rcases Option.map_eq_some_iff.mp h with ⟨ss', hss', rfl⟩
+        exact (ih _ (by simp at hle; omega)).2 stmts le_rfl ss' hNC hss'
+      | loop _ _ _ _ body | makeBuffer _ _ _ _ body | cloneBuffer _ _ body | cropBuffer _ _ _ body
+      | cropDim _ _ _ _ body | sliceBuffer _ _ _ body | sliceDim _ _ _ _ body | transpose _ _ _ body =>
+        unfold aliasInPlaceStep at h; rcases Option.map_eq_some_iff.mp h with ⟨b', hb', rfl⟩
+        exact (ih _ (by simp at hle; omega)).1 body le_rfl b' hNC hb'
+      | _ => simp [aliasInPlaceStep] at h
+    · intro ss hle ss' hNC h
+      cases ss with
+      | nil => simp [aliasInPlaceStepList] at h
+      | cons s rest =>
+        unfold aliasInPlaceStepList at h; simp only [stmtListHasNoClosures, Bool.and_eq_true] at hNC
+        cases h1 : aliasInPlaceStep s with
+        | some s1 =>
+          simp only [h1, Option.some.injEq] at h; subst h
+          simp only [stmtListHasNoClosures, Bool.and_eq_true]
+          exact ⟨(ih _ (by simp at hle; omega)).1 s le_rfl s1 hNC.1 h1, hNC.2⟩
+        | none =>
+          simp only [h1] at h; rcases Option.map_eq_some_iff.mp h with ⟨r', hr', rfl⟩
+          simp only [stmtListHasNoClosures, Bool.and_eq_true]
+          exact ⟨hNC.1, (ih _ (by simp at hle; omega)).2 rest le_rfl r' hNC.2 hr'⟩
+
+theorem aliasInPlace_hasNoClosures {s : Stmt} (h : stmtHasNoClosures s = true) :
+    stmtHasNoClosures (aliasInPlace s) = true := by
+  unfold aliasInPlace; split; swap; · exact h
+  suffices ∀ fuel s, stmtHasNoClosures s = true → stmtHasNoClosures (aliasInPlaceLoop fuel s) = true from this _ s h
+  intro fuel; induction fuel with
+  | zero => intro s hs; exact hs
+  | succ f ih =>
+    intro s hs; unfold aliasInPlaceLoop
+    cases hStep : aliasInPlaceStep s with
+    | none => exact hs
+    | some s' => exact ih s' (aliasInPlaceStep_hasNoClosures_aux.1 s s' hs hStep)
+
+private theorem lowerCopyStmt_hasNoClosures (copyOp : Option CopyOpId) (src : Var) (srcX : List Expr)
+    (dst : Var) : ∀ (dstX : List Var) (pad? : Option Var) (nxt : Nat),
+      stmtHasNoClosures (lowerCopyStmt copyOp src srcX dst dstX pad? nxt).1 = true
+  | [], _, _ => by unfold lowerCopyStmt; split <;> rfl
+  | d0 :: restX, pad?, nxt => by
+    rw [lowerCopyStmt]; split; · rfl
+    dsimp only; split; · rfl
+    cases pad? with
+    | none => exact lowerCopyStmt_hasNoClosures copyOp ⟨nxt⟩ srcX ⟨nxt + 1⟩ restX none (nxt + 2)
+    | some _ => exact lowerCopyStmt_hasNoClosures copyOp ⟨nxt⟩ srcX ⟨nxt + 1⟩ restX (some ⟨nxt + 3⟩) (nxt + 4)
+
+theorem implementCopies_hasNoClosures {s : Stmt} {startVarId : Nat} (h : stmtHasNoClosures s = true) :
+    stmtHasNoClosures (implementCopies s startVarId) = true := by
+  suffices ∀ n,
+      (∀ (s : Stmt), sizeOf s ≤ n → ∀ nxt, stmtHasNoClosures s = true → stmtHasNoClosures (implementCopiesAux s nxt).1 = true) ∧
+      (∀ (ss : List Stmt), sizeOf ss ≤ n → ∀ nxt, stmtListHasNoClosures ss = true → stmtListHasNoClosures (implementCopiesListAux ss nxt).1 = true) from
+    (this (sizeOf s)).1 s le_rfl startVarId h
+  intro n; induction n using Nat.strong_induction_on with
+  | ind n ih =>
+    constructor
+    · intro s hle nxt hNC
+      cases s with
+      | nop | callStmt _ _ _ _ _ | check _ => rfl
+      | copyStmt copyOp src srcX dst dstX pad? => exact lowerCopyStmt_hasNoClosures copyOp src srcX dst dstX pad? nxt
+      | letStmt lets body isCl isCo maxS =>
+        simp only [implementCopiesAux, stmtHasNoClosures, Bool.and_eq_true] at hNC ⊢
+        exact ⟨hNC.1, (ih _ (by simp at hle; omega)).1 body le_rfl nxt hNC.2⟩
+      | block stmts =>
+        simp only [implementCopiesAux, stmtHasNoClosures] at hNC ⊢
+        exact (ih _ (by simp at hle; omega)).2 stmts le_rfl nxt hNC
+      | loop _ _ _ _ body | allocate _ _ _ _ body | makeBuffer _ _ _ _ body | cloneBuffer _ _ body
+      | cropBuffer _ _ _ body | cropDim _ _ _ _ body | sliceBuffer _ _ _ body | sliceDim _ _ _ _ body
+      | transpose _ _ _ body =>
+        simp only [implementCopiesAux, stmtHasNoClosures] at hNC ⊢
+        exact (ih _ (by simp at hle; omega)).1 body le_rfl nxt hNC
+      | async _ task body =>
+        simp only [implementCopiesAux, stmtHasNoClosures, Bool.and_eq_true] at hNC ⊢
+        exact ⟨(ih _ (by simp at hle; omega)).1 task le_rfl nxt hNC.1,
+               (ih _ (by simp at hle; omega)).1 body le_rfl (implementCopiesAux task nxt).2 hNC.2⟩
+    · intro ss hle nxt hNC
+      cases ss with
+      | nil => rfl
+      | cons s rest =>
+        simp only [implementCopiesListAux, stmtListHasNoClosures, Bool.and_eq_true] at hNC ⊢
+        exact ⟨(ih _ (by simp at hle; omega)).1 s le_rfl nxt hNC.1,
+               (ih _ (by simp at hle; omega)).2 rest le_rfl (implementCopiesAux s nxt).2 hNC.2⟩
+
+end NoClosures
 
 end Slinky.Builder
