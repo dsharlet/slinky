@@ -1,0 +1,41 @@
+name: proofs
+
+on:
+  pull_request:
+    paths:
+      - 'proofs/**'
+      - '.github/workflows/proofs.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'proofs/**'
+      - '.github/workflows/proofs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify_proofs:
+    name: Build, test, and audit Lean proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test Lean proofs
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: proofs
+          build-args: "--wfail"
+          test: true
+
+      - name: Audit axioms (standard Lean axioms only)
+        working-directory: proofs
+        run: lake env lean --run scripts/check_axioms.lean
