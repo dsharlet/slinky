@@ -17,3 +17,7 @@ name = "Slinky"
 [[lean_exe]]
 name = "slinky_tests"
 root = "TestMain"
+
+[[lean_exe]]
+name = "slinky_oracle"
+root = "OracleMain"
