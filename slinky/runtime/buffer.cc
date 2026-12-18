@@ -89,7 +89,8 @@ raw_buffer_ptr raw_buffer::make(std::size_t rank, std::size_t elem_size, const c
   const std::size_t data_size = rank == 0 || dims ? alloc_size(rank, elem_size, dims) : 0;
   const std::size_t unaligned_size = sizeof(raw_buffer) + sizeof(slinky::dim) * rank + data_size;
   const std::size_t size = unaligned_size + alignof(slinky::dim) - 1 + alignment - 1;
-  char* mem = reinterpret_cast<char*>(malloc(size));
+  char* mem = reinterpret_cast<char*>(allocate_bytes(size, alignof(raw_buffer)));
+  if (!mem) return nullptr;
   raw_buffer* buf = new (mem) raw_buffer();
   mem += sizeof(raw_buffer);
   buf->elem_size = elem_size;
@@ -104,7 +105,7 @@ raw_buffer_ptr raw_buffer::make(std::size_t rank, std::size_t elem_size, const c
   }
   buf->base = data_size > 0 ? mem : nullptr;
   buf->base = align_up(buf->base, alignment);
-  return raw_buffer_ptr(buf, free);
+  return raw_buffer_ptr(buf, [](raw_buffer* ptr) { deallocate_bytes(ptr); });
 }
 
 raw_buffer_ptr raw_buffer::make_copy(const raw_buffer& src, index_t alignment) {
