@@ -452,17 +452,39 @@ inductive ExtCopyCoverKind where
   | direct | stackDim (dim : Nat) (sliceExprs : List Expr) | concatDim (dim : Nat) (ranges : List (Expr × Expr))
   deriving Repr
 
-/-- Check if an input edge's `inputCrop` is implied by its `outputCrop` on `dim` (`[lo, hi]`). -/
+/-- Check if an input edge's `inputCrop` is implied by its `outputCrop` on `dim` (`[lo, hi]`).
+    Supports both symbolic `makeConcat` (`hi = hiEnd - 1`, `ic = [0, (hiEnd - lo) - 1]`,
+    `bounds[d] = vd - lo`) and constant-folded C++ `func::make_concat` (`lo = const a`,
+    `hi = const b`, `ic = [0, b - a]`, `bounds[d] = vd`, `vd + (-a)`, or `vd - a`). -/
 def concatInputCropImplied (outDims : List Var) (vd : Var) (dim : Nat) (lo hi : Expr) (inp : FuncInput) : Bool :=
   if inp.inputCrop.all isUnconstrainedInterval then true
   else
     let inConstrained := (inp.inputCrop.zipIdx).filter fun (iv, _) => !isUnconstrainedInterval iv
-    match inConstrained, hi, inp.bounds[dim]? with
-    | [(icIv, dIn)], .binOp .sub hiEnd (.const 1), some bIv =>
-      dIn == dim && outDims.all (fun v => !exprMentionsVar v lo) &&
-      optExprBeq icIv.min (some (.const 0)) && optExprBeq icIv.max (some (.binOp .sub (.binOp .sub hiEnd lo) (.const 1))) &&
-      optExprBeq bIv.min (some (.binOp .sub (.var vd) lo)) && optExprBeq bIv.max (some (.binOp .sub (.var vd) lo))
-    | _, _, _ => false
+    match inConstrained, inp.bounds[dim]? with
+    | [(icIv, dIn)], some bIv =>
+      if dIn != dim then false
+      else
+        let symbolicOk :=
+          match hi with
+          | .binOp .sub hiEnd (.const 1) =>
+            outDims.all (fun v => !exprMentionsVar v lo) &&
+            optExprBeq icIv.min (some (.const 0)) &&
+            optExprBeq icIv.max (some (.binOp .sub (.binOp .sub hiEnd lo) (.const 1))) &&
+            optExprBeq bIv.min (some (.binOp .sub (.var vd) lo)) &&
+            optExprBeq bIv.max (some (.binOp .sub (.var vd) lo))
+          | _ => false
+        let constFoldedOk :=
+          match lo, hi with
+          | .const a, .const b =>
+            let shifted : Expr := if a == 0 then .var vd else .binOp .add (.var vd) (.const (-a))
+            optExprBeq icIv.min (some (.const 0)) &&
+            optExprBeq icIv.max (some (.const (b - a))) &&
+            ((optExprBeq bIv.min (some shifted) && optExprBeq bIv.max (some shifted)) ||
+             (optExprBeq bIv.min (some (.binOp .sub (.var vd) (.const a))) &&
+              optExprBeq bIv.max (some (.binOp .sub (.var vd) (.const a)))))
+          | _, _ => false
+        symbolicOk || constFoldedOk
+    | _, _ => false
 
 /-- Check if a copy edge's `inputCrop` is unconstrained or matches `makeConcat`. -/
 def edgeInputCropImplied (o : FuncOutput) (rank : Nat) (inp : FuncInput) : Bool :=

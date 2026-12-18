@@ -186,14 +186,40 @@ def runPaddedCopyBuildTest : Bool :=
 
 /-! ### 5. `makeConcat` and `makeStack` -/
 
+def concatConstFoldedSpec : PipelineSpec :=
+  let vA : Var := ⟨0⟩
+  let vB : Var := ⟨1⟩
+  let vOut : Var := ⟨2⟩
+  let vX : Var := ⟨3⟩
+  let fConcat : Func :=
+    { id := ⟨0⟩
+      kind := .copy none
+      inputs :=
+        [ { buffer := vA
+            bounds := [IntervalExpr.point (.var vX)]
+            inputCrop := [IntervalExpr.bounds (.const 0) (.const 2)]
+            outputCrop := [IntervalExpr.bounds (.const 0) (.const 2)] },
+          { buffer := vB
+            bounds := [IntervalExpr.point (.binOp .add (.var vX) (.const (-3)))]
+            inputCrop := [IntervalExpr.bounds (.const 0) (.const 2)]
+            outputCrop := [IntervalExpr.bounds (.const 3) (.const 5)] } ]
+      outputs := [{ buffer := vOut, dims := [vX] }] }
+  { inputs := [vA, vB]
+    outputs := [vOut]
+    buffers := [BufferExpr.make vA 1 (.const 4), BufferExpr.make vB 1 (.const 4), BufferExpr.make vOut 1 (.const 4)]
+    funcs := [fConcat] }
+
 def runConcatBuildTest : Bool :=
   let (_, aBuf, h1) := Heap.empty.allocInit [⟨0, 2, 4, DimVal.unfolded⟩] 4
     (fun c => some (100 + c.getD 0 0))
   let (_, bBuf, h2) := h1.allocInit [⟨0, 2, 4, DimVal.unfolded⟩] 4
     (fun c => some (200 + c.getD 0 0))
   let (_, outBuf, h3) := h2.alloc [⟨0, 5, 4, DimVal.unfolded⟩] 4
-  checkCompiledMatchesFunctional OpEnv.empty RuntimeOpEnv.empty
+  let okSym := checkCompiledMatchesFunctional OpEnv.empty RuntimeOpEnv.empty
     CopyOps.concatSpec [] [aBuf, bBuf] [outBuf] h3
+  let okCF := checkCompiledMatchesFunctional OpEnv.empty RuntimeOpEnv.empty
+    concatConstFoldedSpec [] [aBuf, bBuf] [outBuf] h3
+  okSym && okCF
 
 def runStackBuildTest : Bool :=
   let (_, aBuf, h1) := Heap.empty.allocInit [⟨0, 3, 4, DimVal.unfolded⟩] 4

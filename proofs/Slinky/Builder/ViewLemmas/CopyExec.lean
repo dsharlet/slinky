@@ -650,43 +650,92 @@ theorem edgeInputCropImplied_sound {fnEnv : PureExprEnv} {ρ : Env}
     simp only [hVd, Bool.and_eq_true] at hImp; rcases hImp with ⟨hSliceNone, hConcat⟩
     have hOutD : inp.outputCrop[d]? = some ⟨some lo, some hi⟩ := (extractSingleCrop_spec hExt).2.1
     unfold concatInputCropImplied at hConcat; simp only [hAllIC, Bool.false_eq_true, ↓reduceIte] at hConcat
-    split at hConcat <;> [skip; simp at hConcat]; rename_i icIv dIn hiEnd bIv hInF hBIv
-    simp_bool at hConcat; rcases hConcat with ⟨⟨⟨⟨⟨rfl, hLoNoDims⟩, hIcMin⟩, hIcMax⟩, hBMin⟩, _⟩
-    have hPureLo : isPureExpr lo = true := (hPureOutCrop _ (List.mem_of_getElem? hOutD)).1 lo rfl
-    obtain ⟨hOutLen, hOutGet⟩ := evalPureBox_eq_ok_iff.mp hOutCrop
-    have hdOut : dIn < outCropBox.length := hOutLen.symm ▸ (List.getElem?_eq_some_iff.mp hOutD).1
-    rcases hPair : outCropBox[dIn] with ⟨loOut?, hiOut?⟩
-    have hOiOut : outCropBox[dIn]? = some (loOut?, hiOut?) := hPair ▸ List.getElem?_eq_getElem hdOut
-    obtain ⟨hEvLo', hEvHi'⟩ := (evalPureInterval_iff fnEnv ρ _ loOut? hiOut?).mp (hOutGet dIn _ _ hOutD hOiOut)
-    cases loOut? with | none => simp [OptEndpointEval] at hEvLo' | some vLo =>
-    cases hiOut? with | none => simp [OptEndpointEval] at hEvHi' | some vHi =>
-    obtain ⟨vHiEnd, v1, hHiEnd, hV1, rfl⟩ := evalPureInt_binOp_inv (Or.inr (Or.inl rfl)) (by rfl) hEvHi'
-    rw [evalPureInt_const, Except.ok.injEq] at hV1; subst hV1
-    obtain ⟨hCLo, hCHi⟩ := hInOut dIn (some vLo) (some (evalIntBinOp .sub vHiEnd 1)) hOiOut
-    have hCLo' := hCLo vLo rfl; have hCHi' : c.getD dIn 0 ≤ vHiEnd - 1 := hCHi _ rfl
-    obtain ⟨hSrcLen, hSrcGet⟩ := list_mapM_option_eq_some_iff.mp hSrcEv
-    have hdSrc : dIn < cSrc.length := hSrcLen.symm ▸ (List.getElem?_eq_some_iff.mp hBIv).1
-    have hCSrcD : cSrc[dIn]? = some cSrc[dIn] := List.getElem?_eq_getElem hdSrc
-    have hEvSrcD := hSrcGet dIn bIv cSrc[dIn] hBIv hCSrcD
-    rw [optExprBeq_eq_true_imp hBMin, dropSlicedCoords_of_all_none hSliceNone] at hEvSrcD
-    have hSubVal : evalPureInt fnEnv (bindOutputCoords ρ o.dims c) (.binOp .sub (.var vd) lo) = .ok (c.getD dIn 0 - vLo) :=
-      evalPureInt_binOp (op := .sub) hPureLo
-        (by simp [evalPureInt_eq_ok_iff, evalPureExpr, evalExpr, Except.map, bindOutputCoords_getElem ρ hDimsNd c hVd])
-        (by rw [evalPureInt_eq_ok_iff, evalPureExpr_agreeOn fnEnv lo fun w hw =>
-              bindOutputCoords_not_mem ρ o.dims c fun hm => by have := List.all_eq_true.mp hLoNoDims w hm; simp [hw] at this]
-            exact evalPureInt_eq_ok_iff.mp hEvLo')
-    simp only [hSubVal, Except.toOption, Option.some.injEq] at hEvSrcD
-    have hCSrcGetD : cSrc.getD dIn 0 = c.getD dIn 0 - vLo := by simp [List.getD_eq_getElem?_getD, hCSrcD, ← hEvSrcD]
-    obtain ⟨hInCropD, _, hOtherUncon⟩ := zipIdx_filter_eq_singleton (p := fun iv => !isUnconstrainedInterval iv) hInF
-    have hEvIcD : evalPureInterval fnEnv ρ icIv = .ok (some 0, some ((vHiEnd - vLo) - 1)) := by
-      rw [evalPureInterval_iff, optExprBeq_eq_true_imp hIcMin, optExprBeq_eq_true_imp hIcMax]
-      exact ⟨evalPureInt_const fnEnv ρ 0,
-        evalPureInt_binOp (by rfl) (evalPureInt_binOp hPureLo hHiEnd hEvLo') (evalPureInt_const fnEnv ρ 1)⟩
-    refine evalPureBox_exists_contains fun k iv hk => ?_
-    by_cases hkd : k = dIn
-    · subst hkd; rw [hInCropD, Option.some.injEq] at hk; subst hk
-      exact ⟨(some 0, some ((vHiEnd - vLo) - 1)), hEvIcD, ⟨fun _ h => by cases h; omega, fun _ h => by cases h; omega⟩⟩
-    · exact hUnconEval (by simpa using hOtherUncon k iv hk hkd)
+    split at hConcat <;> [skip; simp at hConcat]; rename_i icIv dIn bIv hInF hBIv
+    by_cases hNeD : (dIn != d) = true
+    · simp [hNeD] at hConcat
+    · simp only [hNeD, Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true] at hConcat
+      have hdEq : dIn = d := by simpa [bne_iff_ne] using hNeD
+      subst hdEq
+      have hPureLo : isPureExpr lo = true := (hPureOutCrop _ (List.mem_of_getElem? hOutD)).1 lo rfl
+      obtain ⟨hOutLen, hOutGet⟩ := evalPureBox_eq_ok_iff.mp hOutCrop
+      have hdOut : dIn < outCropBox.length := hOutLen.symm ▸ (List.getElem?_eq_some_iff.mp hOutD).1
+      rcases hPair : outCropBox[dIn] with ⟨loOut?, hiOut?⟩
+      have hOiOut : outCropBox[dIn]? = some (loOut?, hiOut?) := hPair ▸ List.getElem?_eq_getElem hdOut
+      obtain ⟨hEvLo', hEvHi'⟩ := (evalPureInterval_iff fnEnv ρ _ loOut? hiOut?).mp (hOutGet dIn _ _ hOutD hOiOut)
+      cases loOut? with | none => simp [OptEndpointEval] at hEvLo' | some vLo =>
+      cases hiOut? with | none => simp [OptEndpointEval] at hEvHi' | some vHi =>
+      obtain ⟨hCLo, hCHi⟩ := hInOut dIn (some vLo) (some vHi) hOiOut
+      have hCLo' := hCLo vLo rfl; have hCHi' : c.getD dIn 0 ≤ vHi := hCHi vHi rfl
+      obtain ⟨hSrcLen, hSrcGet⟩ := list_mapM_option_eq_some_iff.mp hSrcEv
+      have hdSrc : dIn < cSrc.length := hSrcLen.symm ▸ (List.getElem?_eq_some_iff.mp hBIv).1
+      have hCSrcD : cSrc[dIn]? = some cSrc[dIn] := List.getElem?_eq_getElem hdSrc
+      have hEvSrcD := hSrcGet dIn bIv cSrc[dIn] hBIv hCSrcD
+      obtain ⟨hInCropD, _, hOtherUncon⟩ := zipIdx_filter_eq_singleton (p := fun iv => !isUnconstrainedInterval iv) hInF
+      have hVarVal : evalPureInt fnEnv (bindOutputCoords ρ o.dims c) (.var vd) = .ok (c.getD dIn 0) := by
+        simp [evalPureInt_eq_ok_iff, evalPureExpr, evalExpr, Except.map, bindOutputCoords_getElem ρ hDimsNd c hVd]
+      rcases hConcat with hSym | hCF
+      · cases hi with
+        | binOp op hiEnd rhs =>
+          cases op <;> try simp at hSym
+          cases rhs <;> try simp at hSym
+          rename_i k; by_cases hk1 : k = 1
+          · subst hk1
+            simp_bool at hSym; rcases hSym with ⟨⟨⟨⟨hLoNoDims, hIcMin⟩, hIcMax⟩, hBMin⟩, _⟩
+            obtain ⟨vHiEnd, v1, hHiEnd, hV1, rfl⟩ := evalPureInt_binOp_inv (Or.inr (Or.inl rfl)) (by rfl) hEvHi'
+            rw [evalPureInt_const, Except.ok.injEq] at hV1; subst hV1
+            rw [optExprBeq_eq_true_imp hBMin, dropSlicedCoords_of_all_none hSliceNone] at hEvSrcD
+            have hSubVal : evalPureInt fnEnv (bindOutputCoords ρ o.dims c) (.binOp .sub (.var vd) lo) = .ok (c.getD dIn 0 - vLo) :=
+              evalPureInt_binOp (op := .sub) hPureLo hVarVal
+                (by rw [evalPureInt_eq_ok_iff, evalPureExpr_agreeOn fnEnv lo fun w hw =>
+                      bindOutputCoords_not_mem ρ o.dims c fun hm => by have := List.all_eq_true.mp hLoNoDims w hm; simp [hw] at this]
+                    exact evalPureInt_eq_ok_iff.mp hEvLo')
+            simp only [hSubVal, Except.toOption, Option.some.injEq] at hEvSrcD
+            have hCSrcGetD : cSrc.getD dIn 0 = c.getD dIn 0 - vLo := by simp [List.getD_eq_getElem?_getD, hCSrcD, ← hEvSrcD]
+            have hEvIcD : evalPureInterval fnEnv ρ icIv = .ok (some 0, some ((vHiEnd - vLo) - 1)) := by
+              rw [evalPureInterval_iff, optExprBeq_eq_true_imp hIcMin, optExprBeq_eq_true_imp hIcMax]
+              exact ⟨evalPureInt_const fnEnv ρ 0,
+                evalPureInt_binOp (by rfl) (evalPureInt_binOp hPureLo hHiEnd hEvLo') (evalPureInt_const fnEnv ρ 1)⟩
+            refine evalPureBox_exists_contains fun k iv hk => ?_
+            by_cases hkd : k = dIn
+            · subst hkd; rw [hInCropD, Option.some.injEq] at hk; subst hk
+              have hCHi'' : c.getD k 0 ≤ vHiEnd - 1 := hCHi'
+              exact ⟨(some 0, some ((vHiEnd - vLo) - 1)), hEvIcD, ⟨fun _ h => by cases h; omega, fun _ h => by cases h; omega⟩⟩
+            · exact hUnconEval (by simpa using hOtherUncon k iv hk hkd)
+          · simp [hk1] at hSym
+        | _ => simp at hSym
+      · cases lo <;> simp at hCF
+        cases hi <;> simp at hCF
+        rename_i a b
+        simp only [OptEndpointEval, evalPureInt_const, Except.ok.injEq] at hEvLo' hEvHi'
+        subst hEvLo'; subst hEvHi'
+        rcases hCF with ⟨⟨hIcMin, hIcMax⟩, hBMatch⟩
+        have hCSrcGetD : cSrc.getD dIn 0 = c.getD dIn 0 - a := by
+          rw [dropSlicedCoords_of_all_none hSliceNone] at hEvSrcD
+          rcases hBMatch with ⟨hBMin, _⟩ | ⟨hBMin, _⟩
+          · rw [optExprBeq_eq_true_imp hBMin] at hEvSrcD
+            by_cases ha0 : a = 0
+            · subst ha0; simp only [↓reduceIte, hVarVal, Except.toOption, Option.some.injEq] at hEvSrcD
+              simp [List.getD_eq_getElem?_getD, hCSrcD, ← hEvSrcD]
+            · simp only [ha0, ↓reduceIte] at hEvSrcD
+              have hAddVal : evalPureInt fnEnv (bindOutputCoords ρ o.dims c) (.binOp .add (.var vd) (.const (-a))) =
+                  .ok (c.getD dIn 0 + (-a)) :=
+                evalPureInt_binOp (op := .add) (by rfl) hVarVal (evalPureInt_const _ _ (-a))
+              simp only [hAddVal, Except.toOption, Option.some.injEq] at hEvSrcD
+              simp [List.getD_eq_getElem?_getD, hCSrcD, ← hEvSrcD]; omega
+          · rw [optExprBeq_eq_true_imp hBMin] at hEvSrcD
+            have hSubVal : evalPureInt fnEnv (bindOutputCoords ρ o.dims c) (.binOp .sub (.var vd) (.const a)) =
+                .ok (c.getD dIn 0 - a) :=
+              evalPureInt_binOp (op := .sub) (by rfl) hVarVal (evalPureInt_const _ _ a)
+            simp only [hSubVal, Except.toOption, Option.some.injEq] at hEvSrcD
+            simp [List.getD_eq_getElem?_getD, hCSrcD, ← hEvSrcD]
+        have hEvIcD : evalPureInterval fnEnv ρ icIv = .ok (some 0, some (b - a)) := by
+          rw [evalPureInterval_iff, optExprBeq_eq_true_imp hIcMin, optExprBeq_eq_true_imp hIcMax]
+          exact ⟨evalPureInt_const fnEnv ρ 0, evalPureInt_const fnEnv ρ (b - a)⟩
+        refine evalPureBox_exists_contains fun k iv hk => ?_
+        by_cases hkd : k = dIn
+        · subst hkd; rw [hInCropD, Option.some.injEq] at hk; subst hk
+          exact ⟨(some 0, some (b - a)), hEvIcD, ⟨fun _ h => by cases h; omega, fun _ h => by cases h; omega⟩⟩
+        · exact hUnconEval (by simpa using hOtherUncon k iv hk hkd)
 
 /-- Specification predicate for `classifyExtOutputCopy`. -/
 def ClassifyExtCopyProp (o : FuncOutput) (rank : Nat) (inputs : List FuncInput) :
