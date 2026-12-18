@@ -296,9 +296,71 @@ theorem evalSyncCheck_rel {φ φEnd : AllocId → Option AllocId}
 
 /-! ### Section 2: `SpecConcRelCore` & Helpers -/
 
+private def BoundGe (n₀ : Nat) (bound : List Var) (e : Env) : Prop :=
+  ∀ v ∈ bound, ∀ b id, e.lookupBuf v = some b → b.backing = .alloc id → n₀ ≤ id.id
+
+private def FreeScoped (n₀ : Nat) (e : Env) (s : Stmt) : Prop :=
+  ∃ bound, stmtFreeVarsBound bound s = true ∧ BoundGe n₀ bound e
+
+private def FreeScopedList (n₀ : Nat) (e : Env) (ss : List Stmt) : Prop :=
+  ∃ bound, stmtListFreeVarsBound bound ss = true ∧ BoundGe n₀ bound e
+
+private theorem boundGe_filter_ne {n₀ : Nat} {bound : List Var} {e : Env}
+    (hB : BoundGe n₀ bound e) (sym : Var) (rv : RuntimeVal) :
+    BoundGe n₀ (bound.filter (· != sym)) (e.set sym rv) := by
+  intro v hv b id hLk hBk
+  simp only [List.mem_filter, bne_iff_ne, ne_eq] at hv
+  have hLk' : e.lookupBuf v = some b := by simpa [Env.lookupBuf, Env.set, hv.2] using hLk
+  exact hB v hv.1 b id hLk' hBk
+
+private theorem evalLetExprBindings_lookup_other {fnEnv : PureExprEnv} {td : TaskId → Bool} :
+    ∀ {lets : List (Var × Expr)} {e e' : Env} {st st' : RuntimeState},
+      evalLetExprBindings fnEnv td e st lets = .ok (e', st') →
+      ∀ v, lets.any (fun p => p.1 == v) = false → e' v = e v
+  | [], _, _, _, _, h, _, _ => by
+    simp only [evalLetExprBindings, Except.ok.injEq, Prod.mk.injEq] at h; rw [h.1]
+  | (w, ex) :: rest, e, e', st, st', h, v, hNot => by
+    simp only [List.any_cons, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNot
+    simp only [evalLetExprBindings, bind, Except.bind] at h
+    cases hEv : evalExpr fnEnv td e st ex with
+    | error _ => rw [hEv] at h; cases h
+    | ok pr =>
+      rcases pr with ⟨rv, s1⟩; rw [hEv] at h; dsimp only at h
+      have hRest := evalLetExprBindings_lookup_other h v hNot.2
+      rw [hRest, Env.set_ne _ _ (Ne.symm hNot.1)]
+
+private theorem heapRel_free_sync {n₀ : Nat} {φ : AllocId → Option AllocId}
+    {h₁ h₂ h₁' : Heap} {id₁ id₂ : AllocId}
+    (hH : HeapRel n₀ φ (fun _ _ => True) h₁ h₂)
+    (hφ : φ id₁ = some id₂) (hGe : n₀ ≤ id₁.id)
+    (hFree1 : h₁.free id₁ = some h₁') :
+    h₂.free id₂ = some (h₂.freeIfAlive id₂) ∧ h₁' = h₁.freeIfAlive id₁ ∧
+      HeapRel n₀ φ (fun _ _ => True) (h₁.freeIfAlive id₁) (h₂.freeIfAlive id₂) := by
+  unfold Heap.free at hFree1
+  cases hg1 : h₁.allocs[id₁.id]? with
+  | none => rw [hg1] at hFree1; cases hFree1
+  | some a1 =>
+    rw [hg1] at hFree1; dsimp only at hFree1
+    cases hAl1 : a1.alive with
+    | false => rw [hAl1] at hFree1; cases hFree1
+    | true =>
+      rw [hAl1] at hFree1; simp only [↓reduceIte, Option.some.injEq] at hFree1
+      have hEq1 : h₁' = h₁.freeIfAlive id₁ := by
+        subst hFree1; unfold Heap.freeIfAlive; simp [hg1, hAl1]
+      obtain ⟨_, hLt2⟩ := hH.dom_lt id₁ id₂ hφ
+      have hg2 : h₂.get? id₂ = some h₂.allocs[id₂.id] := List.getElem?_eq_getElem hLt2
+      have hAlEq := (hH.alloc_rel id₁ id₂ a1 _ hφ hg1 hg2).1.2.2.1
+      have hAl2 : h₂.allocs[id₂.id].alive = true := hAlEq.symm.trans hAl1
+      have hFree2 : h₂.free id₂ = some (h₂.freeIfAlive id₂) := by
+        unfold Heap.free Heap.freeIfAlive
+        have hg2' : h₂.allocs[id₂.id]? = some h₂.allocs[id₂.id] := hg2
+        simp [hg2', hAl2]
+      exact ⟨hFree2, hEq1, heapRel_freeIfAlive_sync hH hφ hGe⟩
+
 private inductive KontFrameRel (n₀ : Nat) (φ : AllocId → Option AllocId) (h₁ : Heap) :
     KontFrame → KontFrame → Prop where
   | seq {rest e₁ e₂} : EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
+      FreeScopedList n₀ e₁ rest →
       KontFrameRel n₀ φ h₁ (.seq rest e₁) (.seq rest e₂)
   | restoreEnv {e₁ e₂} : EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
       KontFrameRel n₀ φ h₁ (.restoreEnv e₁) (.restoreEnv e₂)
@@ -306,6 +368,7 @@ private inductive KontFrameRel (n₀ : Nat) (φ : AllocId → Option AllocId) (h
       EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
       KontFrameRel n₀ φ h₁ (.freeOnExit id₁ e₁) (.freeOnExit id₂ e₂)
   | loopNext {sym iters body e₁ e₂} : EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
+      (∃ bound, stmtFreeVarsBound (bound.filter (· != sym)) body = true ∧ BoundGe n₀ bound e₁) →
       KontFrameRel n₀ φ h₁ (.loopNext sym iters body e₁) (.loopNext sym iters body e₂)
   | joinLoop {ch e₁ e₂} : EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
       KontFrameRel n₀ φ h₁ (.joinLoop ch e₁) (.joinLoop ch e₂)
@@ -313,6 +376,7 @@ private inductive KontFrameRel (n₀ : Nat) (φ : AllocId → Option AllocId) (h
 private inductive TaskRel (n₀ : Nat) (φ : AllocId → Option AllocId) (h₁ : Heap) :
     TaskStatus → TaskStatus → Prop where
   | running {s e₁ e₂ k₁ k₂} : EnvRel n₀ φ (fun _ _ => True) [] h₁ e₁ e₂ →
+      FreeScoped n₀ e₁ s →
       List.Forall₂ (KontFrameRel n₀ φ h₁) k₁ k₂ →
       TaskRel n₀ φ h₁ (.running s e₁ k₁) (.running s e₂ k₂)
   | returnOk {k₁ k₂} : List.Forall₂ (KontFrameRel n₀ φ h₁) k₁ k₂ →
@@ -406,13 +470,13 @@ private theorem taskRel_of_step {n₀ : Nat} {φ φ' : AllocId → Option AllocI
   have hK : ∀ {k₁ k₂}, List.Forall₂ (KontFrameRel n₀ φ h₁) k₁ k₂ → List.Forall₂ (KontFrameRel n₀ φ' h₁') k₁ k₂ :=
     fun hk => hk.imp fun _ _ hf => by
       cases hf with
-      | seq he => exact .seq (hE he)
+      | seq he hF => exact .seq (hE he) hF
       | restoreEnv he => exact .restoreEnv (hE he)
       | freeOnExit hφ hGe he => exact .freeOnExit (hExt.1 _ _ hφ) hGe (hE he)
-      | loopNext he => exact .loopNext (hE he)
+      | loopNext he hF => exact .loopNext (hE he) hF
       | joinLoop he => exact .joinLoop (hE he)
   cases h with
-  | running he hk => exact .running (hE he) (hK hk)
+  | running he hF hk => exact .running (hE he) hF (hK hk)
   | returnOk hk => exact .returnOk (hK hk)
   | done => exact .done
 
@@ -423,13 +487,13 @@ private theorem taskRel_of_free {n₀ : Nat} {φ : AllocId → Option AllocId} {
       List.Forall₂ (KontFrameRel n₀ φ (h₁.freeIfAlive idF)) k₁ k₂ :=
     fun hk => hk.imp fun _ _ hf => by
       cases hf with
-      | seq he => exact .seq (envRel_of_free_ge hGe he)
+      | seq he hF => exact .seq (envRel_of_free_ge hGe he) hF
       | restoreEnv he => exact .restoreEnv (envRel_of_free_ge hGe he)
       | freeOnExit hφ hG he => exact .freeOnExit hφ hG (envRel_of_free_ge hGe he)
-      | loopNext he => exact .loopNext (envRel_of_free_ge hGe he)
+      | loopNext he hF => exact .loopNext (envRel_of_free_ge hGe he) hF
       | joinLoop he => exact .joinLoop (envRel_of_free_ge hGe he)
   cases h with
-  | running he hk => exact .running (envRel_of_free_ge hGe he) (hK hk)
+  | running he hF hk => exact .running (envRel_of_free_ge hGe he) hF (hK hk)
   | returnOk hk => exact .returnOk (hK hk)
   | done => exact .done
 
@@ -775,15 +839,17 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         fun _ _ _ sS hS => ⟨sS, hS, .ret_done hAt2⟩⟩
   | @ret_seq_nil tid _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | seq _ =>
+    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | seq _ _ =>
       exact ⟨tid, false, φ, csSpec.setTask tid (.returnOk _), fun _ _ h => h,
         ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk hkr)⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .ret_seq_nil hAt2⟩⟩
   | @ret_seq_cons tid s rest _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | seq he =>
+    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | seq he hFS =>
+      obtain ⟨bd, hBds, hGeB⟩ := hFS
+      simp only [stmtListFreeVarsBound, Bool.and_eq_true] at hBds
       exact ⟨tid, false, φ, csSpec.setTask tid (.running s _ (.seq rest _ :: _)), fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running he (.cons (.seq he) hkr))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running he ⟨bd, hBds.1, hGeB⟩ (.cons (.seq he ⟨bd, hBds.2, hGeB⟩) hkr))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .ret_seq_cons hAt2⟩⟩
   | @ret_restoreEnv tid _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
@@ -800,18 +866,20 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         fun _ _ _ sS hS => ⟨sS, hS, .ret_freeOnExit hAt2⟩⟩
   | @ret_loopNext_nil tid _ _ _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | loopNext _ =>
+    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | loopNext _ _ =>
       exact ⟨tid, false, φ, csSpec.setTask tid (.returnOk _), fun _ _ h => h,
         ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk hkr)⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .ret_loopNext_nil hAt2⟩⟩
   | @ret_loopNext_cons tid sym i rest body _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | @loopNext _ _ _ _ env2 he =>
+    cases hr with | returnOk hk => cases hk with | cons hf hkr => cases hf with | @loopNext _ _ _ _ env2 he hFL =>
+      obtain ⟨bd, hFB, hGeB⟩ := hFL
       have he' := envRel_set_true he sym (r₁ := .int i) (r₂ := .int i) rfl
         (fun _ h => by cases h) (fun _ _ h => by simp [ValHasAllocId] at h)
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.int i)) (.loopNext sym rest body env2 :: _)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running he' (.cons (.loopNext he) hkr))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running he' ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.int i)⟩ (.cons (.loopNext he ⟨bd, hFB, hGeB⟩) hkr))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .ret_loopNext_cons hAt2⟩⟩
   | @ret_joinLoop tid children _ k hAt hAll =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
@@ -826,34 +894,34 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         fun _ _ _ sS hS => ⟨sS, hS, .ret_joinLoop hAt2 (hAD ▸ hAll) (hFC ▸ hFc0)⟩⟩
       simpa [hFc0, ConcState.setTask] using list_forall₂_set hCore.tasks_rel tid.id (.returnOk hkr)
   | ret_joinAsync hAt _ =>
-    have hw := hInv.wf _ (List.mem_of_getElem? hAt); simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed] at hw
+    have hw := hInv.wf _ (List.mem_of_getElem? hAt); simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed] at hw
   | fail_done hAt | fail_skip_seq hAt | fail_skip_restoreEnv hAt | fail_skip_loopNext hAt
   | fail_freeOnExit hAt | fail_joinLoop hAt _ | fail_joinAsync hAt _ => exact False.elim (hNoUnw hAt)
   | step_call_fail hAt _ _ _ _ _ _ | step_allocate_fail hAt _ _ _
   | step_makeBuffer_fail hAt _ _ _ _ _ | step_check_fail hAt _ _ =>
     exact False.elim (hNoNewUnwSet (List.getElem?_eq_some_iff.mp hAt).1 rfl)
   | step_async hAt =>
-    have hw := hInv.wf _ (List.mem_of_getElem? hAt); simp [TaskStatus.syncWellFormed, stmtSyncWellFormed] at hw
+    have hw := hInv.wf _ (List.mem_of_getElem? hAt); simp [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed] at hw
   | @step_nop tid _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | running _ hk =>
+    cases hr with | running _ _ hk =>
       exact ⟨tid, false, φ, csSpec.setTask tid (.returnOk _), fun _ _ h => h,
         ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk hk)⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_nop hAt2⟩⟩
   | @step_block tid stmts _ _ hAt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | running he hk =>
+    cases hr with | running he hF hk =>
       exact ⟨tid, false, φ, csSpec.setTask tid (.returnOk (.seq stmts _ :: _)), fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk (.cons (.seq he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk (.cons (.seq he hF) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_block hAt2⟩⟩
   | @step_call_ok tid env k opId inSyms outSyms scalarExprs attrs inBufs outBufs scalars sh₁ cb h' hAt hIn hOut hSc hOp hCb =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
     obtain ⟨f, hfMem, se, hfKind⟩ := (hInv.calls _ (List.mem_of_getElem? hAt)).1
     obtain ⟨opSpec, cb', hOpSpec, hCb', hMatch, _, _⟩ := hRef.ops_refine f hfMem opId se attrs hfKind
     rw [hOp, Option.some.injEq] at hCb'; subst cb'
-    cases hr with | running he hk =>
+    cases hr with | running he _ hk =>
       have hInR := envRel_lookupBuffers he inSyms; rw [hIn] at hInR
       cases hIn2 : lookupBuffers _ inSyms with | error _ => rw [hIn2] at hInR; cases hInR | ok inBufs2 =>
       rw [hIn2] at hInR
@@ -882,8 +950,8 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
   | @step_copy tid env k copyOp src dst srcX dstX pad? srcBuf dstBuf padBuf? sh' hAt hSrc hDst hPad hCopy =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he _ hk =>
       have hSrcR := envRel_lookupBuf he src; rw [hSrc] at hSrcR
       cases hSrc2 : env2.lookupBuf src with | none => rw [hSrc2] at hSrcR; cases hSrcR | some srcBuf2 =>
       rw [hSrc2] at hSrcR
@@ -931,8 +999,10 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
   | @step_let tid env env₁ k lets body isCl isCo maxS sh₁ hAt hLets =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | running he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | running he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF
+      simp only [stmtFreeVarsBound] at hFB
       obtain ⟨rfl, e₂', hV', hL2All⟩ := evalLetExprBindings_rel_ok hw.1.1 he.val_rel (hFn ▸ hLets)
       have he1 : EnvRel n₀ φ (fun _ _ => True) [] csRt.shared.heap env₁ e₂' :=
         ⟨hV', fun _ _ _ _ _ _ _ _ _ => trivial, fun _ _ _ _ _ _ _ => trivial,
@@ -940,41 +1010,55 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
          evalLetExprBindings_initLive hw.1.1 he.init_live (hFn ▸ hLets)⟩
       have heApp : EnvRel n₀ φ (fun _ _ => True) [] csRt.shared.heap (applyLetEnv lets env₁ isCl) (applyLetEnv lets e₂' isCl) := by
         unfold applyLetEnv; split; exact envRel_restrict_true he1 _; exact he1
+      have hFBApp : FreeScoped n₀ (applyLetEnv lets env₁ isCl) body := by
+        cases isCl with
+        | true => exact ⟨[], by simpa using hFB, fun _ h => by cases h⟩
+        | false =>
+          refine ⟨bd.filter (fun v => !(lets.any fun p => p.1 == v)), by simpa using hFB, fun v hv b id hLk hBk => ?_⟩
+          simp only [List.mem_filter, Bool.not_eq_true'] at hv
+          have hEqV := evalLetExprBindings_lookup_other hLets v hv.2
+          exact hGeB v hv.1 b id (by simpa [applyLetEnv, Env.lookupBuf, hEqV] using hLk) hBk
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (applyLetEnv lets e₂' isCl) (.restoreEnv _ :: _)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heApp (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heApp hFBApp (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_let hAt2 (hTD ▸ hL2All _)⟩⟩
   | @step_loop_serial tid env k sym mwE bounds stepE? body mw step iv iters sh₁ sh₂ sh₃ hAt hMw hBnd hStp hIt _ =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | running he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | running he hF hk =>
       obtain ⟨rfl, hMw2⟩ := evalIntExpr_rel_ok hw.1.1.1.1 he.val_rel (hFn ▸ hMw)
       obtain ⟨rfl, hB2⟩ := evalIntervalExpr_rel_ok hw.1.1.1.2 he.val_rel (hFn ▸ hBnd)
       obtain ⟨rfl, hS2⟩ := evalOptIntExpr_rel_ok hw.1.1.2 he.val_rel (hFn ▸ hStp)
       exact ⟨tid, false, φ, csSpec.setTask tid (.returnOk (.loopNext sym iters body _ :: _)), fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk (.cons (.loopNext he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk (.cons (.loopNext he hF) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_loop_serial hAt2 (hTD ▸ hMw2 _) (hTD ▸ hB2 _) (hTD ▸ hS2 _) hIt⟩⟩
   | @step_loop_parallel tid env k sym mwE bounds stepE? body mw step iv iters sh₁ sh₂ sh₃ hAt hMw hBnd hStp hIt hMwGt hItGt =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF
+      simp only [stmtFreeVarsBound] at hFB
       obtain ⟨rfl, hMw2⟩ := evalIntExpr_rel_ok hw.1.1.1.1 he.val_rel (hFn ▸ hMw)
       obtain ⟨rfl, hB2⟩ := evalIntervalExpr_rel_ok hw.1.1.1.2 he.val_rel (hFn ▸ hBnd)
       obtain ⟨rfl, hS2⟩ := evalOptIntExpr_rel_ok hw.1.1.2 he.val_rel (hFn ▸ hStp)
       have hInitW : (initWorkerTask env body (some sym)).1 = (initWorkerTask env2 body (some sym)).1 ∧
-          EnvRel n₀ φ (fun _ _ => True) [] csRt.shared.heap (initWorkerTask env body (some sym)).2 (initWorkerTask env2 body (some sym)).2 := by
+          EnvRel n₀ φ (fun _ _ => True) [] csRt.shared.heap (initWorkerTask env body (some sym)).2 (initWorkerTask env2 body (some sym)).2 ∧
+          ∀ i : Int, FreeScoped n₀ ((initWorkerTask env body (some sym)).2.set sym (.int i)) (initWorkerTask env body (some sym)).1 := by
         unfold initWorkerTask; cases body with
-        | letStmt lets inner isCl _ _ => cases isCl <;> [exact ⟨rfl, he⟩; exact ⟨rfl, envRel_restrict_true he _⟩]
-        | _ => exact ⟨rfl, he⟩
+        | letStmt lets inner isCl _ _ =>
+          cases isCl with
+          | false => exact ⟨rfl, he, fun i => ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.int i)⟩⟩
+          | true => exact ⟨rfl, envRel_restrict_true he _, fun _ => ⟨[], by simpa [stmtFreeVarsBound] using hFB, fun _ h => by cases h⟩⟩
+        | _ => exact ⟨rfl, he, fun i => ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.int i)⟩⟩
       have hWorkersRel : List.Forall₂ (TaskRel n₀ φ csRt.shared.heap)
           (iters.map fun i => TaskStatus.running (initWorkerTask env body (some sym)).1 ((initWorkerTask env body (some sym)).2.set sym (.int i)) [])
           (iters.map fun i => TaskStatus.running (initWorkerTask env2 body (some sym)).1 ((initWorkerTask env2 body (some sym)).2.set sym (.int i)) []) := by
-        rw [hInitW.1]
+        have hW2 := hInitW.2.2; rw [hInitW.1] at hW2 ⊢
         exact list_forall₂_map _ _ (fun i =>
-          .running (envRel_set_true hInitW.2 sym (r₁ := .int i) (r₂ := .int i) rfl
-            (fun _ h => by cases h) (fun _ _ h => by simp [ValHasAllocId] at h)) .nil) iters
+          .running (envRel_set_true hInitW.2.1 sym (r₁ := .int i) (r₂ := .int i) rfl
+            (fun _ h => by cases h) (fun _ _ h => by simp [ValHasAllocId] at h)) (hW2 i) .nil) iters
       refine ⟨tid, true, φ, spawnParallelLoop csSpec csSpec.shared tid env2 k2 sym body iters, fun _ _ h => h,
         ⟨hH, hCore.trace_eq, hCore.token_eq, ?_⟩,
         fun _ _ _ sS hS => ⟨sS, hS, ?_⟩⟩
@@ -988,8 +1072,10 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
   | @step_allocate_ok tid env k sym storage esE dimExprs body elemSize rawDims id1 buf1 hAlloc1 sh₁ sh₂ hAt hEs hDs hGe hExt hAl1 =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF
+      simp only [stmtFreeVarsBound] at hFB
       obtain ⟨rfl, hEs2⟩ := evalIntExpr_rel_ok hw.1.1.1 he.val_rel (hFn ▸ hEs)
       obtain ⟨rfl, hDs2⟩ := evalDimExprs_rel_ok hw.1.1.2 he.val_rel (hFn ▸ hDs)
       have hSync := heapRel_alloc_sync hH (dropTrailingBroadcasts rawDims) elemSize storage
@@ -1002,14 +1088,26 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
       have hId1Ge : n₀ ≤ id1.id := by
         have hIdEq : id1 = ⟨csRt.shared.heap.allocs.length⟩ := (Prod.mk.inj hAl1).1.symm
         rw [hIdEq]; exact hH.n0_le_opt
+      have hBuf1Bk : buf1.backing = .alloc id1 := by
+        have hIdEq : id1 = ⟨csRt.shared.heap.allocs.length⟩ := (Prod.mk.inj hAl1).1.symm
+        have hBufEq : buf1 = (csRt.shared.heap.alloc (dropTrailingBroadcasts rawDims) elemSize storage).2.1 :=
+          (Prod.mk.inj (Prod.mk.inj hAl1).2).1.symm
+        rw [hBufEq, hIdEq]; rfl
       have hInit1 : ∀ id a, ValHasAllocId id (.buf buf1) → id.id < n₀ → hAlloc1.get? id = some a → a.alive = true := by
         intro id _ hVal hLt _; simp only [ValHasAllocId] at hVal
-        have hBk : buf1.backing = .alloc id1 := by
-          have hIdEq : id1 = ⟨csRt.shared.heap.allocs.length⟩ := (Prod.mk.inj hAl1).1.symm
-          have hBufEq : buf1 = (csRt.shared.heap.alloc (dropTrailingBroadcasts rawDims) elemSize storage).2.1 :=
-            (Prod.mk.inj (Prod.mk.inj hAl1).2).1.symm
-          rw [hBufEq, hIdEq]; rfl
-        rw [hBk, BufBacking.alloc.injEq] at hVal; subst hVal; omega
+        rw [hBuf1Bk, BufBacking.alloc.injEq] at hVal; subst hVal; omega
+      have hFBBody : FreeScoped n₀ (env.set sym (.buf buf1)) body := by
+        cases storage with
+        | heap =>
+          refine ⟨sym :: bd, by simpa using hFB, fun v hv b id hLk hBk => ?_⟩
+          by_cases hEq : v = sym
+          · subst hEq; simp only [Env.lookupBuf, Env.set, beq_self_eq_true, ↓reduceIte, RuntimeVal.asBuf?] at hLk
+            cases hLk; rw [hBuf1Bk, BufBacking.alloc.injEq] at hBk; subst hBk; exact hId1Ge
+          · rcases List.mem_cons.mp hv with rfl | hTl
+            · exact absurd rfl hEq
+            · exact hGeB v hTl b id (by simpa [Env.lookupBuf, Env.set, hEq] using hLk) hBk
+        | automatic | stack =>
+          exact ⟨bd.filter (· != sym), by simpa using hFB, boundGe_filter_ne hGeB sym (.buf buf1)⟩
       have he' := envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he
       have heSet := envRel_set_true he' sym (r₁ := .buf buf1) (r₂ := .buf r2.2.1) hBufRel
         (fun _ h => by cases h; exact hRng1) hInit1
@@ -1019,12 +1117,12 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         hExtφ.1,
         ⟨hH', hCore.trace_eq, hCore.token_eq,
          (list_forall₂_set (hCore.tasks_rel.imp fun _ _ ht => taskRel_of_step hH.n0_le_opt hExtφ hMeta1 ht) tid.id
-           (.running heSet (.cons (.freeOnExit hPhiId hId1Ge he') (hk.imp fun _ _ hf => by
+           (.running heSet hFBBody (.cons (.freeOnExit hPhiId hId1Ge he') (hk.imp fun _ _ hf => by
              cases hf with
-             | seq he0 => exact .seq (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0)
+             | seq he0 hFS0 => exact .seq (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0) hFS0
              | restoreEnv he0 => exact .restoreEnv (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0)
              | freeOnExit hφ0 hG0 he0 => exact .freeOnExit (hExtφ.1 _ _ hφ0) hG0 (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0)
-             | loopNext he0 => exact .loopNext (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0)
+             | loopNext he0 hFL0 => exact .loopNext (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0) hFL0
              | joinLoop he0 => exact .joinLoop (envRel_of_step hH.n0_le_opt (fun _ _ _ => trivial) hExtφ hMeta1 he0)))))⟩,
         fun _ _ _ sS hS => ⟨sS, hS,
           NoFailStep.step_allocate_ok (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
@@ -1032,8 +1130,10 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
   | @step_makeBuffer_ok tid env k sym baseE? esE? dimExprs body elemSize baseVal? rawDims buf1 sh₁ sh₂ sh₃ hAt hEs hBase hDs hBld hVal =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF
+      simp only [stmtFreeVarsBound] at hFB
       obtain ⟨rfl, hEs2⟩ := evalOptIntExpr_rel_ok hw.1.1.1.2 he.val_rel (hFn ▸ hEs)
       obtain ⟨hSh2Eq, baseVal2?, hBase2All, hBaseRel, hBaseInit⟩ : sh₂ = csRt.shared ∧ ∃ baseVal2?,
           (∀ st₂, match (generalizing := false) baseE? with
@@ -1072,7 +1172,8 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
           (fun _ h => by cases h; exact bufCoordMapInRange_makeBuffer hBld) hBufInit
         exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf buf2)) (.restoreEnv env2 :: k2)),
           fun _ _ h => h,
-          ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+          ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+            (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf buf1)⟩ (.cons (.restoreEnv he) hk))⟩,
           fun _ _ _ sS hS => ⟨sS, hS,
             NoFailStep.step_makeBuffer_ok (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
               hAt2 (hTD ▸ hEs2 { csSpec.shared with sems := sS })
@@ -1082,7 +1183,8 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
               (hTD ▸ hDs2 { csSpec.shared with sems := sS }) hBld2 hVal2⟩⟩
   | @step_cloneBuffer tid env k sym src body srcBuf hAt hLk =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1090,13 +1192,15 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (fun _ h => by cases h; exact hR.2.2.1) hR.2.2.2
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf srcBuf2.clone)) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf srcBuf.clone)⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_cloneBuffer hAt2 hLk2⟩⟩
   | @step_cropBuffer tid env k sym src bounds body srcBuf evalBounds sh₁ hAt hLk hEv =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1118,13 +1222,15 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (bufRel_cropBuffer hR.1 evalBounds) (fun _ h => by cases h; exact bufCoordMapInRange_cropBuffer hR.2.2.1 evalBounds) hInitC
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf (srcBuf2.cropBuffer evalBounds))) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf (srcBuf.cropBuffer evalBounds))⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_cropBuffer hAt2 hLk2 (hTD ▸ hEv2 _)⟩⟩
   | @step_cropDim tid env k sym src dim bounds body srcBuf iv sh₁ hAt hLk hEv =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1138,13 +1244,15 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (bufRel_cropDim hR.1 dim iv.min iv.max) (fun _ h => by cases h; exact bufCoordMapInRange_cropDim hR.2.2.1 dim iv.min iv.max) hInitC
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf (srcBuf2.cropDim dim iv.min iv.max))) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf (srcBuf.cropDim dim iv.min iv.max))⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_cropDim hAt2 hLk2 (hDimEq ▸ hTD ▸ hEv2 _)⟩⟩
   | @step_sliceBuffer tid env k sym src atCoords body srcBuf vals sh₁ hAt hLk hEv =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1166,13 +1274,15 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (bufRel_sliceBuffer hR.1 vals) (fun _ h => by cases h; exact bufCoordMapInRange_sliceBuffer hR.2.2.1 vals) hInitS
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf (srcBuf2.sliceBuffer vals))) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf (srcBuf.sliceBuffer vals))⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_sliceBuffer hAt2 hLk2 (hTD ▸ hEv2 _)⟩⟩
   | @step_sliceDim tid env k sym src dim atCoord body srcBuf atVal sh₁ hAt hLk hEv =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1185,11 +1295,13 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (bufRel_sliceDim hR.1 dim atVal) (fun _ h => by cases h; exact bufCoordMapInRange_sliceDim hR.2.2.1 dim atVal) hInitS
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf (srcBuf2.sliceDim dim atVal))) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf (srcBuf.sliceDim dim atVal))⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_sliceDim hAt2 hLk2 (hTD ▸ hEv2 _)⟩⟩
   | @step_transpose tid env k sym src dims body srcBuf hAt hLk =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
-    cases hr with | @running _ _ env2 _ k2 he hk =>
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      obtain ⟨bd, hFB, hGeB⟩ := hF; simp only [stmtFreeVarsBound] at hFB
       have hR := envRel_lookupBuf he src; rw [hLk] at hR
       cases hLk2 : env2.lookupBuf src with | none => rw [hLk2] at hR; cases hR | some srcBuf2 =>
       rw [hLk2] at hR
@@ -1197,29 +1309,86 @@ private theorem concStep_to_noFailStep {spec : PipelineSpec} {opEnv : OpEnv} {rt
         (bufRel_transpose hR.1 dims) (fun _ h => by cases h; exact bufCoordMapInRange_transpose srcBuf dims) hR.2.2.2
       exact ⟨tid, false, φ, csSpec.setTask tid (.running body (env2.set sym (.buf (srcBuf2.transpose dims))) (.restoreEnv env2 :: k2)),
         fun _ _ h => h,
-        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.running heSet (.cons (.restoreEnv he) hk))⟩,
+        ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id
+          (.running heSet ⟨bd.filter (· != sym), hFB, boundGe_filter_ne hGeB sym (.buf (srcBuf.transpose dims))⟩ (.cons (.restoreEnv he) hk))⟩,
         fun _ _ _ sS hS => ⟨sS, hS, .step_transpose hAt2 hLk2⟩⟩
   | @step_check_pass tid env k cond v sh₁ hAt hEv hTr =>
     obtain ⟨_, hAt2, hr⟩ := list_forall₂_getElem? hCore.tasks_rel hAt
     have hw := hInv.wf _ (List.mem_of_getElem? hAt)
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    cases hr with | @running _ _ env2 _ k2 he hk =>
-      have hEvPres := evalSyncCheck_preserves_nonSems hw.1 (hFn ▸ hEv)
-      refine ⟨tid, false, φ, csSpec.setTask tid (.returnOk k2), fun _ _ h => h,
-        ⟨hEvPres.1.symm ▸ hH, hEvPres.2.1.trans hCore.trace_eq, hEvPres.2.2.trans hCore.token_eq,
-         hEvPres.1.symm ▸ list_forall₂_set hCore.tasks_rel tid.id (.returnOk hk)⟩,
-        fun φEnd hSubEnd hInjEnd sS hS => ?_⟩
-      obtain ⟨v2, st2', hEv2, hTr2, _, hHp2, _, hTr2Eq, _, hTk2Eq, hS'⟩ :=
-        evalSyncCheck_rel opEnv.exprFns csRt.isTaskDone (st₂ := { csSpec.shared with sems := sS })
-          hw.1 hSubEnd hInjEnd hS he.val_rel (hFn ▸ hEv) hTr
-      have hSt2Eq : st2' = { csSpec.shared with sems := st2'.sems } := by
-        cases st2'; simp only at hHp2 hTr2Eq hTk2Eq; subst hHp2 hTr2Eq hTk2Eq; rfl
-      refine ⟨st2'.sems, hS', ?_⟩
-      change NoFailStep opEnv tid false { csSpec with shared := { csSpec.shared with sems := sS } }
-        { csSpec.setTask tid (.returnOk k2) with shared := { csSpec.shared with sems := st2'.sems } }
-      rw [← hSt2Eq]
-      exact NoFailStep.step_check_pass (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
-        hAt2 (hTD ▸ hEv2) hTr2
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    cases hr with | @running _ _ env2 _ k2 he hF hk =>
+      unfold isSyncOrFreeCheckExpr at hw
+      simp only [Bool.or_eq_true] at hw
+      rcases hw.1 with hSync | hFreeCond
+      · have hEvPres := evalSyncCheck_preserves_nonSems hSync (hFn ▸ hEv)
+        refine ⟨tid, false, φ, csSpec.setTask tid (.returnOk k2), fun _ _ h => h,
+          ⟨hEvPres.1.symm ▸ hH, hEvPres.2.1.trans hCore.trace_eq, hEvPres.2.2.trans hCore.token_eq,
+           hEvPres.1.symm ▸ list_forall₂_set hCore.tasks_rel tid.id (.returnOk hk)⟩,
+          fun φEnd hSubEnd hInjEnd sS hS => ?_⟩
+        obtain ⟨v2, st2', hEv2, hTr2, _, hHp2, _, hTr2Eq, _, hTk2Eq, hS'⟩ :=
+          evalSyncCheck_rel opEnv.exprFns csRt.isTaskDone (st₂ := { csSpec.shared with sems := sS })
+            hSync hSubEnd hInjEnd hS he.val_rel (hFn ▸ hEv) hTr
+        have hSt2Eq : st2' = { csSpec.shared with sems := st2'.sems } := by
+          cases st2'; simp only at hHp2 hTr2Eq hTk2Eq; subst hHp2 hTr2Eq hTk2Eq; rfl
+        refine ⟨st2'.sems, hS', ?_⟩
+        change NoFailStep opEnv tid false { csSpec with shared := { csSpec.shared with sems := sS } }
+          { csSpec.setTask tid (.returnOk k2) with shared := { csSpec.shared with sems := st2'.sems } }
+        rw [← hSt2Eq]
+        exact NoFailStep.step_check_pass (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
+          hAt2 (hTD ▸ hEv2) hTr2
+      · cases cond with
+        | intrinsic fn args =>
+          cases fn with
+          | free =>
+            rcases args with _ | ⟨_ | argE, _ | _⟩ <;> try (simp at hFreeCond)
+            cases argE with
+            | var sym =>
+              obtain ⟨bd, hFB, hGeB⟩ := hF
+              simp only [stmtFreeVarsBound, List.contains_eq_mem, decide_eq_true_eq] at hFB
+              simp only [evalExpr] at hEv
+              cases hLk1 : env.lookupBuf sym with
+              | none => rw [hLk1] at hEv; cases hEv
+              | some b1 =>
+                rw [hLk1] at hEv; dsimp only at hEv
+                have hR := envRel_lookupBuf he sym; rw [hLk1] at hR
+                cases hLk2 : env2.lookupBuf sym with
+                | none => rw [hLk2] at hR; cases hR
+                | some b2 =>
+                  rw [hLk2] at hR
+                  cases hBk1 : b1.backing with
+                  | const _ => rw [hBk1] at hEv; cases hEv
+                  | none =>
+                    rw [hBk1] at hEv; simp only [Except.ok.injEq, Prod.mk.injEq] at hEv; rcases hEv with ⟨rfl, rfl⟩
+                    have hBk2 : b2.backing = .none := by
+                      have hb := hR.1.2.2.2; cases h2 : b2.backing <;> simp [hBk1, h2, BackingRel] at hb ⊢
+                    refine ⟨tid, false, φ, csSpec.setTask tid (.returnOk k2), fun _ _ h => h,
+                      ⟨hH, hCore.trace_eq, hCore.token_eq, list_forall₂_set hCore.tasks_rel tid.id (.returnOk hk)⟩,
+                      fun _ _ _ sS hS => ⟨sS, hS, ?_⟩⟩
+                    exact NoFailStep.step_check_pass (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
+                      (v := .int 1) hAt2 (by simp [evalExpr, hLk2, hBk2, ConcState.setTask]) rfl
+                  | alloc id1 =>
+                    rw [hBk1] at hEv; dsimp only at hEv
+                    cases hFr1 : csRt.shared.heap.free id1 with
+                    | none => rw [hFr1] at hEv; cases hEv
+                    | some h1' =>
+                      rw [hFr1] at hEv; simp only [Except.ok.injEq, Prod.mk.injEq] at hEv; rcases hEv with ⟨rfl, rfl⟩
+                      have hBk2 : ∃ id2, b2.backing = .alloc id2 ∧ φ id1 = some id2 := by
+                        have hb := hR.1.2.2.2; cases h2 : b2.backing <;> simp [hBk1, h2, BackingRel] at hb
+                        exact ⟨_, rfl, hb⟩
+                      obtain ⟨id2, hBk2, hφ⟩ := hBk2
+                      have hGe1 : n₀ ≤ id1.id := hGeB sym hFB b1 id1 hLk1 hBk1
+                      obtain ⟨hFr2, hEq1, hH'⟩ := heapRel_free_sync hH hφ hGe1 hFr1
+                      refine ⟨tid, false, φ,
+                        { csSpec.setTask tid (.returnOk k2) with shared := { csSpec.shared with heap := csSpec.shared.heap.freeIfAlive id2 } },
+                        fun _ _ h => h,
+                        ⟨hEq1.symm ▸ hH', hCore.trace_eq, hCore.token_eq,
+                         hEq1.symm ▸ ((list_forall₂_set hCore.tasks_rel tid.id (.returnOk hk)).imp fun _ _ ht => taskRel_of_free hGe1 ht)⟩,
+                        fun _ _ _ sS hS => ⟨sS, hS, ?_⟩⟩
+                      exact NoFailStep.step_check_pass (cs := { csSpec with shared := { csSpec.shared with sems := sS } })
+                        (v := .int 1) hAt2 (by simp [evalExpr, hLk2, hBk2, hFr2]) rfl
+            | _ => simp at hFreeCond
+          | _ => simp at hFreeCond
+        | _ => simp at hFreeCond
 
 /-- Multi-step lifting by `Relation.ReflTransGen.head_induction_on`, threading the final injective
     allocation map `φEnd` back to construct the matching initial `semsSpec₀`. -/
@@ -1262,10 +1431,12 @@ private theorem concSteps_to_noFailTrace_aux {spec : PipelineSpec} {opEnv : OpEn
     exact ⟨sEnd, .cons hNFStep hNFTrace⟩
 
 /-- Top-level lifting from `ConcEvalPipeline rtEnv` to `NoFailTrace` on `rtEnvSpec opEnv`
-    with identical final heap on all pre-existing allocations `< st₀.heap.allocs.length`. -/
-theorem concEvalPipeline_to_noFailTrace {spec : PipelineSpec} {opEnv : OpEnv} {rtEnv : RuntimeOpEnv}
+    allowing scoped `free(sym)` checks inserted by `insertEarlyFree`. -/
+theorem concEvalPipeline_to_noFailTrace_free {spec : PipelineSpec} {opEnv : OpEnv} {rtEnv : RuntimeOpEnv}
     {pipe : Pipeline} (hRef : RefinesSound rtEnv opEnv spec)
-    (hWf : stmtSyncWellFormed pipe.body = true) (hCalls : AllCallsInSpec spec pipe.body)
+    (hWf : stmtSyncFreeWellFormed pipe.body = true)
+    (hFB : stmtFreeVarsBound [] pipe.body = true)
+    (hCalls : AllCallsInSpec spec pipe.body)
     {argVals : List Int} {inBufs outBufs : List BufferVal} {st₀ st₁ : RuntimeState}
     (hInit : EnvInitOk st₀.heap (setupPipelineEnv pipe argVals inBufs outBufs))
     (hConc : ConcEvalPipeline rtEnv pipe argVals inBufs outBufs st₀ (.ok st₁)) :
@@ -1286,7 +1457,7 @@ theorem concEvalPipeline_to_noFailTrace {spec : PipelineSpec} {opEnv : OpEnv} {r
   have hInv₀ : ConcMachineInv spec cs₀ :=
     { wf := fun t ht => by
         simp only [cs₀, initConcPipeline, List.mem_singleton] at ht; subst ht
-        simp [TaskStatus.syncWellFormed, hWf]
+        simp [TaskStatus.syncFreeWellFormed, hWf]
       calls := fun t ht => by
         simp only [cs₀, initConcPipeline, List.mem_singleton] at ht; subst ht
         exact ⟨hCalls, fun _ h => by cases h⟩
@@ -1332,7 +1503,7 @@ theorem concEvalPipeline_to_noFailTrace {spec : PipelineSpec} {opEnv : OpEnv} {r
       init_live := fun v rv id a hv hHas _ hG => by
         have hL := (hInit v rv hv).1 id hHas; unfold Heap.isLive at hL; simp [hG] at hL; exact hL }
   have hCore₀ : SpecConcRelCore st₀.heap.allocs.length φ₀ cs₀ cs₀ :=
-    ⟨hH₀, rfl, rfl, .cons (.running hEnv₀ .nil) .nil⟩
+    ⟨hH₀, rfl, rfl, .cons (.running hEnv₀ ⟨[], hFB, fun _ h => by cases h⟩ .nil) .nil⟩
   obtain ⟨φEnd, steps, csEndSpec, _, hHEnd, hTasksEnd, hLift⟩ :=
     concSteps_to_noFailTrace_aux hRef hRoot hAllDone hSteps hInv₀ hNoErr₀ hCore₀
   classical
@@ -1356,5 +1527,24 @@ theorem concEvalPipeline_to_noFailTrace {spec : PipelineSpec} {opEnv : OpEnv} {r
     rw [List.getElem?_eq_getElem hi, Option.some.injEq] at hAt2; rw [hAt2]
     have hZ := hEndZero csEnd.tasks[i] (List.getElem_mem hi1); rw [hZ] at hr; cases hr; rfl
   · intro id hid; exact (hHEnd.init_fixed id hid).2.2.symm
+
+/-- Top-level lifting from `ConcEvalPipeline rtEnv` to `NoFailTrace` on `rtEnvSpec opEnv`
+    with identical final heap on all pre-existing allocations `< st₀.heap.allocs.length`. -/
+theorem concEvalPipeline_to_noFailTrace {spec : PipelineSpec} {opEnv : OpEnv} {rtEnv : RuntimeOpEnv}
+    {pipe : Pipeline} (hRef : RefinesSound rtEnv opEnv spec)
+    (hWf : stmtSyncWellFormed pipe.body = true) (hCalls : AllCallsInSpec spec pipe.body)
+    {argVals : List Int} {inBufs outBufs : List BufferVal} {st₀ st₁ : RuntimeState}
+    (hInit : EnvInitOk st₀.heap (setupPipelineEnv pipe argVals inBufs outBufs))
+    (hConc : ConcEvalPipeline rtEnv pipe argVals inBufs outBufs st₀ (.ok st₁)) :
+    ∃ (semsSpec₀ : Semaphores) (steps : List (TaskId × Bool)) (csEndSpec : ConcState),
+      NoFailTrace opEnv steps
+        { initConcPipeline pipe argVals inBufs outBufs st₀ with shared := { st₀ with sems := semsSpec₀ } }
+        csEndSpec ∧
+      csEndSpec.tasks[0]? = some (.done 0) ∧
+      (∀ t ∈ csEndSpec.tasks, t = .done 0) ∧
+      ∀ id : AllocId, id.id < st₀.heap.allocs.length → csEndSpec.shared.heap.get? id = st₁.heap.get? id :=
+  concEvalPipeline_to_noFailTrace_free hRef
+    (stmtSyncWellFormed_to_syncFree.1 pipe.body hWf)
+    (stmtSyncWellFormed_to_freeVarsBound.1 pipe.body [] hWf) hCalls hInit hConc
 
 end Slinky.Builder

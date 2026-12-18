@@ -78,7 +78,9 @@ def main : IO UInt32 := do
   let requiredTheorems : Array Name := #[
     `Slinky.Builder.buildPipeline_sound,
     `Slinky.Builder.buildPipeline_complete,
-    `Slinky.Builder.buildPipeline_concSound
+    `Slinky.Builder.buildPipeline_concSound,
+    `Slinky.Builder.buildPipelineNoChecks_complete,
+    `Slinky.Builder.buildPipelineNoChecks_sound_of_sufficient
   ]
   for req in requiredTheorems do
     if !env.contains req then

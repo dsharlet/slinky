@@ -177,6 +177,132 @@ def stmtListSyncWellFormed : List Stmt → Bool
   | s :: rest => stmtSyncWellFormed s && stmtListSyncWellFormed rest
 end
 
+/-- Check expressions allowed after `insertEarlyFree`: pure expressions, semaphore intrinsics
+    with pure arguments, or `free(sym)`. -/
+def isSyncOrFreeCheckExpr (e : Expr) : Bool :=
+  isSyncCheckExpr e ||
+  match e with
+  | .intrinsic .free [some (.var _)] => true
+  | _ => false
+
+mutual
+/-- Async-free statement well-formedness allowing `free(sym)` checks inserted by `insertEarlyFree`. -/
+def stmtSyncFreeWellFormed : Stmt → Bool
+  | .nop => true
+  | .callStmt _ _ _ scalars _ => isPureExprList scalars
+  | .copyStmt _ _ srcX _ _ _ => isPureExprList srcX
+  | .letStmt lets body _ _ _ => isPureExprLets lets && stmtSyncFreeWellFormed body
+  | .block stmts => stmtListSyncFreeWellFormed stmts
+  | .loop _ mw bounds step? body =>
+    isPureExpr mw && isPureIntervalExpr bounds && isPureOptExpr step? && stmtSyncFreeWellFormed body
+  | .allocate _ _ elemSize dims body =>
+    isPureExpr elemSize && dims.all isPureDimExpr && stmtSyncFreeWellFormed body
+  | .makeBuffer _ base? elemSize? dims body =>
+    isPureOptExpr base? && isPureOptExpr elemSize? && dims.all isPureDimExpr && stmtSyncFreeWellFormed body
+  | .cloneBuffer _ _ body => stmtSyncFreeWellFormed body
+  | .cropBuffer _ _ bounds body => bounds.all isPureIntervalExpr && stmtSyncFreeWellFormed body
+  | .cropDim _ _ _ bounds body => isPureIntervalExpr bounds && stmtSyncFreeWellFormed body
+  | .sliceBuffer _ _ atCoords body => isPureExprOptList atCoords && stmtSyncFreeWellFormed body
+  | .sliceDim _ _ _ atCoord body => isPureExpr atCoord && stmtSyncFreeWellFormed body
+  | .transpose _ _ _ body => stmtSyncFreeWellFormed body
+  | .async _ _ _ => false
+  | .check cond => isSyncOrFreeCheckExpr cond
+
+def stmtListSyncFreeWellFormed : List Stmt → Bool
+  | [] => true
+  | s :: rest => stmtSyncFreeWellFormed s && stmtListSyncFreeWellFormed rest
+end
+
+theorem stmtSyncWellFormed_to_syncFree :
+    (∀ s, stmtSyncWellFormed s = true → stmtSyncFreeWellFormed s = true) ∧
+    (∀ ss, stmtListSyncWellFormed ss = true → stmtListSyncFreeWellFormed ss = true) := by
+  suffices ∀ n,
+      (∀ s, sizeOf s ≤ n → stmtSyncWellFormed s = true → stmtSyncFreeWellFormed s = true) ∧
+      (∀ ss, sizeOf ss ≤ n → stmtListSyncWellFormed ss = true → stmtListSyncFreeWellFormed ss = true) from
+    ⟨fun s => (this (sizeOf s)).1 s le_rfl, fun ss => (this (sizeOf ss)).2 ss le_rfl⟩
+  intro n; induction n using Nat.strong_induction_on with
+  | ind n ih =>
+    constructor
+    · intro s hle h
+      cases s with
+      | nop | callStmt _ _ _ _ _ | copyStmt _ _ _ _ _ _ => exact h
+      | async _ _ _ => simp [stmtSyncWellFormed] at h
+      | check cond => simp only [stmtSyncFreeWellFormed, isSyncOrFreeCheckExpr, stmtSyncWellFormed] at h ⊢; simp [h]
+      | block ss => exact (ih _ (by simp at hle; omega)).2 ss le_rfl h
+      | letStmt _ body _ _ _ | loop _ _ _ _ body | allocate _ _ _ _ body | makeBuffer _ _ _ _ body
+      | cropBuffer _ _ _ body | cropDim _ _ _ _ body | sliceBuffer _ _ _ body | sliceDim _ _ _ _ body =>
+        simp only [stmtSyncWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at h ⊢
+        exact ⟨h.1, (ih _ (by simp at hle; omega)).1 body le_rfl h.2⟩
+      | cloneBuffer _ _ body | transpose _ _ _ body =>
+        exact (ih _ (by simp at hle; omega)).1 body le_rfl h
+    · intro ss hle h
+      cases ss with
+      | nil => rfl
+      | cons s rest =>
+        simp only [stmtListSyncWellFormed, stmtListSyncFreeWellFormed, Bool.and_eq_true] at h ⊢
+        exact ⟨(ih _ (by simp at hle; omega)).1 s le_rfl h.1, (ih _ (by simp at hle; omega)).2 rest le_rfl h.2⟩
+
+mutual
+/-- Static scoping check guaranteeing every `free(sym)` inside `s` refers to a variable `sym`
+    bound by an enclosing `.allocate sym .heap` (and not shadowed or crossed by a closure). -/
+def stmtFreeVarsBound (bound : List Var) : Stmt → Bool
+  | .nop | .callStmt _ _ _ _ _ | .copyStmt _ _ _ _ _ _ => true
+  | .letStmt lets body isCl _ _ =>
+    stmtFreeVarsBound (if isCl then [] else bound.filter fun v => !(lets.any fun p => p.1 == v)) body
+  | .block stmts => stmtListFreeVarsBound bound stmts
+  | .loop sym _ _ _ body => stmtFreeVarsBound (bound.filter (· != sym)) body
+  | .allocate sym storage _ _ body =>
+    stmtFreeVarsBound (if storage == .heap then sym :: bound else bound.filter (· != sym)) body
+  | .makeBuffer sym _ _ _ body | .cloneBuffer sym _ body | .cropBuffer sym _ _ body
+  | .cropDim sym _ _ _ body | .sliceBuffer sym _ _ body | .sliceDim sym _ _ _ body
+  | .transpose sym _ _ body =>
+    stmtFreeVarsBound (bound.filter (· != sym)) body
+  | .async _ _ _ => false
+  | .check (.intrinsic .free [some (.var sym)]) => bound.contains sym
+  | .check _ => true
+
+def stmtListFreeVarsBound (bound : List Var) : List Stmt → Bool
+  | [] => true
+  | s :: rest => stmtFreeVarsBound bound s && stmtListFreeVarsBound bound rest
+end
+
+theorem stmtSyncWellFormed_to_freeVarsBound :
+    (∀ s bound, stmtSyncWellFormed s = true → stmtFreeVarsBound bound s = true) ∧
+    (∀ ss bound, stmtListSyncWellFormed ss = true → stmtListFreeVarsBound bound ss = true) := by
+  suffices ∀ n,
+      (∀ s, sizeOf s ≤ n → ∀ bound, stmtSyncWellFormed s = true → stmtFreeVarsBound bound s = true) ∧
+      (∀ ss, sizeOf ss ≤ n → ∀ bound, stmtListSyncWellFormed ss = true → stmtListFreeVarsBound bound ss = true) from
+    ⟨fun s => (this (sizeOf s)).1 s le_rfl, fun ss => (this (sizeOf ss)).2 ss le_rfl⟩
+  intro n; induction n using Nat.strong_induction_on with
+  | ind n ih =>
+    constructor
+    · intro s hle bound h
+      cases s with
+      | nop | callStmt _ _ _ _ _ | copyStmt _ _ _ _ _ _ => rfl
+      | async _ _ _ => simp [stmtSyncWellFormed] at h
+      | block ss => exact (ih _ (by simp at hle; omega)).2 ss le_rfl bound h
+      | letStmt _ body _ _ _ | loop _ _ _ _ body | allocate _ _ _ _ body | makeBuffer _ _ _ _ body
+      | cropBuffer _ _ _ body | cropDim _ _ _ _ body | sliceBuffer _ _ _ body | sliceDim _ _ _ _ body =>
+        simp only [stmtSyncWellFormed, Bool.and_eq_true] at h
+        exact (ih _ (by simp at hle; omega)).1 body le_rfl _ h.2
+      | cloneBuffer _ _ body | transpose _ _ _ body =>
+        exact (ih _ (by simp at hle; omega)).1 body le_rfl _ h
+      | check cond =>
+        cases cond with
+        | intrinsic fn args =>
+          cases fn with
+          | free =>
+            simp [stmtSyncWellFormed, isSyncCheckExpr, isPureExpr, isPureIntrinsic, isSemIntrinsic] at h
+          | _ => rfl
+        | _ => rfl
+    · intro ss hle bound h
+      cases ss with
+      | nil => rfl
+      | cons s rest =>
+        simp only [stmtListSyncWellFormed, Bool.and_eq_true] at h
+        simp only [stmtListFreeVarsBound, Bool.and_eq_true]
+        exact ⟨(ih _ (by simp at hle; omega)).1 s le_rfl bound h.1, (ih _ (by simp at hle; omega)).2 rest le_rfl bound h.2⟩
+
 theorem stmtSyncWellFormed_of_pureSeq :
     (∀ s, stmtIsPureSeq s = true → stmtSyncWellFormed s = true) ∧
     (∀ ss, stmtListIsPureSeq ss = true → stmtListSyncWellFormed ss = true) := by
@@ -525,6 +651,17 @@ def _root_.Slinky.TaskStatus.syncWellFormed : TaskStatus → Bool
   | .returnOk k | .unwindFail _ k => k.all KontFrame.syncWellFormed
   | .done _ => true
 
+def _root_.Slinky.KontFrame.syncFreeWellFormed : KontFrame → Bool
+  | .seq rest _ => stmtListSyncFreeWellFormed rest
+  | .restoreEnv _ | .freeOnExit _ _ | .joinLoop _ _ => true
+  | .loopNext _ _ body _ => stmtSyncFreeWellFormed body
+  | .joinAsync _ _ => false
+
+def _root_.Slinky.TaskStatus.syncFreeWellFormed : TaskStatus → Bool
+  | .running s _ k => stmtSyncFreeWellFormed s && k.all KontFrame.syncFreeWellFormed
+  | .returnOk k | .unwindFail _ k => k.all KontFrame.syncFreeWellFormed
+  | .done _ => true
+
 def _root_.Slinky.TaskStatus.allCallsInSpec (spec : PipelineSpec) : TaskStatus → Prop
   | .running s _ k => AllCallsInSpec spec s ∧ ∀ f ∈ k, f.allCallsInSpec spec
   | .returnOk k | .unwindFail _ k => ∀ f ∈ k, f.allCallsInSpec spec
@@ -546,7 +683,7 @@ def _root_.Slinky.TaskStatus.isNonZeroError : TaskStatus → Prop
       `joinLoop` frame or is already `.done c` (and if `c ≠ 0`, some `p < tid` already recorded
       a non-zero error). -/
 structure ConcMachineInv (spec : PipelineSpec) (cs : ConcState) : Prop where
-  wf : ∀ t ∈ cs.tasks, t.syncWellFormed = true
+  wf : ∀ t ∈ cs.tasks, t.syncFreeWellFormed = true
   calls : ∀ t ∈ cs.tasks, t.allCallsInSpec spec
   unwind_nz : ∀ t ∈ cs.tasks, ∀ c k, t = .unwindFail c k → c ≠ 0
   parent_tree : ∀ tid : Nat, 0 < tid → tid < cs.tasks.length →
@@ -585,13 +722,13 @@ private theorem firstFailureCode_ne_zero_of_mem {cs : ConcState} {children : Lis
           | some c' => by_cases hc' : c' = 0 <;> [exact Or.inr hr; exact Or.inl hc']
     · left; simp [ha]
 
-private theorem initWorkerTask_syncWF {env : Env} {s : Stmt} {ex : Option Var}
-    (h : stmtSyncWellFormed s = true) : stmtSyncWellFormed (initWorkerTask env s ex).1 = true := by
+private theorem initWorkerTask_syncFreeWF {env : Env} {s : Stmt} {ex : Option Var}
+    (h : stmtSyncFreeWellFormed s = true) : stmtSyncFreeWellFormed (initWorkerTask env s ex).1 = true := by
   unfold initWorkerTask; cases s with
   | letStmt lets body isCl isCo maxS =>
     cases isCl with
     | false => exact h
-    | true => simp only [stmtSyncWellFormed, Bool.and_eq_true] at h; exact h.2
+    | true => simp only [stmtSyncFreeWellFormed, Bool.and_eq_true] at h; exact h.2
   | _ => exact h
 
 private theorem initWorkerTask_allCalls {spec : PipelineSpec} {env : Env} {s : Stmt} {ex : Option Var}
@@ -604,7 +741,7 @@ private theorem concMachineInv_setTask {spec : PipelineSpec} {cs : ConcState} {t
     {tsOld tsNew : TaskStatus} {sh' : RuntimeState}
     (hInv : ConcMachineInv spec cs) (hAt : cs.tasks[tid.id]? = some tsOld)
     (hNotDone : ∀ c, tsOld ≠ .done c)
-    (hWf : tsNew.syncWellFormed = true) (hCalls : tsNew.allCallsInSpec spec)
+    (hWf : tsNew.syncFreeWellFormed = true) (hCalls : tsNew.allCallsInSpec spec)
     (hUnw : ∀ c k, tsNew = .unwindFail c k → c ≠ 0)
     (hKeepJoin : ∀ ch sv, KontFrame.joinLoop ch sv ∈ tsOld.kontOf → KontFrame.joinLoop ch sv ∈ tsNew.kontOf)
     (hKeepErr : tsOld.isNonZeroError → tsNew.isNonZeroError) :
@@ -634,7 +771,7 @@ private theorem concMachineInv_setTask {spec : PipelineSpec} {cs : ConcState} {t
 theorem concStep_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpec}
     {cs cs' : ConcState} (hInv : ConcMachineInv spec cs) (hStep : ConcStep rtEnv cs cs') :
     ConcMachineInv spec cs' := by
-  have hWfAt : ∀ {tid : TaskId} {ts}, cs.tasks[tid.id]? = some ts → ts.syncWellFormed = true := fun h =>
+  have hWfAt : ∀ {tid : TaskId} {ts}, cs.tasks[tid.id]? = some ts → ts.syncFreeWellFormed = true := fun h =>
     hInv.wf _ (List.mem_of_getElem? h)
   have hCallsAt : ∀ {tid : TaskId} {ts}, cs.tasks[tid.id]? = some ts → ts.allCallsInSpec spec := fun h =>
     hInv.calls _ (List.mem_of_getElem? h)
@@ -645,44 +782,44 @@ theorem concStep_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpe
     exact concMachineInv_setTask hInv hAt (by simp) rfl trivial (by simp) (by simp [TaskStatus.kontOf]) (by simp [TaskStatus.isNonZeroError])
   | ret_seq_nil hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 (fun f hf => hc f (List.mem_cons_of_mem _ hf)) (by simp)
       (fun ch sv hm => (List.mem_cons.mp hm).resolve_left (by simp)) (by simp [TaskStatus.isNonZeroError])
   | ret_seq_cons hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, KontFrame.syncWellFormed, stmtListSyncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, KontFrame.syncFreeWellFormed, stmtListSyncFreeWellFormed, Bool.and_eq_true] at hw
     have hcHead := hc _ List.mem_cons_self
-    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed, hw])
+    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed, hw])
       ⟨hcHead.1, fun f hf => (List.mem_cons.mp hf).elim (fun h => h ▸ hcHead.2) (fun h => hc f (List.mem_cons_of_mem _ h))⟩
       (by simp) (fun ch sv hm => List.mem_cons_of_mem _ ((List.mem_cons.mp hm).resolve_left (by simp)))
       (by simp [TaskStatus.isNonZeroError])
   | ret_restoreEnv hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 (fun f hf => hc f (List.mem_cons_of_mem _ hf)) (by simp)
       (fun ch sv hm => (List.mem_cons.mp hm).resolve_left (by simp)) (by simp [TaskStatus.isNonZeroError])
   | ret_freeOnExit hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 (fun f hf => hc f (List.mem_cons_of_mem _ hf)) (by simp)
       (fun ch sv hm => (List.mem_cons.mp hm).resolve_left (by simp)) (by simp [TaskStatus.isNonZeroError])
   | ret_loopNext_nil hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 (fun f hf => hc f (List.mem_cons_of_mem _ hf)) (by simp)
       (fun ch sv hm => (List.mem_cons.mp hm).resolve_left (by simp)) (by simp [TaskStatus.isNonZeroError])
   | ret_loopNext_cons hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, KontFrame.syncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, KontFrame.syncFreeWellFormed, Bool.and_eq_true] at hw
     have hBodyC : AllCallsInSpec spec _ := hc _ List.mem_cons_self
-    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed, hw])
+    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed, hw])
       ⟨hBodyC, fun f hf => (List.mem_cons.mp hf).elim (fun h => by subst h; exact hBodyC) (fun h => hc f (List.mem_cons_of_mem _ h))⟩ (by simp)
       (fun ch sv hm => List.mem_cons_of_mem _ ((List.mem_cons.mp hm).resolve_left (by simp))) (by simp [TaskStatus.isNonZeroError])
   | ret_joinLoop hAt hAll =>
     rename_i tid children saved k
     have hLen : tid.id < cs.tasks.length := (List.getElem?_eq_some_iff.mp hAt).1
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     set fc := cs.firstFailureCode children
     set tsNew : TaskStatus := if fc == 0 then .returnOk k else .unwindFail fc k
     refine ⟨fun t ht => ?_, fun t ht => ?_, fun t ht c k' heq => ?_, fun j hj0 hjLt => ?_⟩
@@ -726,20 +863,20 @@ theorem concStep_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpe
         have hpNe : p ≠ tid.id := fun hEq => by subst hEq; rw [hAt, Option.some.injEq] at hAtP; subst tsP; simp [TaskStatus.isNonZeroError] at hErrP
         exact ⟨p, hpLt, tsP, by rw [List.getElem?_set_ne (Ne.symm hpNe)]; exact hAtP, hErrP⟩
   | ret_joinAsync hAt _ =>
-    have hw := hWfAt hAt; simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed] at hw
+    have hw := hWfAt hAt; simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed] at hw
   | fail_done hAt =>
     have hNz := hUnwAt hAt
     exact concMachineInv_setTask hInv hAt (by simp) rfl trivial (by simp) (by simp [TaskStatus.kontOf]) (fun _ => hNz)
   | fail_skip_seq hAt | fail_skip_restoreEnv hAt | fail_skip_loopNext hAt | fail_freeOnExit hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt; have hNz := hUnwAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 (fun f hf => hc f (List.mem_cons_of_mem _ hf))
       (fun _ _ h => by cases h; exact hNz) (fun ch sv hm => (List.mem_cons.mp hm).resolve_left (by simp)) (fun _ => hNz)
   | fail_joinLoop hAt hAll =>
     rename_i tid code children saved k
     have hLen : tid.id < cs.tasks.length := (List.getElem?_eq_some_iff.mp hAt).1
     have hw := hWfAt hAt; have hc := hCallsAt hAt; have hNz := hUnwAt hAt
-    simp only [TaskStatus.syncWellFormed, List.all_cons, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, List.all_cons, Bool.and_eq_true] at hw
     refine ⟨fun t ht => ?_, fun t ht => ?_, fun t ht c k' heq => ?_, fun j hj0 hjLt => ?_⟩
     · rcases list_getElem?_set_mem ht with rfl | hm; exact hw.2; exact hInv.wf t hm
     · rcases list_getElem?_set_mem ht with rfl | hm; exact fun f hf => hc f (List.mem_cons_of_mem _ hf); exact hInv.calls t hm
@@ -771,63 +908,63 @@ theorem concStep_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpe
         · subst hpEq; exact ⟨tid.id, hpLt, .unwindFail code k, by simp [List.getElem?_set_self hLen], hNz⟩
         · exact ⟨p, hpLt, tsP, by rw [List.getElem?_set_ne (Ne.symm hpEq)]; exact hAtP, hErrP⟩
   | fail_joinAsync hAt _ =>
-    have hw := hWfAt hAt; simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed] at hw
+    have hw := hWfAt hAt; simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed] at hw
   | step_nop hAt | step_call_ok hAt _ _ _ _ _ | step_copy hAt _ _ _ _ | step_check_pass hAt _ _ =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 hc.2 (by simp) (fun _ _ hm => hm) (by simp [TaskStatus.isNonZeroError])
   | step_block hAt =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
-    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed, hw])
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
+    exact concMachineInv_setTask hInv hAt (by simp) (by simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed, hw])
       (fun f hf => (List.mem_cons.mp hf).elim (fun h => h ▸ hc.1) (hc.2 f)) (by simp)
       (fun _ _ hm => List.mem_cons_of_mem _ hm) (by simp [TaskStatus.isNonZeroError])
   | step_call_fail hAt _ _ _ _ _ hNz =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 hc.2 (fun _ _ h => by cases h; exact hNz) (fun _ _ hm => hm) (by simp [TaskStatus.isNonZeroError])
   | step_allocate_fail hAt _ _ _ | step_makeBuffer_fail hAt _ _ _ _ _ =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 hc.2 (fun _ _ h => by cases h; omega) (fun _ _ hm => hm) (by simp [TaskStatus.isNonZeroError])
   | step_check_fail hAt _ _ =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp) hw.2 hc.2 (fun _ _ h => by cases h; omega) (fun _ _ hm => hm) (by simp [TaskStatus.isNonZeroError])
   | step_let hAt _ | step_allocate_ok hAt _ _ _ _ _ | step_makeBuffer_ok hAt _ _ _ _ _
   | step_cloneBuffer hAt _ | step_cropBuffer hAt _ _ | step_cropDim hAt _ _
   | step_sliceBuffer hAt _ _ | step_sliceDim hAt _ _ | step_transpose hAt _ =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp)
-      (by simp only [TaskStatus.syncWellFormed, List.all_cons, KontFrame.syncWellFormed, Bool.and_eq_true, Bool.true_and]; exact ⟨by tauto, by tauto⟩)
+      (by simp only [TaskStatus.syncFreeWellFormed, List.all_cons, KontFrame.syncFreeWellFormed, Bool.and_eq_true, Bool.true_and]; exact ⟨by tauto, by tauto⟩)
       ⟨hc.1, fun f hf => (List.mem_cons.mp hf).elim (fun h => by subst h; trivial) (hc.2 f)⟩ (by simp)
       (fun _ _ hm => List.mem_cons_of_mem _ hm) (by simp [TaskStatus.isNonZeroError])
   | step_loop_serial hAt _ _ _ _ _ =>
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
     exact concMachineInv_setTask hInv hAt (by simp)
-      (by simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed, hw])
+      (by simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed, hw])
       (fun f hf => (List.mem_cons.mp hf).elim (fun h => h ▸ hc.1) (hc.2 f)) (by simp)
       (fun _ _ hm => List.mem_cons_of_mem _ hm) (by simp [TaskStatus.isNonZeroError])
   | @step_loop_parallel tid env k sym _ _ _ body _ _ _ iters _ _ _ hAt _ _ _ _ _ _ =>
     have hLen : tid.id < cs.tasks.length := (List.getElem?_eq_some_iff.mp hAt).1
     have hw := hWfAt hAt; have hc := hCallsAt hAt
-    simp only [TaskStatus.syncWellFormed, stmtSyncWellFormed, Bool.and_eq_true] at hw
+    simp only [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed, Bool.and_eq_true] at hw
     unfold spawnParallelLoop ConcState.spawnTasks ConcState.setTask
     dsimp only
     set wb := (initWorkerTask env body (some sym)).1
     set be := (initWorkerTask env body (some sym)).2
     set wStats := iters.map fun i => TaskStatus.running wb (be.set sym (.int i)) []
     set chIds := (List.range wStats.length).map fun j => (⟨cs.tasks.length + j⟩ : TaskId)
-    have hWbWf : stmtSyncWellFormed wb = true := initWorkerTask_syncWF hw.1.2
+    have hWbWf : stmtSyncFreeWellFormed wb = true := initWorkerTask_syncFreeWF hw.1.2
     have hWbC : AllCallsInSpec spec wb := initWorkerTask_allCalls hc.1
     refine ⟨fun t ht => ?_, fun t ht => ?_, fun t ht c k' heq => ?_, fun j hj0 hjLt => ?_⟩
     · rcases list_getElem?_set_mem ht with rfl | hm
-      · simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed, hw.2]
+      · simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed, hw.2]
       · rcases List.mem_append.mp hm with hOld | hNew
         · exact hInv.wf t hOld
-        · rcases List.mem_map.mp hNew with ⟨_, _, rfl⟩; simp [TaskStatus.syncWellFormed, hWbWf]
+        · rcases List.mem_map.mp hNew with ⟨_, _, rfl⟩; simp [TaskStatus.syncFreeWellFormed, hWbWf]
     · rcases list_getElem?_set_mem ht with rfl | hm
       · intro f hf; rcases List.mem_cons.mp hf with rfl | htl; trivial; exact hc.2 f htl
       · rcases List.mem_append.mp hm with hOld | hNew
@@ -862,7 +999,7 @@ theorem concStep_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpe
           List.mem_cons_self, ?_⟩
         exact List.mem_map.mpr ⟨j - cs.tasks.length, List.mem_range.mpr (by omega), by simp only [TaskId.mk.injEq]; omega⟩
   | step_async hAt =>
-    have hw := hWfAt hAt; simp [TaskStatus.syncWellFormed, stmtSyncWellFormed] at hw
+    have hw := hWfAt hAt; simp [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed] at hw
 
 private theorem nonZero_setTask_ne {cs : ConcState} {tid : Nat} {tidS : TaskId}
     {ts tsS tsNew : TaskStatus} {sh' : RuntimeState}
@@ -903,12 +1040,12 @@ private theorem concStep_nonZeroError_mono {rtEnv : RuntimeOpEnv} {spec : Pipeli
     have hNe : tid ≠ tidS.id := fun hEq => by subst hEq; rw [hAt, Option.some.injEq] at hA; subst ts; simp [TaskStatus.isNonZeroError] at hErr
     exact ⟨ts, by simp only [spawnParallelLoop, ConcState.spawnTasks, ConcState.setTask, List.getElem?_set_ne (Ne.symm hNe), List.getElem?_append_left hLen]; exact hAt, hErr⟩
   | step_async hA =>
-    have hw := hInv.wf _ (List.mem_of_getElem? hA); simp [TaskStatus.syncWellFormed, stmtSyncWellFormed] at hw
+    have hw := hInv.wf _ (List.mem_of_getElem? hA); simp [TaskStatus.syncFreeWellFormed, stmtSyncFreeWellFormed] at hw
   | fail_done hA | fail_skip_seq hA | fail_skip_restoreEnv hA | fail_skip_loopNext hA
   | fail_freeOnExit hA | fail_joinLoop hA _ =>
     exact nonZero_setTask_fail hAt hErr hA fun h => h
   | fail_joinAsync hA _ =>
-    have hw := hInv.wf _ (List.mem_of_getElem? hA); simp [TaskStatus.syncWellFormed, KontFrame.syncWellFormed] at hw
+    have hw := hInv.wf _ (List.mem_of_getElem? hA); simp [TaskStatus.syncFreeWellFormed, KontFrame.syncFreeWellFormed] at hw
 
 theorem concSteps_preserves_machineInv {rtEnv : RuntimeOpEnv} {spec : PipelineSpec}
     {cs cs' : ConcState} (hInv : ConcMachineInv spec cs) (hSteps : ConcSteps rtEnv cs cs') :

@@ -33,6 +33,24 @@ theorem buildPipeline_ok_inv {spec : PipelineSpec} {pipe : Pipeline}
   have hv := resolveSchedule_valid hRes; have ha := analyzePipeline_valid hv hAna; have hf := slideAndFold_valid ha hSlide
   exact ⟨sched, ap, fp, al, hRes, hAna, hSlide, hAlias, hv, ha, hf, aliasCopies_valid hf hAlias, rfl⟩
 
+/-- Whenever `buildPipelineNoChecks spec = .ok pipe`, Stages 1–3b succeeded and all validity invariants hold. -/
+theorem buildPipelineNoChecks_ok_inv {spec : PipelineSpec} {pipe : Pipeline}
+    (h : buildPipelineNoChecks spec = .ok pipe) :
+    ∃ (sched : ResolvedSchedule) (ap : AnalyzedPipeline) (fp : FoldedPipeline) (al : AliasedPipeline),
+      resolveSchedule spec = .ok sched ∧
+      analyzePipeline spec sched = .ok ap ∧
+      slideAndFold ap = .ok fp ∧
+      aliasCopies fp = .ok al ∧
+      ResolvedValid spec sched ∧
+      AnalyzedValid spec ap ∧
+      FoldedValid spec fp ∧
+      AliasedValid spec al ∧
+      pipe = optimizePipelineNoChecks spec (al.nextVarId + 3 + spec.outputs.length) (emitRawPipeline al) := by
+  unfold buildPipelineNoChecks at h; peel_monad at h
+  rcases h with ⟨sched, hRes, ap, hAna, fp, hSlide, al, hAlias, rfl⟩
+  have hv := resolveSchedule_valid hRes; have ha := analyzePipeline_valid hv hAna; have hf := slideAndFold_valid ha hSlide
+  exact ⟨sched, ap, fp, al, hRes, hAna, hSlide, hAlias, hv, ha, hf, aliasCopies_valid hf hAlias, rfl⟩
+
 /-! ### Section 6: Top-Level `emitPipeline` / `buildPipeline` Soundness & Completeness -/
 
 /-- `analyzePipeline spec sched = .ok ap` preserves `ap.resolved = sched`. -/
@@ -1165,24 +1183,22 @@ theorem transfer_post_of_initHeapEq {opEnv : OpEnv} {spec : PipelineSpec}
     fun ob id a hob hbk hg0 => let ⟨a', hg2, rest⟩ := hFrame.2 ob id a hob hbk hg0
       ⟨a', (hEq id (List.getElem?_eq_some_iff.mp hg0).1).trans hg2, rest⟩⟩
 
-/-- Soundness under `RefinesSound` (usable with `rtEnvSpec opEnv` in concurrent soundness). -/
-theorem buildPipeline_sound_of_refinesSound {spec : PipelineSpec} {pipe : Pipeline}
-    (hBuild : buildPipeline spec = .ok pipe)
+/-- Sequential soundness of the pre-optimization pipeline (`aliasInPlace` → `implementCopies`)
+    under `RefinesSound` (usable with `rtEnvSpec opEnv` in concurrent soundness). -/
+theorem preWrapPipe_sound_of_refinesSound {spec : PipelineSpec} {al : AliasedPipeline}
+    (hal : AliasedValid spec al)
     {opEnv : OpEnv} {rtEnv : RuntimeOpEnv} (hRef : RefinesSound rtEnv opEnv spec)
     {argVals : List Int} {inBufs outBufs : List BufferVal} {st₀ st₁ : RuntimeState}
-    (hExt : ExternalInputsValid opEnv spec argVals inBufs outBufs st₀.heap)
-    (hEvalPipe : EvalPipeline rtEnv pipe argVals inBufs outBufs st₀ (.ok st₁)) :
+    (hExt : ExternalInputsValid opEnv spec argVals inBufs outBufs st₀.heap) :
+    let rawBody := (emitRawPipeline al).body
+    let s1 := if spec.options.noAliasBuffers then rawBody else aliasInPlace rawBody
+    let nextId := max (al.nextVarId + 3 + spec.outputs.length) (stmtMaxVarId s1 + 1)
+    EvalStmt rtEnv (setupPipelineEnv (emitRawPipeline al) argVals inBufs outBufs) st₀
+      (implementCopies s1 nextId) (.ok st₁) →
     OutputsMatchFunctional opEnv spec argVals inBufs outBufs st₀.heap st₁.heap ∧
     HeapFrame outBufs st₀.heap st₁.heap := by
-  obtain ⟨_, _, _, al, _, _, _, _, _, _, _, hal, rfl⟩ := buildPipeline_ok_inv hBuild
+  intro rawBody s1 nextId hEvS2
   obtain ⟨hInitOk, hCoordRange⟩ := setupPipelineEnv_initOk hal hExt
-  set rawBody := (emitRawPipeline al).body
-  set s1 := if spec.options.noAliasBuffers then rawBody else aliasInPlace rawBody
-  set nextId := max (al.nextVarId + 3 + spec.outputs.length) (stmtMaxVarId s1 + 1)
-  set preWrapPipe : Pipeline := { emitRawPipeline al with body := implementCopies s1 nextId }
-  have hEvalPre : EvalPipeline rtEnv preWrapPipe argVals inBufs outBufs st₀ (.ok st₁) :=
-    wrapPipelineClosures_evalPipeline_iff.mp hEvalPipe
-  have hEvS2 : EvalStmt rtEnv (setupPipelineEnv (emitRawPipeline al) argVals inBufs outBufs) st₀ (implementCopies s1 nextId) (.ok st₁) := hEvalPre.2.2.2
   have hEvS1 := implementCopies_sound hCoordRange (by omega) hEvS2
   by_cases hNoAlias : spec.options.noAliasBuffers = true
   · exact emitRawPipeline_sound hal hRef hExt (by simpa [s1, hNoAlias] using hEvS1)
@@ -1193,39 +1209,5 @@ theorem buildPipeline_sound_of_refinesSound {spec : PipelineSpec} {pipe : Pipeli
       obtain ⟨_, hEvOrig, hInitHeapEq, _, _, _⟩ := aliasInPlace_sound_to_spec hRef hPureSeq (emitRawPipeline_allCallsInSpec hal) hInitOk hEvS1
       obtain ⟨hMatch, hFrame⟩ := emitRawPipeline_sound hal (rtEnvSpec_refinesSound hRef) hExt hEvOrig
       exact transfer_post_of_initHeapEq hExt.2.2.2.2.1 hInitHeapEq hMatch hFrame
-
-/-- **Main Soundness Theorem (`buildPipeline_sound`)**: every succeeding sequential execution
-    matches `EvalFuncGraph` and satisfies `HeapFrame`. -/
-theorem buildPipeline_sound : BuildPipelineSound buildPipeline :=
-  fun _ _ _ hBuild _ _ hRef _ _ _ _ _ hExt hEvalPipe =>
-    buildPipeline_sound_of_refinesSound hBuild (refinesSound_of_refines hRef) hExt hEvalPipe
-
-/-- **Main Completeness Theorem (`buildPipeline_complete`)**: under `ExternalInputsValid` and
-    `FunctionalInputsSufficient`, the compiled pipeline evaluates to `.ok st₁` matching `EvalFuncGraph`. -/
-theorem buildPipeline_complete : BuildPipelineComplete buildPipeline := by
-  intro spec pipe hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ hExt hSuff
-  obtain ⟨_, _, _, al, _, hAna, hSlide, hAlias, _, _, _, hal, rfl⟩ := buildPipeline_ok_inv hBuild
-  obtain ⟨hInitOk, hCoordRange⟩ := setupPipelineEnv_initOk hal hExt
-  obtain ⟨stRaw, hEvRawValid⟩ := emitRawPipeline_complete hAna hSlide hAlias hal hRef hExt hSuff
-  set rawBody := (emitRawPipeline al).body
-  set s1 := if spec.options.noAliasBuffers then rawBody else aliasInPlace rawBody
-  set nextId := max (al.nextVarId + 3 + spec.outputs.length) (stmtMaxVarId s1 + 1)
-  obtain ⟨st₁, hEvS1⟩ : ∃ st₁, EvalStmt rtEnv (setupPipelineEnv (emitRawPipeline al) argVals inBufs outBufs) st₀ s1 (.ok st₁) := by
-    by_cases hNoAlias : spec.options.noAliasBuffers = true
-    · exact ⟨stRaw, by simpa [s1, hNoAlias] using hEvRawValid.toEvalStmt⟩
-    · simp only [s1, hNoAlias, Bool.false_eq_true, ↓reduceIte]
-      cases hPureSeq : stmtIsPureSeq rawBody with
-      | false => unfold aliasInPlace; simp only [hPureSeq, Bool.false_eq_true, ↓reduceIte]; exact ⟨stRaw, hEvRawValid.toEvalStmt⟩
-      | true => obtain ⟨stOpt, hEvOptValid, _, _, _, _⟩ := aliasInPlace_complete hRef hPureSeq hInitOk hEvRawValid; exact ⟨stOpt, hEvOptValid.toEvalStmt⟩
-  have hEvS2 := implementCopies_complete hCoordRange (startVarId := nextId) (by omega) hEvS1
-  have hSpecAl : al.ap.spec = spec := hal.folded_valid.base_valid.spec_eq
-  set preWrapPipe : Pipeline := { emitRawPipeline al with body := implementCopies s1 nextId }
-  have hEvalPre : EvalPipeline rtEnv preWrapPipe argVals inBufs outBufs st₀ (.ok st₁) :=
-    ⟨by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.1], by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.2.1],
-     by simp [preWrapPipe, emitRawPipeline, hSpecAl, hExt.2.2.1], hEvS2⟩
-  have hEvalPipe : EvalPipeline rtEnv (optimizePipeline spec (al.nextVarId + 3 + spec.outputs.length) (emitRawPipeline al)) argVals inBufs outBufs st₀ (.ok st₁) :=
-    wrapPipelineClosures_evalPipeline_iff.mpr hEvalPre
-  obtain ⟨hMatch, hFrame⟩ := buildPipeline_sound spec _ hWF hBuild opEnv rtEnv hRef argVals inBufs outBufs st₀ st₁ hExt hEvalPipe
-  exact ⟨st₁, hEvalPipe, hMatch, hFrame⟩
 
 end Slinky.Builder

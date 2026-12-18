@@ -25,6 +25,7 @@ public import Slinky.Builder.Alias.Valid
 public import Slinky.Builder.LowerCopy
 public import Slinky.Builder.InPlace.Refines
 public import Slinky.Builder.Concurrency.Closure
+public import Slinky.Builder.StmtOpt.Pipeline
 
 @[expose] public section
 
@@ -487,23 +488,44 @@ def emitRawPipeline (al : AliasedPipeline) : Pipeline :=
   { args := spec.args, inputs := spec.inputs, outputs := spec.outputs, body := s8 }
 
 /-- Post-emission verified passes: in-place buffer reuse (`aliasInPlace`, skipped when
-    `spec.options.noAliasBuffers = true`), copy lowering (`implementCopies`), and parallel-loop
-    closure wrapping (`wrapPipelineClosures`). -/
+    `spec.options.noAliasBuffers = true`), copy lowering (`implementCopies`), Layer 6
+    statement optimization (`optimizeStmt`), and parallel-loop closure wrapping
+    (`wrapPipelineClosures`). -/
 def optimizePipeline (spec : PipelineSpec) (startVarId : Nat) (pipe : Pipeline) : Pipeline :=
   let s1 := if spec.options.noAliasBuffers then pipe.body else aliasInPlace pipe.body
   let nextId := max startVarId (stmtMaxVarId s1 + 1)
   let s2 := implementCopies s1 nextId
-  wrapPipelineClosures { pipe with body := s2 }
+  let s3 := optimizeStmt (pipe.args ++ pipe.inputs ++ pipe.outputs) pipe.outputs s2
+  wrapPipelineClosures { pipe with body := s3 }
+
+/-- Unchecked post-emission pipeline variant stripping all pure assertion checks via
+    `removeChecks` after `optimizeStmt` (preserving semaphore and early-free checks). -/
+def optimizePipelineNoChecks (spec : PipelineSpec) (startVarId : Nat) (pipe : Pipeline) : Pipeline :=
+  let s1 := if spec.options.noAliasBuffers then pipe.body else aliasInPlace pipe.body
+  let nextId := max startVarId (stmtMaxVarId s1 + 1)
+  let s2 := implementCopies s1 nextId
+  let s3 := optimizeStmt (pipe.args ++ pipe.inputs ++ pipe.outputs) pipe.outputs s2
+  wrapPipelineClosures { pipe with body := removeChecks s3 }
 
 /-- **Verified DAG-Based `build_pipeline`**:
     Stage 1 (`resolveSchedule`) → Stage 2 (`analyzePipeline`) → Stage 3a (`slideAndFold`) →
-    Stage 3b (`aliasCopies`) → Stage 4 (`emitRawPipeline` → `aliasInPlace` → `implementCopies`). -/
+    Stage 3b (`aliasCopies`) → Stage 4 (`emitRawPipeline` → `aliasInPlace` → `implementCopies` →
+    `optimizeStmt` → `wrapPipelineClosures`). -/
 def buildPipeline (spec : PipelineSpec) : Except BuildError Pipeline := do
   let sched ← resolveSchedule spec
   let ap ← analyzePipeline spec sched
   let fp ← slideAndFold ap
   let al ← aliasCopies fp
   .ok (optimizePipeline spec (al.nextVarId + 3 + spec.outputs.length) (emitRawPipeline al))
+
+/-- Unchecked `build_pipeline` variant (`buildPipelineNoChecks`) stripping pure assertion checks
+    after full optimization; proven complete and sound under `FunctionalInputsSufficient`. -/
+def buildPipelineNoChecks (spec : PipelineSpec) : Except BuildError Pipeline := do
+  let sched ← resolveSchedule spec
+  let ap ← analyzePipeline spec sched
+  let fp ← slideAndFold ap
+  let al ← aliasCopies fp
+  .ok (optimizePipelineNoChecks spec (al.nextVarId + 3 + spec.outputs.length) (emitRawPipeline al))
 
 /-! ### `AllCallsInSpec` Preservation for `emitRawPipeline` -/
 

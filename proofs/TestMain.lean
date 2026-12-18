@@ -78,7 +78,21 @@ public def main : IO UInt32 := do
     ("BuildPipeline.SerialFallbackOuterScratch (demotes non-disjoint outer scratch loop to serial)",
       Slinky.Examples.ConcurrentBuildTests.runSerialFallbackOuterScratchTest),
     ("BuildPipeline.ParallelAliasedCopy (parallel loop copy aliasing + out-of-order execution)",
-      Slinky.Examples.ConcurrentBuildTests.runParallelAliasedCopyTest)
+      Slinky.Examples.ConcurrentBuildTests.runParallelAliasedCopyTest),
+    ("StmtOpt.UndefAndSimplifyExpr (undef constructors + algebraic expression simplifier)",
+      Slinky.Examples.StmtOptTests.runUndefAndSimplifyExprTest),
+    ("StmtOpt.SimplifyStmt (constant checks, empty loops, block flattening, empty lets)",
+      Slinky.Examples.StmtOptTests.runSimplifyStmtTest),
+    ("StmtOpt.DeshadowAndLiftConstants (binder uniqueness + root constant hoisting)",
+      Slinky.Examples.StmtOptTests.runDeshadowAndLiftConstantsTest),
+    ("StmtOpt.FuseSiblings (adjacent identical view fusion with var substitution)",
+      Slinky.Examples.StmtOptTests.runFuseSiblingsTest),
+    ("StmtOpt.RemovePureDims (unit output dim slicing respecting minRank)",
+      Slinky.Examples.StmtOptTests.runRemovePureDimsTest),
+    ("StmtOpt.InsertEarlyFree (eager heap free inserted after last use before trailing work)",
+      Slinky.Examples.StmtOptTests.runInsertEarlyFreeTest),
+    ("StmtOpt.RemoveChecksAndNoChecks (pure check stripping + buildPipelineNoChecks parity)",
+      Slinky.Examples.StmtOptTests.runRemoveChecksAndNoChecksTest)
   ]
   let mut failed : Nat := 0
   for (name, ok) in checks do

@@ -42,6 +42,8 @@ public import Slinky.Builder.SlideFold
 public import Slinky.Builder.Alias
 public import Slinky.Builder.LowerCopy
 public import Slinky.Builder.InPlace
+public import Slinky.Builder.Simplify
+public import Slinky.Builder.StmtOpt
 public import Slinky.Builder.Emit
 public import Slinky.Builder.ViewLemmas
 public import Slinky.Builder.Soundness
@@ -52,3 +54,4 @@ public import Slinky.Examples.CopyOps
 public import Slinky.Examples.Concurrent
 public import Slinky.Examples.BuildPipelineTests
 public import Slinky.Examples.ConcurrentBuildTests
+public import Slinky.Examples.StmtOptTests

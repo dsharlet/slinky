@@ -469,8 +469,8 @@ def optExprIsConst (k : Int) : Option Expr → Bool
 
 mutual
 def hasSelectInCropBuffer (target : Var) : Stmt → Bool
-  | .cropBuffer sym _ bounds body =>
-    (sym == target && bounds.any (fun iv => (iv.min.map exprIsSelect).getD false)) ||
+  | .cropBuffer sym src bounds body =>
+    ((sym == target || src == target) && bounds.any (fun iv => (iv.min.map exprIsSelect).getD false)) ||
     hasSelectInCropBuffer target body
   | .letStmt _ body _ _ _ | .loop _ _ _ _ body | .allocate _ _ _ _ body | .makeBuffer _ _ _ _ body
   | .cloneBuffer _ _ body | .cropDim _ _ _ _ body
