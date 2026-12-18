@@ -113,6 +113,19 @@ void randomize_strides_and_padding(Rng& rng, buffer<T, N>& buf, const randomize_
   }
 }
 
+TEST(raw_buffer, make_alignment) {
+  std::vector<raw_buffer_ptr> bufs;
+  for (int i = 0; i < 64; ++i) {
+    for (std::size_t rank = 0; rank <= 4; ++rank) {
+      auto buf = raw_buffer::make(rank, /*elem_size=*/sizeof(int));
+      ASSERT_NE(buf, nullptr);
+      ASSERT_EQ(align_up(buf.get(), alignof(raw_buffer)), buf.get());
+      ASSERT_EQ(align_up(buf->dims, alignof(slinky::dim)), buf->dims);
+      bufs.push_back(std::move(buf));
+    }
+  }
+}
+
 TEST(raw_buffer, make_copy) {
   gtest_seeded_mt19937 rng;
 
