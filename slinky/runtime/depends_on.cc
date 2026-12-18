@@ -445,6 +445,8 @@ public:
     case intrinsic::trace_begin:
     case intrinsic::trace_end:
     case intrinsic::free: has_side_effects = true; return;
+    case intrinsic::range_min:
+    case intrinsic::range_max:
     case intrinsic::abs:
     case intrinsic::and_then:
     case intrinsic::or_else:

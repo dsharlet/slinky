@@ -262,6 +262,10 @@ class copy_aliaser : public stmt_mutator {
 
     bool is_contiguous_copy = false;
 
+    // If true, this alias is only valid for the original bounds of the
+    // allocation.
+    bool requires_original_bounds = false;
+
     bool disabled = false;
   };
 
@@ -296,6 +300,36 @@ class copy_aliaser : public stmt_mutator {
   };
   symbol_map<buffer_info> buffers;
 
+  // The crops enclosing the node we are currently visiting, outermost first.
+  struct crop_info {
+    var sym;
+    var src;
+    // The bounds of `sym`, for use with `substitute_buffer`.
+    std::vector<dim_expr> dims;
+  };
+  std::vector<crop_info> crops;
+  // The number of crops enclosing each allocation.
+  symbol_map<std::size_t> alloc_crop_depth;
+
+  // Returns true if we can prove that dimension `d` of the allocation `buf` has
+  // at most one element.
+  bool has_at_most_one_element(var buf, int d) {
+    std::optional<std::size_t> crop_depth = alloc_crop_depth.lookup(buf);
+    const std::optional<buffer_info>& info = buffers[buf];
+    if (!crop_depth || !info || d >= static_cast<int>(info->dims.size()))
+      return false;
+
+    // The bounds of the allocation may be defined by the bounds of a buffer
+    // cropped outside the allocation (e.g. by a loop), which tells us the
+    // bounds of that buffer.
+    interval_expr bounds = info->dims[d].bounds;
+    for (std::size_t i = *crop_depth; i > 0; --i) {
+      const crop_info& crop = crops[i - 1];
+      bounds = substitute_buffer(bounds, crop.sym, crop.dims, crop.src);
+    }
+    return prove_true(bounds.max <= bounds.min);
+  }
+
   // Checks if `op` can safely be replaced by `alias` targeting a buffer `target` described by `target_info`.
   // This updates some fields of `alias` from what we learn from `target_info`.
   static bool alias_compatible(
@@ -310,6 +344,10 @@ class copy_aliaser : public stmt_mutator {
         return false;
       }
       return true;
+    }
+    if (alias.requires_original_bounds &&
+        !alloc_info.shared_alloc_syms.empty()) {
+      return false;
     }
     const bool target_has_stride = any_stride_defined(target_info.dims);
     const bool alloc_has_stride = any_stride_defined(alloc_info.dims);
@@ -479,6 +517,8 @@ public:
 
   void visit(const allocate* op) override {
     auto s = set_value_in_scope(buffers, op->sym, buffer_info(to_vector(op->dims), op->elem_size));
+    auto crop_depth =
+        set_value_in_scope(alloc_crop_depth, op->sym, crops.size());
     stmt body = mutate(op->body);
 
     scoped_trace trace("visit(const allocate*)");
@@ -676,6 +716,18 @@ public:
     }
   }
 
+  // Returns true if the dst dim `dst_d` of `op` is a slice of `src_d`: the dst
+  // has at most one element in this dimension, and the src coordinate only
+  // depends on that dst dimension.
+  bool is_slice(const copy_stmt* op, int src_d, int dst_d) {
+    if (op->pad.defined() || src_d == transpose::new_dim) return false;
+    for (int i = 0; i < static_cast<int>(op->dst_x.size()); ++i) {
+      if (i != dst_d && depends_on(op->src_x[src_d], op->dst_x[i]).var)
+        return false;
+    }
+    return has_at_most_one_element(op->dst, dst_d);
+  }
+
   void alias_copy_dst(const copy_stmt* op) {
     scoped_trace trace("alias_copy_dst");
     std::optional<buffer_info>& info = buffers[op->dst];
@@ -703,7 +755,21 @@ public:
       dim_expr src_dim;
       expr at;
       if (!is_copy(op, src_d, dst_d, at, src_dim)) {
-        return;
+        if (!is_slice(op, src_d, dst_d)) {
+          return;
+        }
+        // The dst has at most one element in this dimension, so this is a slice
+        // of the src, even though the src coordinate is not a linear function
+        // of the dst coordinate. The stride of this dimension doesn't matter.
+        a.at[src_d] = substitute(op->src_x[src_d], op->dst_x[dst_d],
+                                 buffer_min(op->dst, dst_d));
+        if (dst_d < static_cast<int>(a.dims.size())) {
+          const expr& stride = info->dims[dst_d].stride;
+          a.dims[dst_d] = {buffer_bounds(op->dst, dst_d),
+                           stride.defined() ? stride : expr(0), expr()};
+          a.requires_original_bounds = true;
+        }
+        continue;
       }
 
       if (at.defined()) {
@@ -937,21 +1003,27 @@ public:
 
   void visit(const crop_buffer* op) override {
     std::size_t rank = buffers[op->src] ? buffers[op->src]->dims.size() : 0;
-    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
 
     std::vector<dim_expr> subs(op->bounds.size());
     for (std::size_t i = 0; i < subs.size(); ++i) {
       subs[i].bounds = op->bounds[i] & buffer_bounds(op->src, i);
     }
+    crops.push_back({op->sym, op->src, subs});
+    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
+    crops.pop_back();
+
     substitute_bounds_into_allocs(op->sym, op->src, subs);
   }
 
   void visit(const crop_dim* op) override {
     std::size_t rank = buffers[op->src] ? buffers[op->src]->dims.size() : 0;
-    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
 
     std::vector<dim_expr> subs(op->dim + 1);
     subs[op->dim].bounds = op->bounds & buffer_bounds(op->src, op->dim);
+    crops.push_back({op->sym, op->src, subs});
+    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
+    crops.pop_back();
+
     substitute_bounds_into_allocs(op->sym, op->src, subs);
   }
 
