@@ -556,16 +556,48 @@ public:
   }
 };
 
-// Finds which of the bounds depend on any of the buffer_min/buffer_max from dependent_dims.
-void find_dependent_dims(
+// Finds which of the bounds depend on any of the buffer_min/buffer_max from dependent_dims,
+// records them in `dependent_dims[sym]` without duplicates, and returns the matched dims.
+std::vector<int> find_dependent_dims(
     var sym, const std::vector<interval_expr>& bounds, std::map<var, std::vector<int>>& dependent_dims) {
-  for (size_t i = 0; i < bounds.size(); ++i) {
+  std::vector<int> matched;
+  for (int i = 0; i < static_cast<int>(bounds.size()); ++i) {
     dependent_dims_finder finder(dependent_dims);
     if (bounds[i].min.defined()) bounds[i].min.accept(&finder);
     if (bounds[i].max.defined()) bounds[i].max.accept(&finder);
     if (finder.depends) {
-      dependent_dims[sym].push_back(i);
+      matched.push_back(i);
+      std::vector<int>& dep = dependent_dims[sym];
+      if (std::find(dep.begin(), dep.end(), i) == dep.end()) {
+        dep.push_back(i);
+      }
     }
+  }
+  return matched;
+}
+
+// Collects all other buffer symbols whose `buffer_min`/`buffer_max` appear in
+// `bounds` so `bounds_deps_` tracks cross-buffer dependencies introduced by
+// `func::output::bounds` (e.g. a reduction buffer depending on a sibling output).
+class buffer_bounds_deps_finder : public recursive_node_visitor {
+  var self_;
+  std::set<var>& deps_;
+
+public:
+  buffer_bounds_deps_finder(var self, std::set<var>& deps) : self_(self), deps_(deps) {}
+
+  void visit(const variable* v) override {
+    if ((v->field == buffer_field::min || v->field == buffer_field::max) && v->sym != self_) {
+      deps_.insert(v->sym);
+    }
+  }
+};
+
+void find_buffer_bounds_deps(var sym, const std::vector<interval_expr>& bounds, std::set<var>& deps) {
+  buffer_bounds_deps_finder finder(sym, deps);
+  for (const interval_expr& b : bounds) {
+    if (b.min.defined()) b.min.accept(&finder);
+    if (b.max.defined()) b.max.accept(&finder);
   }
 }
 
@@ -690,9 +722,28 @@ class pipeline_builder {
   void substitute_buffer_dims() {
     for (auto i = order_.rbegin(); i != order_.rend(); ++i) {
       const func* f = *i;
+      // Track earlier sibling outputs' `dim -> buffer_bounds` mappings so later
+      // outputs can evaluate `o.bounds` against them (including pipeline outputs).
+      const bool has_output_bounds = std::any_of(
+          f->outputs().begin(), f->outputs().end(),
+          [](const func::output& o) { return !o.bounds.empty(); });
+      bounds_map sibling_bounds;
+      auto record_output_bounds = [&](const func::output& o) {
+        if (!has_output_bounds) return;
+        for (index_t d = 0; d < static_cast<index_t>(o.dims.size()); ++d) {
+          std::optional<interval_expr>& bd = sibling_bounds[o.dims[d]];
+          bd = bd ? (*bd | buffer_bounds(o.sym(), d))
+                  : buffer_bounds(o.sym(), d);
+        }
+      };
+
       for (const func::output& o : f->outputs()) {
         const buffer_expr_ptr& b = o.buffer;
-        if (output_syms_.count(b->sym())) continue;
+        if (output_syms_.count(b->sym())) {
+          assert(o.bounds.empty());
+          record_output_bounds(o);
+          continue;
+        }
 
         // First substitute the bounds.
         std::vector<std::pair<expr, expr>> substitutions;
@@ -705,8 +756,13 @@ class pipeline_builder {
         }
         std::vector<dim_expr> dims = substitute_from_map(b->dims(), substitutions);
 
+        // Narrow this output's bounds by any sibling-dependent `o.bounds`.
+        for (index_t d = 0; d < static_cast<index_t>(std::min(dims.size(), o.bounds.size())); ++d) {
+          dims[d].bounds &= bounds_of(sanitizer_.mutate(o.bounds[d]), sibling_bounds);
+        }
+
         const bool can_fold_buffer =
-            store_at_.at(b->sym()) != compute_at_.at(f);
+            store_at_.at(b->sym()) != compute_at_.at(f) && !is_constant(b->elem_size(), 0);
         substitutions.clear();
         for (index_t d = 0; d < static_cast<index_t>(bounds.size()); ++d) {
           substitutions.emplace_back(buffer_stride(b->sym(), d), expr());
@@ -731,10 +787,15 @@ class pipeline_builder {
           tmp.push_back({d.bounds});
         }
 
+        // Record any sibling-buffer dependencies introduced by `o.bounds` so loop
+        // cropping propagates crops from earlier sibling outputs into this buffer.
+        find_buffer_bounds_deps(b->sym(), tmp, bounds_deps_[b->sym()]);
+
         // Record the inferred dims.
         inferred_dims_[b->sym()] = dims;
         inferred_shapes_[b->sym()] = shape;
         inferred_bounds_[b->sym()] = tmp;
+        record_output_bounds(o);
       }
     }
 
@@ -832,10 +893,13 @@ class pipeline_builder {
     const box_expr& bounds = *allocation_bounds_[b->sym()];
     s.body = allocate::make(b->sym(), b->storage(), b->elem_size(), dims, s.body);
 
+    // Skip the bounds check when the demanded region is empty (which can happen
+    // when `func::output::bounds` narrows a reduction domain to empty on an edge
+    // tile).
     std::vector<stmt> checks;
     for (std::size_t d = 0; d < std::min(dims.size(), bounds.size()); ++d) {
-      checks.push_back(check::make(dims[d].is_broadcast() || dims[d].min() <= bounds[d].min));
-      checks.push_back(check::make(dims[d].is_broadcast() || dims[d].max() >= bounds[d].max));
+      checks.push_back(check::make(bounds[d].empty() || dims[d].is_broadcast() || dims[d].min() <= bounds[d].min));
+      checks.push_back(check::make(bounds[d].empty() || dims[d].is_broadcast() || dims[d].max() >= bounds[d].max));
     }
 
     s.body = block::make(std::move(checks), s.body);
@@ -889,6 +953,26 @@ class pipeline_builder {
 
         if (allocation_info_[input->sym()]) {
           allocation_info_[input->sym()]->deps_count++;
+        }
+      }
+    }
+
+    // If a later sibling output `o1` references an earlier internal sibling
+    // `o0` via `func::output::bounds` at the same `store_at` scope, constrain
+    // `o0` to be allocated outside `o1` in `lay_out_allocations`.
+    for (const func* f : order_) {
+      for (std::size_t oi = 0; oi < f->outputs().size(); ++oi) {
+        const var o1 = f->outputs()[oi].sym();
+        if (output_syms_.count(o1) || f->outputs()[oi].bounds.empty()) continue;
+        const auto dep_it = bounds_deps_.find(o1);
+        if (dep_it == bounds_deps_.end()) continue;
+        for (std::size_t oj = 0; oj < oi; ++oj) {
+          const var o0 = f->outputs()[oj].sym();
+          if (output_syms_.count(o0) || dep_it->second.count(o0) == 0) continue;
+          if (store_at_.at(o0) == store_at_.at(o1)) {
+            copy_inputs_.insert(o0);
+            copy_deps_[o0].push_back(o1);
+          }
         }
       }
     }
@@ -1075,10 +1159,11 @@ class pipeline_builder {
     }
 
     // Add all remaining allocations at this loop level. The allocations can be added in any order. This order enables
-    // aliasing copy dsts to srcs, which is more flexible than aliasing srcs to dsts.
+    // aliasing copy dsts to srcs, which is more flexible than aliasing srcs to dsts. Outputs of each func are wrapped
+    // in reverse so earlier siblings sit outside later siblings whose `o.bounds` may reference them.
     for (const func* f : order_) {
-      for (const func::output& o : f->outputs()) {
-        const buffer_expr_ptr& b = o.buffer;
+      for (auto oi = f->outputs().rbegin(); oi != f->outputs().rend(); ++oi) {
+        const buffer_expr_ptr& b = oi->buffer;
         if (candidates_at.count(b->sym()) == 0) continue;
 
         result = produce_allocation(b, result);
@@ -1615,14 +1700,24 @@ class pipeline_builder {
       all_deps.insert(v);
     }
 
-    // Propagate dependent dims starting from the outer crop.
+    // Propagate dependent dims starting from the outer crop. A buffer in
+    // `terminal` (directly cropped by this loop) can also depend on an earlier
+    // sibling output via `func::output::bounds` when both are co-iterated in
+    // the same loop; track those dims separately so they still receive the
+    // sibling-dependent crop.
+    std::map<var, std::vector<int>> output_bounds_dependent_dims;
     for (auto i = order_.begin(); i != order_.end(); ++i) {
       const func* f = *i;
       for (const func::output& o : f->outputs()) {
         const buffer_expr_ptr& b = o.buffer;
         if (!inferred_bounds_[b->sym()]) continue;
-        if (all_deps.count(b->sym()) == 0) continue;
-        find_dependent_dims(b->sym(), *inferred_bounds_[b->sym()], dependent_dims);
+        const bool is_co_iterated_output_bounds = !o.bounds.empty() && terminal.count(b->sym()) > 0;
+        if (all_deps.count(b->sym()) == 0 && !is_co_iterated_output_bounds) continue;
+        std::vector<int> matched = find_dependent_dims(b->sym(), *inferred_bounds_[b->sym()], dependent_dims);
+        if (is_co_iterated_output_bounds && !matched.empty()) {
+          output_bounds_dependent_dims[b->sym()] = std::move(matched);
+          all_deps.insert(b->sym());
+        }
       }
     }
 
@@ -1636,12 +1731,14 @@ class pipeline_builder {
       body = add_crop(body, sym, *allocation_bounds_[sym], dependent_dims[sym]);
     }
 
-    // Followed by intermediate buffers in the reverse topological order
-    // (i.e. the outermost buffers are closer to the outputs of the pipeline).
+    // Followed by intermediate buffers in reverse topological order (i.e. the
+    // outermost buffers are closer to the outputs of the pipeline). Outputs of
+    // each func are also wrapped in reverse so later outputs (whose `o.bounds`
+    // may reference earlier siblings' bounds) sit inside earlier siblings' crops.
     for (auto i = order_.rbegin(); i != order_.rend(); ++i) {
       const func* f = *i;
-      for (const func::output& o : f->outputs()) {
-        const buffer_expr_ptr& b = o.buffer;
+      for (auto oi = f->outputs().rbegin(); oi != f->outputs().rend(); ++oi) {
+        const buffer_expr_ptr& b = oi->buffer;
         if (!inferred_bounds_[b->sym()]) continue;
         if (all_deps.count(b->sym()) == 0) continue;
         if (allocations.count(b->sym()) > 0) {
@@ -1652,9 +1749,13 @@ class pipeline_builder {
           body = make_buffer::make(b->sym(), expr(), expr(), *maybe_dims, body);
         } else {
           std::vector<int> dims_to_crop;
+          const auto ob_it = output_bounds_dependent_dims.find(b->sym());
           for (int d : dependent_dims[b->sym()]) {
             const auto pair = std::make_pair(b->sym(), d);
-            if (std::find(crops.begin(), crops.end(), pair) == crops.end()) {
+            const bool is_output_bounds_dim =
+                ob_it != output_bounds_dependent_dims.end() &&
+                std::find(ob_it->second.begin(), ob_it->second.end(), d) != ob_it->second.end();
+            if (is_output_bounds_dim || std::find(crops.begin(), crops.end(), pair) == crops.end()) {
               dims_to_crop.push_back(d);
             }
           }
@@ -1709,8 +1810,8 @@ class pipeline_builder {
         continue;
       }
       for (int d = 0; d < static_cast<int>(bounds->size()); ++d) {
-        checks.push_back(check::make(i.second->dim(d).min() <= (*bounds)[d].min));
-        checks.push_back(check::make(i.second->dim(d).max() >= (*bounds)[d].max));
+        checks.push_back(check::make((*bounds)[d].empty() || i.second->dim(d).min() <= (*bounds)[d].min));
+        checks.push_back(check::make((*bounds)[d].empty() || i.second->dim(d).max() >= (*bounds)[d].max));
       }
     }
     return block::make(std::move(checks), std::move(body));
@@ -1722,10 +1823,12 @@ class pipeline_builder {
     for (std::pair<var, buffer_expr_ptr> i : constants_) {
       body = let_stmt::make(i.first, constant_buffer::make(i.second->constant()), std::move(body));
     }
+    // Wrap outputs of each func in reverse so earlier siblings are declared
+    // outside later siblings whose `inferred_shapes_` may reference their bounds.
     for (auto i = order_.rbegin(); i != order_.rend(); ++i) {
       const func* f = *i;
-      for (const func::output& o : f->outputs()) {
-        const buffer_expr_ptr& b = o.buffer;
+      for (auto oi = f->outputs().rbegin(); oi != f->outputs().rend(); ++oi) {
+        const buffer_expr_ptr& b = oi->buffer;
         const std::optional<std::vector<dim_expr>>& maybe_dims = inferred_shapes_[b->sym()];
         if (!maybe_dims) continue;
         body = make_buffer::make(b->sym(), expr(), expr(), *maybe_dims, std::move(body));
