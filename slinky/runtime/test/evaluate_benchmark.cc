@@ -54,11 +54,15 @@ stmt make_call_counter(std::atomic<int>& calls, nanoseconds task_size) {
 stmt make_loop(stmt body) { return loop::make(x, loop::serial, range(0, iterations), 1, body); }
 
 eval_context& bench_context() {
-  static eval_context ctx = [] {
-    eval_context c;
-    c.reserve(w.id + 1);
-    return c;
+  static char stack[4096];
+  static eval_context ctx;
+  static const bool init = [&] {
+    ctx.reserve(w.id + 1);
+    ctx.stack = stack;
+    ctx.stack_size = sizeof(stack);
+    return true;
   }();
+  (void)init;
   return ctx;
 }
 

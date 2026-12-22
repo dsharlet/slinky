@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -68,6 +69,27 @@ TEST(auto_stack_threshold, pipeline) {
     } else {
       ASSERT_EQ(eval_ctx.heap.allocs.size(), 0);
     }
+  }
+
+  // Even if the caller supplies a stack smaller than `auto_stack_threshold`, slinky allocates a new stack buffer from
+  // the thread-local pool rather than falling back to `config.allocate`.
+  char small_stack[256];
+  {
+    const index_t args[] = {400};
+    const raw_buffer* inputs[] = {&in_buf};
+    const raw_buffer* outputs[] = {&out_buf};
+    test_context eval_ctx;
+    eval_ctx.config.auto_stack_threshold = 512;
+    eval_ctx.stack = small_stack;
+    eval_ctx.stack_size = sizeof(small_stack);
+    p.evaluate(args, inputs, outputs, eval_ctx);
+
+    for (int x = 0; x < N; ++x) {
+      ASSERT_EQ(out_buf(x), static_cast<uint8_t>(x + 2));
+    }
+    ASSERT_EQ(eval_ctx.heap.allocs.size(), 0);
+    ASSERT_EQ(eval_ctx.stack, small_stack);
+    ASSERT_EQ(eval_ctx.stack_size, sizeof(small_stack));
   }
 }
 

@@ -30,7 +30,8 @@ struct eval_config {
   // Alignment to use for `raw_buffer::init_strides` calls.
   std::size_t stride_alignment = 1;
 
-  // Allocations with storage `memory_type::automatic` not bigger than this size (bytes) will be placed on the stack.
+  // Allocations with storage `memory_type::automatic` not bigger than this size (bytes) will be placed on
+  // `eval_context::stack`.
   std::size_t auto_stack_threshold = 4 * 1024;
 
   // Whether to retain freed blocks in the context's `pool` for reuse. If false, every allocation calls `allocate`
@@ -67,14 +68,17 @@ public:
   eval_context();
   ~eval_context() { free_pool(); }
 
-  // Copies carry the values and config, but not the pool: each copy starts with an empty pool, so the per-worker
-  // context copies made for parallel loops never share retained blocks between threads.
+  // Copies carry the values and config, but not the pool or stack: each copy starts with an empty pool and no stack,
+  // so the per-worker context copies made for parallel loops never share retained blocks or stack memory between
+  // threads.
   eval_context(const eval_context& other) : values_(other.values_), config(other.config) {}
   eval_context& operator=(const eval_context& other) {
     if (this == &other) return *this;
     free_pool();
     values_ = other.values_;
     config = other.config;
+    stack = nullptr;
+    stack_size = 0;
     return *this;
   }
 
@@ -126,6 +130,14 @@ public:
       config->free(b.ptr, b.size);
     }
   }
+
+  // Optional caller-supplied memory used for stack-like allocations (`memory_type::stack` and `memory_type::automatic`
+  // allocations up to `config->auto_stack_threshold`). Allocations bump `stack` forward and shrink `stack_size`,
+  // restoring both when their scope exits. If null or too small for an allocation, slinky checks out a new stack
+  // buffer from a thread-local pool for that scope and returns it on exit. Not copied when copying an `eval_context`;
+  // worker contexts may either have their own stack set via `eval_config::init_context` or use the thread-local pool.
+  void* stack = nullptr;
+  std::size_t stack_size = 0;
 
   // Not used or modified by slinky.
   void* user_data = nullptr;
