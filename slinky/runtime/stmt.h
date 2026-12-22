@@ -32,8 +32,10 @@ enum class stmt_node_type {
 };
 
 enum class memory_type {
-  // Automatically place small stack allocations on the stack, as determined by `eval_config::auto_stack_threshold`.
+  // Automatically place small allocations on `eval_context::stack`, as determined by
+  // `eval_config::auto_stack_threshold`.
   automatic,
+  // Place allocations on `eval_context::stack`.
   stack,
   heap,
 };

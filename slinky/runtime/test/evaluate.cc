@@ -5,6 +5,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <mutex>
@@ -15,6 +18,7 @@
 
 #include "slinky/base/span.h"
 #include "slinky/base/thread_pool_impl.h"
+#include "slinky/base/util.h"
 #include "slinky/runtime/buffer.h"
 #include "slinky/runtime/evaluate.h"
 #include "slinky/runtime/expr.h"
@@ -201,6 +205,338 @@ TEST(evaluate, allocate) {
   evaluate(allocate::make(x, memory_type::automatic, elem_size, {{{0, 3}, 1}, dim::broadcast(), dim::broadcast()},
                make_check(x, {4}, not_null)),
       ctx);
+}
+
+TEST(evaluate, allocate_stack) {
+  std::vector<char> storage(256);
+  std::size_t heap_allocs = 0;
+  std::size_t heap_frees = 0;
+
+  eval_config cfg;
+  cfg.base_alignment = 32;
+  cfg.use_memory_pool = false;
+  cfg.auto_stack_threshold = 64;
+  cfg.allocate = [&](std::size_t size, std::size_t alignment) {
+    ++heap_allocs;
+    return allocate_bytes(size, alignment);
+  };
+  cfg.free = [&](void* ptr, std::size_t size) {
+    ++heap_frees;
+    deallocate_bytes(ptr, size);
+  };
+
+  eval_context ctx = make_context();
+  ctx.config = &cfg;
+  // Start from an unaligned address to exercise alignment padding.
+  ctx.stack = storage.data() + 1;
+  ctx.stack_size = storage.size() - 1;
+
+  auto in_storage = [&](const void* ptr, std::size_t size) {
+    const auto base = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto begin = reinterpret_cast<std::uintptr_t>(storage.data() + 1);
+    const auto end = reinterpret_cast<std::uintptr_t>(storage.data() + storage.size());
+    return base >= begin && base + size <= end;
+  };
+
+  // Nested allocations use disjoint, aligned slices of `ctx.stack`, and restore `ctx.stack` on exit.
+  const void* outer_base = nullptr;
+  const void* inner_base = nullptr;
+  stmt inner = allocate::make(y, memory_type::automatic, 1, {{{0, 19}, 1}},
+      call_stmt::make(
+          [&](const call_stmt*, eval_context& c) -> index_t {
+            const raw_buffer* bx = c.lookup_buffer(x);
+            const raw_buffer* by = c.lookup_buffer(y);
+            outer_base = bx->base;
+            inner_base = by->base;
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(outer_base) % cfg.base_alignment, 0u);
+            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(inner_base) % cfg.base_alignment, 0u);
+            EXPECT_TRUE(in_storage(outer_base, 40));
+            EXPECT_TRUE(in_storage(inner_base, 20));
+            EXPECT_GE(reinterpret_cast<std::uintptr_t>(inner_base), reinterpret_cast<std::uintptr_t>(outer_base) + 40);
+            std::memset(bx->base, 0x11, 40);
+            std::memset(by->base, 0x22, 20);
+            EXPECT_LT(c.stack_size, storage.size() - 1);
+            return 0;
+          },
+          span<var>{}, span<var>{}, {}, {}));
+  stmt outer = allocate::make(x, memory_type::stack, 1, {{{0, 39}, 1}}, inner);
+
+  ASSERT_EQ(evaluate(outer, ctx), 0);
+  EXPECT_EQ(heap_allocs, 0u);
+  EXPECT_EQ(heap_frees, 0u);
+  EXPECT_EQ(ctx.stack, storage.data() + 1);
+  EXPECT_EQ(ctx.stack_size, storage.size() - 1);
+
+  // Sequential allocations reuse the same stack region.
+  const void* first_base = nullptr;
+  const void* second_base = nullptr;
+  stmt seq = block::make({
+      allocate::make(x, memory_type::stack, 1, {{{0, 31}, 1}},
+          call_stmt::make(
+              [&](const call_stmt*, eval_context& c) -> index_t {
+                first_base = c.lookup_buffer(x)->base;
+                return 0;
+              },
+              span<var>{}, span<var>{}, {}, {})),
+      allocate::make(x, memory_type::stack, 1, {{{0, 31}, 1}},
+          call_stmt::make(
+              [&](const call_stmt*, eval_context& c) -> index_t {
+                second_base = c.lookup_buffer(x)->base;
+                return 0;
+              },
+              span<var>{}, span<var>{}, {}, {})),
+  });
+  ASSERT_EQ(evaluate(seq, ctx), 0);
+  EXPECT_EQ(first_base, second_base);
+  EXPECT_EQ(heap_allocs, 0u);
+  EXPECT_EQ(ctx.stack, storage.data() + 1);
+  EXPECT_EQ(ctx.stack_size, storage.size() - 1);
+
+  // `memory_type::heap` never uses `ctx.stack`.
+  stmt heap_only = allocate::make(x, memory_type::heap, 1, {{{0, 15}, 1}},
+      call_stmt::make(
+          [&](const call_stmt*, eval_context& c) -> index_t {
+            EXPECT_FALSE(in_storage(c.lookup_buffer(x)->base, 16));
+            EXPECT_EQ(c.stack, storage.data() + 1);
+            EXPECT_EQ(c.stack_size, storage.size() - 1);
+            return 0;
+          },
+          span<var>{}, span<var>{}, {}, {}));
+  ASSERT_EQ(evaluate(heap_only, ctx), 0);
+  EXPECT_EQ(heap_allocs, 1u);
+  EXPECT_EQ(heap_frees, 1u);
+}
+
+TEST(evaluate, allocate_stack_overflow_and_pool) {
+  std::size_t heap_allocs = 0;
+  std::size_t heap_frees = 0;
+
+  eval_config cfg;
+  cfg.base_alignment = 32;
+  cfg.use_memory_pool = false;
+  cfg.auto_stack_threshold = 64;
+  cfg.allocate = [&](std::size_t size, std::size_t alignment) {
+    ++heap_allocs;
+    return allocate_bytes(size, alignment);
+  };
+  cfg.free = [&](void* ptr, std::size_t size) {
+    ++heap_frees;
+    deallocate_bytes(ptr, size);
+  };
+
+  eval_context ctx = make_context();
+  ctx.config = &cfg;
+
+  // Null stack checks out a pooled stack buffer (not `config.allocate`), installs its remainder into `ctx.stack` for
+  // nested allocations, and restores `ctx.stack` on exit.
+  const void* first_pooled = nullptr;
+  const void* second_pooled = nullptr;
+  stmt nested_pooled = allocate::make(x, memory_type::stack, 1, {{{0, 15}, 1}},
+      allocate::make(y, memory_type::automatic, 1, {{{0, 31}, 1}},
+          call_stmt::make(
+              [&](const call_stmt*, eval_context& c) -> index_t {
+                const raw_buffer* bx = c.lookup_buffer(x);
+                const raw_buffer* by = c.lookup_buffer(y);
+                first_pooled = bx->base;
+                EXPECT_NE(bx->base, nullptr);
+                EXPECT_EQ(reinterpret_cast<std::uintptr_t>(bx->base) % cfg.base_alignment, 0u);
+                EXPECT_EQ(reinterpret_cast<std::uintptr_t>(by->base) % cfg.base_alignment, 0u);
+                // `y` should be bump-allocated from the same pooled stack buffer right after `x`.
+                EXPECT_EQ(by->base, align_up(static_cast<char*>(bx->base) + 16, cfg.base_alignment));
+                EXPECT_GE(c.stack_size, cfg.auto_stack_threshold * 4 - 64);
+                return 0;
+              },
+              span<var>{}, span<var>{}, {}, {})));
+  ASSERT_EQ(evaluate(nested_pooled, ctx), 0);
+  EXPECT_EQ(heap_allocs, 0u);
+  EXPECT_EQ(ctx.stack, nullptr);
+  EXPECT_EQ(ctx.stack_size, 0u);
+
+  // Subsequent stack allocation with null `ctx.stack` reuses the buffer from the thread-local pool.
+  ASSERT_EQ(evaluate(allocate::make(x, memory_type::automatic, 1, {{{0, 15}, 1}},
+                         call_stmt::make(
+                             [&](const call_stmt*, eval_context& c) -> index_t {
+                               second_pooled = c.lookup_buffer(x)->base;
+                               return 0;
+                             },
+                             span<var>{}, span<var>{}, {}, {})),
+                ctx),
+      0);
+  EXPECT_EQ(second_pooled, first_pooled);
+  EXPECT_EQ(heap_allocs, 0u);
+  EXPECT_EQ(ctx.stack, nullptr);
+  EXPECT_EQ(ctx.stack_size, 0u);
+
+  // Allocation exceeding `auto_stack_threshold` still goes to heap even when `ctx.stack` has room.
+  std::vector<char> storage(256);
+  ctx.stack = storage.data();
+  ctx.stack_size = storage.size();
+  ASSERT_EQ(
+      evaluate(allocate::make(x, memory_type::automatic, 1, {{{0, 99}, 1}}, make_check(x, {100}, not_null)), ctx), 0);
+  EXPECT_EQ(heap_allocs, 1u);
+  EXPECT_EQ(heap_frees, 1u);
+  EXPECT_EQ(ctx.stack, storage.data());
+  EXPECT_EQ(ctx.stack_size, storage.size());
+
+  // Allocation whose raw size fits `stack_size`, but not after alignment padding, allocates a new stack buffer.
+  char* aligned = align_up(storage.data(), cfg.base_alignment);
+  ctx.stack = aligned + 1;
+  ctx.stack_size = 32;
+  ASSERT_EQ(evaluate(allocate::make(x, memory_type::stack, 1, {{{0, 31}, 1}},
+                         call_stmt::make(
+                             [&](const call_stmt*, eval_context& c) -> index_t {
+                               const void* base = c.lookup_buffer(x)->base;
+                               EXPECT_EQ(reinterpret_cast<std::uintptr_t>(base) % cfg.base_alignment, 0u);
+                               const auto addr = reinterpret_cast<std::uintptr_t>(base);
+                               const auto begin = reinterpret_cast<std::uintptr_t>(storage.data());
+                               EXPECT_TRUE(addr < begin || addr >= begin + storage.size());
+                               return 0;
+                             },
+                             span<var>{}, span<var>{}, {}, {})),
+                ctx),
+      0);
+  EXPECT_EQ(heap_allocs, 1u);
+  EXPECT_EQ(ctx.stack, aligned + 1);
+  EXPECT_EQ(ctx.stack_size, 32u);
+
+  // Nested overflow: outer fits in caller's stack, inner overflows into a new pooled stack buffer, and a third
+  // allocation inside inner bumps from that new stack buffer.
+  var z(slinky::ctx, "z");
+  ctx.reserve(z.id + 1);
+  ctx.stack = aligned;
+  ctx.stack_size = 64;
+  stmt nested = allocate::make(x, memory_type::stack, 1, {{{0, 47}, 1}},
+      allocate::make(y, memory_type::stack, 1, {{{0, 31}, 1}},
+          allocate::make(z, memory_type::stack, 1, {{{0, 15}, 1}},
+              call_stmt::make(
+                  [&](const call_stmt*, eval_context& c) -> index_t {
+                    EXPECT_EQ(c.lookup_buffer(x)->base, aligned);
+                    const void* y_base = c.lookup_buffer(y)->base;
+                    const void* z_base = c.lookup_buffer(z)->base;
+                    const auto by = reinterpret_cast<std::uintptr_t>(y_base);
+                    const auto begin = reinterpret_cast<std::uintptr_t>(aligned);
+                    EXPECT_TRUE(by < begin || by >= begin + 64);
+                    // `z` should bump-allocate right after `y` in the new pooled stack buffer.
+                    EXPECT_EQ(z_base, align_up(static_cast<const char*>(y_base) + 32, cfg.base_alignment));
+                    EXPECT_GT(c.stack_size, 0u);
+                    std::memset(c.lookup_buffer(x)->base, 0x11, 48);
+                    std::memset(c.lookup_buffer(y)->base, 0x22, 32);
+                    std::memset(c.lookup_buffer(z)->base, 0x33, 16);
+                    return 0;
+                  },
+                  span<var>{}, span<var>{}, {}, {}))));
+  ASSERT_EQ(evaluate(nested, ctx), 0);
+  EXPECT_EQ(heap_allocs, 1u);
+  EXPECT_EQ(ctx.stack, aligned);
+  EXPECT_EQ(ctx.stack_size, 64u);
+
+  // Stack allocation larger than the default pooled stack buffer size succeeds without using `config.allocate`.
+  constexpr index_t large_size = 128 * 1024;
+  ASSERT_EQ(evaluate(allocate::make(x, memory_type::stack, 1, {{{0, large_size - 1}, 1}},
+                         call_stmt::make(
+                             [&](const call_stmt*, eval_context& c) -> index_t {
+                               const raw_buffer* bx = c.lookup_buffer(x);
+                               EXPECT_NE(bx->base, nullptr);
+                               EXPECT_EQ(reinterpret_cast<std::uintptr_t>(bx->base) % cfg.base_alignment, 0u);
+                               std::memset(bx->base, 0x33, large_size);
+                               return 0;
+                             },
+                             span<var>{}, span<var>{}, {}, {})),
+                ctx),
+      0);
+  EXPECT_EQ(heap_allocs, 1u);
+  EXPECT_EQ(ctx.stack, aligned);
+  EXPECT_EQ(ctx.stack_size, 64u);
+}
+
+TEST(evaluate, allocate_stack_copy_and_parallel) {
+  std::vector<char> storage(256);
+  eval_context ctx = make_context();
+  ctx.stack = storage.data();
+  ctx.stack_size = storage.size();
+
+  // Copy construction and copy assignment clear `stack` and `stack_size`.
+  eval_context copy_constructed(ctx);
+  EXPECT_EQ(copy_constructed.stack, nullptr);
+  EXPECT_EQ(copy_constructed.stack_size, 0u);
+
+  eval_context copy_assigned;
+  copy_assigned.stack = storage.data();
+  copy_assigned.stack_size = storage.size();
+  copy_assigned = ctx;
+  EXPECT_EQ(copy_assigned.stack, nullptr);
+  EXPECT_EQ(copy_assigned.stack_size, 0u);
+
+  // Parallel loop without `init_context` uses the thread-local stack pool for workers (zero `config.allocate` calls),
+  // and does not clobber live outer stack allocations even when the calling thread participates in the parallel loop.
+  thread_pool_impl t(3);
+  std::atomic<std::size_t> heap_allocs = 0;
+  eval_config cfg;
+  cfg.thread_pool = &t;
+  cfg.use_memory_pool = false;
+  cfg.allocate = [&](std::size_t size, std::size_t alignment) {
+    ++heap_allocs;
+    return allocate_bytes(size, alignment);
+  };
+  cfg.free = [](void* ptr, std::size_t size) { deallocate_bytes(ptr, size); };
+  ctx.config = &cfg;
+
+  // Test with null `ctx.stack` too so the outer allocation itself comes from the thread-local pool.
+  ctx.stack = nullptr;
+  ctx.stack_size = 0;
+
+  stmt init_outer = call_stmt::make(
+      [&](const call_stmt*, eval_context& c) -> index_t {
+        std::memset(c.lookup_buffer(y)->base, 0x5A, 64);
+        return 0;
+      },
+      span<var>{}, span<var>{}, {}, {});
+  stmt check_outer = call_stmt::make(
+      [&](const call_stmt*, eval_context& c) -> index_t {
+        const auto* bytes = static_cast<const unsigned char*>(c.lookup_buffer(y)->base);
+        for (int i = 0; i < 64; ++i) {
+          EXPECT_EQ(bytes[i], 0x5Au);
+        }
+        return 0;
+      },
+      span<var>{}, span<var>{}, {}, {});
+  stmt inner_body = allocate::make(y, memory_type::stack, 1, {{{0, 63}, 1}},
+      call_stmt::make(
+          [&](const call_stmt*, eval_context& c) -> index_t {
+            std::memset(c.lookup_buffer(y)->base, 0xA5, 64);
+            return 0;
+          },
+          span<var>{}, span<var>{}, {}, {}));
+  stmt outer_parallel = allocate::make(y, memory_type::stack, 1, {{{0, 63}, 1}},
+      block::make({init_outer, loop::make(x, loop::parallel, range(0, 16), 1, inner_body), check_outer}));
+  ASSERT_EQ(evaluate(outer_parallel, ctx), 0);
+  EXPECT_EQ(heap_allocs.load(), 0u);
+  EXPECT_EQ(ctx.stack, nullptr);
+  EXPECT_EQ(ctx.stack_size, 0u);
+
+  // Parallel loop with `init_context` supplying per-context stacks uses the caller-supplied worker stacks directly.
+  std::mutex m;
+  std::deque<std::vector<char>> worker_stacks;
+  cfg.init_context = [&](eval_context& worker_ctx, const eval_context&) {
+    std::unique_lock l(m);
+    worker_stacks.emplace_back(256);
+    worker_ctx.stack = worker_stacks.back().data();
+    worker_ctx.stack_size = worker_stacks.back().size();
+  };
+  stmt check_worker_stack = allocate::make(y, memory_type::stack, 1, {{{0, 31}, 1}},
+      call_stmt::make(
+          [&](const call_stmt*, eval_context& c) -> index_t {
+            std::memset(c.lookup_buffer(y)->base, 1, 32);
+            EXPECT_LT(c.stack_size, 256u);
+            return 0;
+          },
+          span<var>{}, span<var>{}, {}, {}));
+  ctx.stack = storage.data();
+  ctx.stack_size = storage.size();
+  ASSERT_EQ(evaluate(loop::make(x, loop::parallel, range(0, 8), 1, check_worker_stack), ctx), 0);
+  EXPECT_EQ(heap_allocs.load(), 0u);
+  EXPECT_EQ(ctx.stack, storage.data());
+  EXPECT_EQ(ctx.stack_size, storage.size());
 }
 
 TEST(evaluate, make_buffer) {
