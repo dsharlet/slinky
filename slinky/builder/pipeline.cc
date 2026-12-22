@@ -580,21 +580,22 @@ std::vector<int> find_dependent_dims(
 // `bounds` so `bounds_deps_` tracks cross-buffer dependencies introduced by
 // `func::output::bounds` (e.g. a reduction buffer depending on a sibling output).
 class buffer_bounds_deps_finder : public recursive_node_visitor {
-  var self_;
+  const std::set<var>& allowed_;
   std::set<var>& deps_;
 
 public:
-  buffer_bounds_deps_finder(var self, std::set<var>& deps) : self_(self), deps_(deps) {}
+  buffer_bounds_deps_finder(const std::set<var>& allowed, std::set<var>& deps) : allowed_(allowed), deps_(deps) {}
 
   void visit(const variable* v) override {
-    if ((v->field == buffer_field::min || v->field == buffer_field::max) && v->sym != self_) {
+    if ((v->field == buffer_field::min || v->field == buffer_field::max) && allowed_.count(v->sym)) {
       deps_.insert(v->sym);
     }
   }
 };
 
-void find_buffer_bounds_deps(var sym, const std::vector<interval_expr>& bounds, std::set<var>& deps) {
-  buffer_bounds_deps_finder finder(sym, deps);
+void find_buffer_bounds_deps(
+    const std::set<var>& allowed, const std::vector<interval_expr>& bounds, std::set<var>& deps) {
+  buffer_bounds_deps_finder finder(allowed, deps);
   for (const interval_expr& b : bounds) {
     if (b.min.defined()) b.min.accept(&finder);
     if (b.max.defined()) b.max.accept(&finder);
@@ -728,8 +729,10 @@ class pipeline_builder {
           f->outputs().begin(), f->outputs().end(),
           [](const func::output& o) { return !o.bounds.empty(); });
       bounds_map sibling_bounds;
+      std::set<var> earlier_siblings;
       auto record_output_bounds = [&](const func::output& o) {
         if (!has_output_bounds) return;
+        earlier_siblings.insert(o.sym());
         for (index_t d = 0; d < static_cast<index_t>(o.dims.size()); ++d) {
           std::optional<interval_expr>& bd = sibling_bounds[o.dims[d]];
           bd = bd ? (*bd | buffer_bounds(o.sym(), d))
@@ -789,7 +792,9 @@ class pipeline_builder {
 
         // Record any sibling-buffer dependencies introduced by `o.bounds` so loop
         // cropping propagates crops from earlier sibling outputs into this buffer.
-        find_buffer_bounds_deps(b->sym(), tmp, bounds_deps_[b->sym()]);
+        if (!o.bounds.empty()) {
+          find_buffer_bounds_deps(earlier_siblings, tmp, bounds_deps_[b->sym()]);
+        }
 
         // Record the inferred dims.
         inferred_dims_[b->sym()] = dims;

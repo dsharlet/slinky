@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2100,6 +2102,69 @@ TEST(output_bounds, empty_bounds) {
   auto [in_buf, out_buf] = f.run(p, /*W=*/4, /*H=*/1);
   EXPECT_EQ(out_buf(0), 0);
   EXPECT_EQ(f.produced.load(), 0);
+}
+
+// Verifies that an output whose `dim.bounds` or `func::output::bounds`
+// references a non-sibling upstream input `in` does not add a reverse edge
+// `output -> in` to `bounds_deps_`, which would otherwise drag already-freed
+// intermediates (`dead`) into `crop_dim` inside a later tiled consumer loop.
+TEST(output_bounds, no_reverse_input_bounds_dep) {
+  for (bool use_output_bounds : {false, true}) {
+    SCOPED_TRACE(use_output_bounds);
+    node_context ctx;
+    auto in = buffer_expr::make(ctx, "in", 2, sizeof(int));
+    auto dead = buffer_expr::make(ctx, "dead", 2, sizeof(int));
+    auto scale = buffer_expr::make(ctx, "scale", 2, sizeof(int));
+    auto out = buffer_expr::make(ctx, "out", 1, sizeof(int));
+    auto r = buffer_expr::make(ctx, "r", 1, 0);
+    r->dim(0).bounds = in->dim(0).bounds;
+    r->dim(0).stride = 0;
+
+    var x(ctx, "x");
+    var y(ctx, "y");
+
+    func make_dead = func::make(add_1<int>, {{in, {point(x), point(y)}}}, {{dead, {x, y}}});
+    func make_scale = func::make(multiply_2<int>, {{dead, {point(x), point(y)}}}, {{scale, {x, y}}});
+    box_expr r_bounds;
+    if (use_output_bounds) {
+      r_bounds.push_back({expr(), min(y, in->dim(0).max())});
+    }
+    func reduce = func::make(
+        [use_output_bounds](const buffer<const int>& src, const buffer<int>& dst, const raw_buffer& rx) -> index_t {
+          for (index_t yi = dst.dim(0).begin(); yi < dst.dim(0).end(); ++yi) {
+            int acc = 0;
+            for (index_t xi = rx.dim(0).begin(); xi < rx.dim(0).end(); ++xi) {
+              if (!use_output_bounds || xi <= yi) acc += src(xi, yi);
+            }
+            dst(yi) = acc;
+          }
+          return 0;
+        },
+        {{scale, {point(x), point(y)}}}, {{out, {y}}, {r, {x}, std::move(r_bounds)}});
+
+    make_scale.compute_root();
+    reduce.loops({{y, 2}});
+
+    pipeline p = build_pipeline(ctx, {in}, {out});
+    const int W = 8;
+    const int H = 6;
+    buffer<int, 2> in_buf({W, H});
+    init_random(in_buf);
+    buffer<int, 1> out_buf({H});
+    out_buf.allocate();
+    const raw_buffer* inputs[] = {&in_buf};
+    const raw_buffer* outputs[] = {&out_buf};
+    test_context eval_ctx;
+    ASSERT_EQ(0, p.evaluate(inputs, outputs, eval_ctx));
+    for (int yi = 0; yi < H; ++yi) {
+      int expected = 0;
+      const int x_end = use_output_bounds ? std::min(yi + 1, W) : W;
+      for (int xi = 0; xi < x_end; ++xi) {
+        expected += (in_buf(xi, yi) + 1) * 2;
+      }
+      ASSERT_EQ(out_buf(yi), expected) << "y=" << yi;
+    }
+  }
 }
 
 }  // namespace slinky
