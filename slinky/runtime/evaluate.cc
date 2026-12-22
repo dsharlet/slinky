@@ -81,41 +81,35 @@ void allocate_buffer(allocated_buffer& buffer, std::size_t size, eval_context& c
   buffer.size = block.size;
 }
 
-// A thread-local pool of heap-allocated buffers used as scratch stacks when `eval_context::stack` is unset or does not
-// have enough remaining space for a stack allocation.
-class stack_pool {
-  memory_pool pool_;
-
-public:
-  ~stack_pool() {
-    for (memory_pool::block b = pool_.evict_any(); b.ptr; b = pool_.evict_any()) {
-      deallocate_bytes(b.ptr, b.size);
-    }
-  }
-
-  memory_pool::block allocate(std::size_t size, std::size_t alignment) {
-    alignment = std::max(alignment, alignof(std::max_align_t));
-    memory_pool::block block = pool_.allocate(size, alignment);
-    if (!block.ptr) {
-      for (memory_pool::block b = pool_.evict_stale(); b.ptr; b = pool_.evict_stale()) {
+// A thread-local pool of buffers used as scratch stacks when `eval_context::stack` is unset or out of space.
+memory_pool& thread_stack_pool() {
+  struct stack_pool {
+    memory_pool pool;
+    ~stack_pool() {
+      for (memory_pool::block b = pool.evict_any(); b.ptr; b = pool.evict_any()) {
         deallocate_bytes(b.ptr, b.size);
       }
-      block = {allocate_bytes(size, alignment), size};
     }
-    return block;
-  }
-
-  void free(memory_pool::block block) {
-    if (block.ptr) {
-      pool_.free(block.ptr, block.size);
-    }
-  }
-};
-
-stack_pool& thread_stack_pool() {
+  };
   thread_local stack_pool pool;
-  return pool;
+  return pool.pool;
 }
+
+SLINKY_NO_INLINE memory_pool::block allocate_stack(std::size_t size, const eval_config& config) {
+  size = std::max(size, config.auto_stack_threshold * 4);
+  std::size_t alignment = std::max(config.base_alignment, alignof(std::max_align_t));
+  memory_pool& pool = thread_stack_pool();
+  memory_pool::block block = pool.allocate(size, alignment);
+  if (!block.ptr) {
+    for (memory_pool::block b = pool.evict_stale(); b.ptr; b = pool.evict_stale()) {
+      deallocate_bytes(b.ptr, b.size);
+    }
+    block = {allocate_bytes(size, alignment), size};
+  }
+  return block;
+}
+
+SLINKY_NO_INLINE void free_stack(memory_pool::block block) { thread_stack_pool().free(block.ptr, block.size); }
 
 // Release the memory of `buffer`, allocated by `allocate_buffer`.
 void free_buffer(allocated_buffer& buffer, eval_context& ctx) {
@@ -731,31 +725,6 @@ SLINKY_NO_INLINE index_t allocate_failed(const allocate* op, eval_context& ctx) 
   return -1;
 }
 
-SLINKY_NO_INLINE index_t eval_allocate_new_stack(
-    const allocate* op, allocated_buffer& buffer, std::size_t size, eval_context& ctx) {
-  const std::size_t alloc_size = std::max(size, ctx.config->auto_stack_threshold * 4);
-  memory_pool::block block = thread_stack_pool().allocate(alloc_size, ctx.config->base_alignment);
-  if (!block.ptr) {
-    if (buffer.elem_count() > 0) {
-      return allocate_failed(op, ctx);
-    }
-    buffer.base = nullptr;
-    buffer.allocation = nullptr;
-    return eval_with_value<slinky::block>(op->body, op->sym, reinterpret_cast<index_t>(&buffer), ctx);
-  }
-  void* old_stack = ctx.stack;
-  std::size_t old_stack_size = ctx.stack_size;
-  ctx.stack = static_cast<char*>(block.ptr) + size;
-  ctx.stack_size = block.size - size;
-  buffer.base = block.ptr;
-  buffer.allocation = nullptr;
-  index_t result = eval_with_value<slinky::block>(op->body, op->sym, reinterpret_cast<index_t>(&buffer), ctx);
-  ctx.stack = old_stack;
-  ctx.stack_size = old_stack_size;
-  thread_stack_pool().free(block);
-  return result;
-}
-
 SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const allocate* op, eval_context& ctx) {
   allocated_buffer buffer;
   buffer.elem_size = eval_field<buffer_field::elem_size>(op->elem_size, ctx);
@@ -788,27 +757,36 @@ SLINKY_NO_STACK_PROTECTOR SLINKY_INLINE index_t eval(const allocate* op, eval_co
   }
   if ((op->storage == memory_type::automatic && *size <= ctx.config->auto_stack_threshold) ||
       op->storage == memory_type::stack) {
-    if (ctx.stack && *size <= ctx.stack_size) {
-      const std::size_t alignment = ctx.config->base_alignment;
-      assert(alignment > 0 && (alignment & (alignment - 1)) == 0);
-      const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ctx.stack);
-      const std::uintptr_t aligned_addr = (addr + alignment - 1) & ~static_cast<std::uintptr_t>(alignment - 1);
-      const std::size_t padding = aligned_addr - addr;
-      if (padding <= ctx.stack_size - *size) {
-        void* old_stack = ctx.stack;
-        std::size_t old_stack_size = ctx.stack_size;
-        const std::size_t used = padding + *size;
-        ctx.stack = static_cast<char*>(old_stack) + used;
-        ctx.stack_size = old_stack_size - used;
-        buffer.base = static_cast<char*>(old_stack) + padding;
-        buffer.allocation = nullptr;
-        index_t result = eval_with_value<block>(op->body, op->sym, reinterpret_cast<index_t>(&buffer), ctx);
-        ctx.stack = old_stack;
-        ctx.stack_size = old_stack_size;
-        return result;
+    void* old_stack = ctx.stack;
+    std::size_t old_stack_size = ctx.stack_size;
+    memory_pool::block new_stack;
+
+    void* base = align_up(old_stack, ctx.config->base_alignment);
+    std::size_t used = reinterpret_cast<std::uintptr_t>(base) - reinterpret_cast<std::uintptr_t>(old_stack) + *size;
+    if (SLINKY_LIKELY(used <= old_stack_size)) {
+      ctx.stack = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(base) + *size);
+      ctx.stack_size = old_stack_size - used;
+    } else if (*size > 0) {
+      new_stack = allocate_stack(*size, *ctx.config);
+      if (!new_stack.ptr) {
+        return allocate_failed(op, ctx);
       }
+      base = new_stack.ptr;
+      ctx.stack = static_cast<char*>(new_stack.ptr) + *size;
+      ctx.stack_size = new_stack.size - *size;
+    } else {
+      base = nullptr;
     }
-    return eval_allocate_new_stack(op, buffer, *size, ctx);
+
+    buffer.base = base;
+    buffer.allocation = nullptr;
+    index_t result = eval_with_value<block>(op->body, op->sym, reinterpret_cast<index_t>(&buffer), ctx);
+    ctx.stack = old_stack;
+    ctx.stack_size = old_stack_size;
+    if (SLINKY_UNLIKELY(new_stack.ptr != nullptr)) {
+      free_stack(new_stack);
+    }
+    return result;
   }
   allocate_buffer(buffer, *size, ctx);
 
