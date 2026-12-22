@@ -135,10 +135,34 @@ public:
     // TODO: This being a bitmask limits the number of inputs and outputs that can indicate `allow_in_place` is true...
     int allow_in_place = 0;
 
-    // The dimensions greater than min_rank are assumed to be "shift invariant"
-    // for the callback. If such a dimension can be proved to have extent 1 it
-    // can be sliced off without changing the semantics of the computation.
+    // For each operand with effective rank `r = input_min_rank(i)` or
+    // `output_min_rank(o)` (defaulting to `min_rank` when unset), dimensions
+    // `< r` are operand-local non-batch dimensions and dimensions `>= r` are
+    // "shift invariant" batch dimensions aligned across all participating
+    // operands: for every `b >= 0`, dimension `r + b` of every participating
+    // operand corresponds to the same batch dimension `b`. If batch dimension
+    // `b` can be proved to be non-empty with extent 1 across all participating
+    // operands, dimension `r + b` can be sliced off each participating operand
+    // simultaneously without changing the semantics of the computation.
+    //
+    // `input_min_ranks` and `output_min_ranks` allow operands with different
+    // numbers of leading non-batch dimensions (e.g. matrix multiplication or
+    // reductions) to still participate in batch slicing; setting an entry to
+    // `std::numeric_limits<int>::max()` marks that operand as non-participating
+    // (never sliced).
     int min_rank = std::numeric_limits<int>::max();
+    std::vector<int> input_min_ranks;
+    std::vector<int> output_min_ranks;
+
+    int input_min_rank(std::size_t i) const { return i < input_min_ranks.size() ? input_min_ranks[i] : min_rank; }
+    int output_min_rank(std::size_t o) const { return o < output_min_ranks.size() ? output_min_ranks[o] : min_rank; }
+    bool has_min_rank() const {
+      if (min_rank != std::numeric_limits<int>::max()) return true;
+      for (int r : output_min_ranks) {
+        if (r != std::numeric_limits<int>::max()) return true;
+      }
+      return false;
+    }
 
     // A name for the callable. This is only a tag that is passed through slinky and used for printing, it doesn't
     // affect any slinky logic, *except* for if this is named `memcpy`, slinky assumes that the implementation of this

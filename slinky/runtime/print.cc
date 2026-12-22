@@ -257,7 +257,7 @@ public:
     const raw_buffer& buf = *n->value;
     *this << "constant_buffer(";
     const size_t size = buf.size_bytes();
-    if (size <= 16) {
+    if (size == 0 || (buf.base && size <= 16)) {
       *this << "[";
       std::stringstream data;
       data << std::hex << std::setfill('0');
@@ -268,6 +268,8 @@ public:
       }
       *this << data.str();
       *this << "]";
+    } else if (!buf.base) {
+      *this << "null";
     } else {
       *this << buf.base;
     }

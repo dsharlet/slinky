@@ -200,7 +200,58 @@ expr add_constant(const expr& a, index_t b) {
   return constant_adder(b).mutate(a);
 }
 
+// Remap buffer dim metadata (`min`, `max`, `stride`, `fold_factor`) of `old_sym`
+// on unsliced dimensions to the corresponding shifted dimensions of `new_sym`.
+class unsliced_buffer_dim_remapper : public substitutor {
+  var old_sym;
+  var new_sym;
+  const std::vector<expr>& s_at;
+
+public:
+  unsliced_buffer_dim_remapper(var old_sym, var new_sym, const std::vector<expr>& s_at)
+      : old_sym(old_sym), new_sym(new_sym), s_at(s_at) {}
+
+  var enter_decl(var x) override { return x != old_sym && x != new_sym ? x : var(); }
+
+  void visit(const variable* v) override {
+    if (v->sym == old_sym && v->dim >= 0 &&
+        (v->field == buffer_field::min || v->field == buffer_field::max || v->field == buffer_field::stride ||
+            v->field == buffer_field::fold_factor) &&
+        (static_cast<std::size_t>(v->dim) >= s_at.size() || !s_at[v->dim].defined())) {
+      int shift = 0;
+      for (int k = 0; k < v->dim && k < static_cast<int>(s_at.size()); ++k) {
+        if (s_at[k].defined()) ++shift;
+      }
+      set_result(variable::make(new_sym, v->field, v->dim - shift));
+    } else {
+      set_result(v);
+    }
+  }
+};
+
 // This is based on the simplifier in Halide: https://github.com/halide/Halide/blob/main/src/Simplify_Internal.h
+struct derived_raw_buffer {
+  const_raw_buffer_ptr owner;
+  raw_buffer buf;
+  std::vector<slinky::dim> dims;
+};
+
+const_raw_buffer_ptr make_derived_constant_buffer(
+    const_raw_buffer_ptr owner, void* base, std::size_t elem_size, std::vector<slinky::dim> dims) {
+  while (!dims.empty() && dims.back() == dim::broadcast()) {
+    dims.pop_back();
+  }
+  auto holder = std::make_shared<derived_raw_buffer>();
+  holder->owner = std::move(owner);
+  holder->dims = std::move(dims);
+  holder->buf.base = base;
+  holder->buf.elem_size = elem_size;
+  holder->buf.rank = holder->dims.size();
+  holder->buf.dims = holder->dims.empty() ? nullptr : holder->dims.data();
+  const raw_buffer* buf_ptr = &holder->buf;
+  return const_raw_buffer_ptr(std::move(holder), buf_ptr);
+}
+
 class simplifier : public node_mutator {
 public:
   struct expr_info {
@@ -353,6 +404,11 @@ public:
     // How many loops out is the `decl` found.
     int loop_depth = 0;
 
+    // Monotonic pre-order declaration order (0 for external buffers).
+    // Outermost buffers have strictly smaller `decl_order`, giving a strict
+    // total order `(decl_order, sym)` for lifting nested slices.
+    int decl_order = 0;
+
     // If this buffer is a constant, a pointer to the constant value.
     const_raw_buffer_ptr constant;
 
@@ -375,6 +431,279 @@ private:
   symbol_map<buffer_info> buffers;
   symbol_map<expr_info> vars;
   bool proving = false;
+  int next_decl_order = 1;
+
+  struct lifted_slice {
+    var sym;
+    var src;
+    int dim;               // >= 0 for slice_dim, -1 for slice_buffer
+    expr at_dim;           // used when dim >= 0
+    std::vector<expr> at;  // used when dim < 0
+
+    stmt wrap(stmt body) const {
+      if (dim >= 0) {
+        return slice_dim::make(sym, src, dim, at_dim, std::move(body));
+      } else {
+        return slice_buffer::make(sym, src, at, std::move(body));
+      }
+    }
+
+    std::vector<expr> at_vector() const {
+      if (dim >= 0) {
+        std::vector<expr> v(dim + 1);
+        v[dim] = at_dim;
+        return v;
+      }
+      return at;
+    }
+  };
+
+  static bool as_slice(const stmt& s, lifted_slice& out, stmt& inner) {
+    if (const slice_dim* sd = s.as<slice_dim>()) {
+      out = {sd->sym, sd->src, sd->dim, sd->at, {}};
+      inner = sd->body;
+      return true;
+    } else if (const slice_buffer* sb = s.as<slice_buffer>()) {
+      out = {sb->sym, sb->src, -1, expr(), to_vector(sb->at)};
+      inner = sb->body;
+      return true;
+    }
+    return false;
+  }
+
+  static bool slices_match(const lifted_slice& a, const lifted_slice& b) {
+    if (a.src != b.src || a.dim != b.dim) return false;
+    if (a.dim >= 0) return match(a.at_dim, b.at_dim);
+    return a.at.size() == b.at.size() &&
+           std::equal(a.at.begin(), a.at.end(), b.at.begin(), [](const expr& x, const expr& y) { return match(x, y); });
+  }
+
+  static bool expr_depends_on(const expr& e, var v) { return e.defined() && depends_on(e, v).any(); }
+
+  static bool expr_has_side_effects(const expr& e) { return e.defined() && has_side_effects(e); }
+
+  static bool buffer_info_depends_on(const buffer_info& info, var v) {
+    if (expr_depends_on(info.elem_size.value(), v)) return true;
+    for (const dim_info& d : info.dims) {
+      if (expr_depends_on(d.min.value(), v) || expr_depends_on(d.max.value(), v) ||
+          expr_depends_on(d.stride.value(), v) || expr_depends_on(d.fold_factor.value(), v)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool bounds_depend_on(const box_expr& bounds, var v) {
+    for (const interval_expr& b : bounds) {
+      if (expr_depends_on(b.min, v) || expr_depends_on(b.max, v)) return true;
+    }
+    return false;
+  }
+
+  static bool exprs_depend_on(const std::vector<expr>& es, var v) {
+    for (const expr& e : es) {
+      if (expr_depends_on(e, v)) return true;
+    }
+    return false;
+  }
+
+  static bool slice_at_depends_on(const lifted_slice& s, var v) {
+    if (s.dim >= 0) return depends_on(s.at_dim, v).any();
+    return exprs_depend_on(s.at, v);
+  }
+
+  static bool slice_depends_on(const lifted_slice& s, var v) {
+    return s.src == v || s.sym == v || slice_at_depends_on(s, v);
+  }
+
+  static bool slice_at_depends_on(const lifted_slice& s, span<var> vs) {
+    if (s.dim >= 0) return depends_on(s.at_dim, vs).any();
+    for (const expr& e : s.at) {
+      if (e.defined() && depends_on(e, vs).any()) return true;
+    }
+    return false;
+  }
+
+  static bool slice_is_pure(const lifted_slice& s) {
+    if (s.dim >= 0) return !has_side_effects(s.at_dim);
+    for (const expr& e : s.at) {
+      if (e.defined() && has_side_effects(e)) return false;
+    }
+    return true;
+  }
+
+  std::pair<int, int> slice_order(var buf) const {
+    const std::optional<buffer_info>& info = buffers.lookup(buf);
+    return {info ? info->decl_order : 0, buf.id};
+  }
+
+  static stmt rewrap_slices(const std::vector<lifted_slice>& slices, stmt body) {
+    for (auto i = slices.rbegin(); i != slices.rend(); ++i) {
+      body = i->wrap(std::move(body));
+    }
+    return body;
+  }
+
+  // Peel leading slice_dim / slice_buffer nodes from `body` that do not depend on `sym`.
+  template <typename Pred>
+  static void lift_leading_slices(stmt& body, std::vector<lifted_slice>& lifted, Pred&& can_lift) {
+    lifted_slice s;
+    stmt inner;
+    while (as_slice(body, s, inner) && can_lift(s)) {
+      lifted.push_back(std::move(s));
+      body = std::move(inner);
+    }
+  }
+
+  // Lift and merge identical slices inside a block without crossing checks or unsliced uses of `src`.
+  stmt hoist_block_slices(std::vector<stmt> stmts, bool& changed) {
+    auto has_leading_slice = [](const std::vector<stmt>& v) {
+      for (const stmt& s : v) {
+        if (s.as<slice_dim>() || s.as<slice_buffer>()) return true;
+      }
+      return false;
+    };
+    if (stmts.size() <= 1 || !has_leading_slice(stmts)) {
+      return changed ? block::make(std::move(stmts)) : stmt();
+    }
+
+    std::vector<lifted_slice> whole_block_lifted;
+    while (true) {
+      // Pick the candidate slice with the smallest (decl_order(src), src.id) so outermost buffers lift first.
+      int best_idx = -1;
+      lifted_slice best;
+      std::pair<int, int> best_order = {std::numeric_limits<int>::max(), std::numeric_limits<int>::max()};
+      int best_lo = 0, best_hi = 0;
+
+      const int n = static_cast<int>(stmts.size());
+      for (int i = 0; i < n; ++i) {
+        lifted_slice cand;
+        stmt inner;
+        if (!as_slice(stmts[i], cand, inner) || !slice_is_pure(cand)) continue;
+        const auto ord = slice_order(cand.src);
+        if (best_idx >= 0 && ord >= best_order) continue;
+
+        auto is_compatible = [&](int j, bool& is_match) -> bool {
+          lifted_slice other;
+          stmt other_inner;
+          if (as_slice(stmts[j], other, other_inner) && slices_match(cand, other)) {
+            if (other.sym != cand.sym && depends_on(other_inner, cand.sym).any()) {
+              is_match = false;
+              return false;
+            }
+            is_match = true;
+            return true;
+          }
+          is_match = false;
+          if (stmts[j].as<check>()) return false;
+          auto src_deps = depends_on(stmts[j], cand.src);
+          if (src_deps.buffer_data() || src_deps.var) return false;
+          if (depends_on(stmts[j], cand.sym).any()) return false;
+          return true;
+        };
+
+        // Expand maximal compatible contiguous range [lo, hi) around i.
+        int lo = i;
+        int matches = 1;
+        while (lo > 0) {
+          bool m = false;
+          if (!is_compatible(lo - 1, m)) break;
+          --lo;
+          if (m) ++matches;
+        }
+        int hi = i + 1;
+        while (hi < n) {
+          bool m = false;
+          if (!is_compatible(hi, m)) break;
+          ++hi;
+          if (m) ++matches;
+        }
+
+        // Hoist across the entire block (enabling further lifting past enclosing decls/loops),
+        // or merge >= 2 identical slices across a sub-range.
+        if ((lo == 0 && hi == n) || matches >= 2) {
+          best_idx = i;
+          best = std::move(cand);
+          best_order = ord;
+          best_lo = lo;
+          best_hi = hi;
+        }
+      }
+
+      if (best_idx < 0) break;
+      changed = true;
+
+      if (best_lo == 0 && best_hi == n) {
+        for (int j = 0; j < n; ++j) {
+          lifted_slice other;
+          stmt other_inner;
+          if (as_slice(stmts[j], other, other_inner) && slices_match(best, other)) {
+            stmts[j] = (other.sym == best.sym) ? std::move(other_inner) : substitute(other_inner, other.sym, best.sym);
+          }
+        }
+        whole_block_lifted.push_back(std::move(best));
+      } else {
+        std::vector<stmt> sub;
+        sub.reserve(best_hi - best_lo);
+        for (int j = best_lo; j < best_hi; ++j) {
+          lifted_slice other;
+          stmt other_inner;
+          if (as_slice(stmts[j], other, other_inner) && slices_match(best, other)) {
+            sub.push_back(
+                (other.sym == best.sym) ? std::move(other_inner) : substitute(other_inner, other.sym, best.sym));
+          } else {
+            sub.push_back(std::move(stmts[j]));
+          }
+        }
+        stmts[best_lo] = best.wrap(block::make(std::move(sub)));
+        stmts.erase(stmts.begin() + best_lo + 1, stmts.begin() + best_hi);
+      }
+    }
+
+    if (!changed) return stmt();
+    return rewrap_slices(whole_block_lifted, block::make(std::move(stmts)));
+  }
+
+  template <class Fn>
+  static stmt sink_slice_past_block_barriers(stmt body, var op_sym, var op_src, Fn&& make_slice) {
+    const block* b = body.as<block>();
+    if (!b) return make_slice(std::move(body));
+    auto is_barrier = [&](const stmt& s) {
+      if (depends_on(s, op_sym).any()) return false;
+      if (s.as<check>() != nullptr) return true;
+      auto src_deps = depends_on(s, op_src);
+      return src_deps.buffer_data() || src_deps.var;
+    };
+    bool any_barrier = false;
+    for (const stmt& s : b->stmts) {
+      if (is_barrier(s)) {
+        any_barrier = true;
+        break;
+      }
+    }
+    if (!any_barrier) return make_slice(std::move(body));
+
+    std::vector<stmt> result;
+    result.reserve(b->stmts.size());
+    for (auto i = b->stmts.begin(); i != b->stmts.end();) {
+      if (is_barrier(*i)) {
+        result.push_back(*i++);
+      } else {
+        auto run_begin = i;
+        bool uses_sym = false;
+        while (i != b->stmts.end() && !is_barrier(*i)) {
+          uses_sym = uses_sym || depends_on(*i, op_sym).any();
+          ++i;
+        }
+        if (uses_sym) {
+          result.push_back(make_slice(block::make({run_begin, i})));
+        } else {
+          result.insert(result.end(), run_begin, i);
+        }
+      }
+    }
+    return block::make(std::move(result));
+  }
 
   expr_info result_info;
 
@@ -1169,7 +1498,9 @@ public:
 
         if (const constant_buffer* cb = lets.empty() ? nullptr : lets.back().second.as<constant_buffer>()) {
           if (lets.back().first == s.first) {
-            scoped_buffers.push_back(set_value_in_scope(buffers, s.first, buffer_info(cb->value)));
+            buffer_info cb_info(cb->value);
+            cb_info.decl_order = next_decl_order++;
+            scoped_buffers.push_back(set_value_in_scope(buffers, s.first, std::move(cb_info)));
           }
         }
       }
@@ -1219,10 +1550,32 @@ public:
     if (lets.empty()) {
       // All lets were removed.
       set_result(std::move(body), std::move(body_info));
-    } else if (!values_changed && body.same_as(op->body)) {
-      set_result(op, std::move(body_info));
     } else {
-      set_result(T::make(std::move(lets), std::move(body)), std::move(body_info));
+      if constexpr (std::is_same_v<T, let_stmt>) {
+        std::vector<lifted_slice> lifted;
+        if (body.template as<slice_dim>() || body.template as<slice_buffer>()) {
+          std::vector<var> let_vars;
+          let_vars.reserve(lets.size());
+          for (const auto& p : lets)
+            let_vars.push_back(p.first);
+          lift_leading_slices(body, lifted, [&](const lifted_slice& s) {
+            for (const auto& p : lets) {
+              if (s.src == p.first || s.sym == p.first || depends_on(p.second, s.sym).any()) return false;
+            }
+            return !slice_at_depends_on(s, let_vars);
+          });
+        }
+        if (!lifted.empty()) {
+          stmt inner = T::make(std::move(lets), std::move(body));
+          set_result(rewrap_slices(lifted, std::move(inner)), std::move(body_info));
+          return;
+        }
+      }
+      if (!values_changed && body.same_as(op->body)) {
+        set_result(op, std::move(body_info));
+      } else {
+        set_result(T::make(std::move(lets), std::move(body)), std::move(body_info));
+      }
     }
   }
 
@@ -1234,6 +1587,7 @@ public:
     if (buffer) {
       buffer->decl = stmt(decl);
       buffer->src = src;
+      buffer->decl_order = next_decl_order++;
     }
     assert(!vars.contains(buf));
     return set_value_in_scope(buffers, buf, std::move(buffer));
@@ -1244,7 +1598,10 @@ public:
   }
   // if `decl` is nullptr, the buffer will be substituted.
   stmt mutate_with_buffer(const base_stmt_node* decl, stmt body, var buf, std::optional<buffer_info> buffer) {
-    if (buffer) buffer->decl = stmt(decl);
+    if (buffer) {
+      buffer->decl = stmt(decl);
+      buffer->decl_order = next_decl_order++;
+    }
     auto set_buffer = set_value_in_scope(buffers, buf, std::move(buffer));
     return mutate(body);
   }
@@ -1486,6 +1843,13 @@ public:
       }
     }
 
+    std::vector<lifted_slice> lifted;
+    lift_leading_slices(body, lifted, [&](const lifted_slice& s) {
+      return !slice_depends_on(s, op->sym) && slice_is_pure(s) && !expr_depends_on(max_workers, s.sym) &&
+             !expr_depends_on(bounds.min, s.sym) && !expr_depends_on(bounds.max, s.sym) &&
+             !expr_depends_on(step, s.sym);
+    });
+
     if (prove_true(max_workers == loop::serial)) {
       scoped_trace trace("drop_loop");
       // Due to either scheduling or other simplifications, we can end up with a loop that runs a single call or copy on
@@ -1495,16 +1859,17 @@ public:
       if (!result.same_as(body)) {
         // Here we make the bounds of the loop such that the loop runs 0 or 1 times, depending on if the loop was empty.
         bounds = {bounds.min > bounds.max, 0};
-        set_result(mutate(loop::make(op->sym, max_workers, bounds, 1, result)));
+        set_result(rewrap_slices(lifted, mutate(loop::make(op->sym, max_workers, bounds, 1, result))));
         return;
       }
     }
 
-    if (bounds.same_as(op->bounds) && step.same_as(op->step) && max_workers.same_as(op->max_workers) &&
-        body.same_as(op->body)) {
+    if (lifted.empty() && bounds.same_as(op->bounds) && step.same_as(op->step) &&
+        max_workers.same_as(op->max_workers) && body.same_as(op->body)) {
       set_result(op);
     } else {
-      set_result(loop::make(op->sym, std::move(max_workers), std::move(bounds), std::move(step), std::move(body)));
+      stmt lp = loop::make(op->sym, std::move(max_workers), std::move(bounds), std::move(step), std::move(body));
+      set_result(rewrap_slices(lifted, std::move(lp)));
     }
   }
 
@@ -1578,10 +1943,11 @@ public:
       changed = changed || !stmts.back().same_as(s);
     }
 
+    stmt hoisted = hoist_block_slices(std::move(stmts), changed);
     if (!changed) {
       set_result(op);
     } else {
-      set_result(block::make(std::move(stmts)));
+      set_result(std::move(hoisted));
     }
   }
 
@@ -1658,6 +2024,105 @@ public:
       }
     }
 
+    std::vector<lifted_slice> lifted;
+    bool stripped_any_iter = false;
+    while (true) {
+      lift_leading_slices(body, lifted,
+          [&](const lifted_slice& s) { return !slice_depends_on(s, op->sym) && !buffer_info_depends_on(info, s.sym); });
+
+      // If `op->sym` has no uses other than a leading slice, delete unfolded in-bounds sliced dimensions directly from
+      // the allocation.
+      lifted_slice s;
+      stmt s_body;
+      if (!as_slice(body, s, s_body) || s.src != op->sym || slice_at_depends_on(s, op->sym) ||
+          (s.sym != op->sym && depends_on(s_body, op->sym).any())) {
+        break;
+      }
+
+      std::vector<expr> s_at = s.at_vector();
+      std::vector<bool> strip_dim(info.dims.size(), false);
+      bool stripped_any = false;
+      for (std::size_t d = 0; d < info.dims.size() && d < s_at.size(); ++d) {
+        if (!s_at[d].defined() || expr_has_side_effects(s_at[d])) continue;
+        const dim_expr dim_d = info.dims[d].value();
+        if (expr_has_side_effects(dim_d.bounds.min) || expr_has_side_effects(dim_d.bounds.max) ||
+            expr_has_side_effects(dim_d.stride) || expr_has_side_effects(dim_d.fold_factor)) {
+          continue;
+        }
+        const bool unfolded = !dim_d.fold_factor.defined() || is_constant(dim_d.fold_factor, dim::unfolded) ||
+                              is_constant(dim_d.fold_factor, 0);
+        if (unfolded && dim_d.bounds.min.defined() && dim_d.bounds.max.defined() &&
+            prove_true(dim_d.bounds.min <= s_at[d] && s_at[d] <= dim_d.bounds.max)) {
+          strip_dim[d] = true;
+          stripped_any = true;
+        }
+      }
+      if (!stripped_any) break;
+
+      changed = true;
+      stripped_any_iter = true;
+      std::vector<dim_info> new_dims;
+      new_dims.reserve(info.dims.size());
+      for (std::size_t d = 0; d < info.dims.size(); ++d) {
+        if (!strip_dim[d]) new_dims.push_back(std::move(info.dims[d]));
+      }
+      // Trim newly exposed trailing broadcast dimensions (preserving folded dims).
+      while (!new_dims.empty()) {
+        const dim_expr last = new_dims.back().value();
+        const bool unfolded = !last.fold_factor.defined() || is_constant(last.fold_factor, dim::unfolded) ||
+                              is_constant(last.fold_factor, 0);
+        if (unfolded && prove_constant_true(last.is_broadcast())) {
+          new_dims.pop_back();
+        } else {
+          break;
+        }
+      }
+      info.dims = std::move(new_dims);
+      info.rank = static_cast<int>(info.dims.size());
+
+      std::vector<expr> rem_at;
+      rem_at.reserve(s_at.size());
+      for (std::size_t d = 0; d < s_at.size(); ++d) {
+        if (d < strip_dim.size() && strip_dim[d]) continue;
+        rem_at.push_back(std::move(s_at[d]));
+      }
+      while (!rem_at.empty() && !rem_at.back().defined()) {
+        rem_at.pop_back();
+      }
+      if (rem_at.empty()) {
+        body = (s.sym == op->sym) ? std::move(s_body) : substitute(s_body, s.sym, op->sym);
+        continue;
+      } else {
+        int rem_count = 0;
+        for (const expr& e : rem_at) {
+          if (e.defined()) ++rem_count;
+        }
+        if (rem_count == 1) {
+          int d = static_cast<int>(rem_at.size()) - 1;
+          body = slice_dim::make(s.sym, op->sym, d, rem_at[d], std::move(s_body));
+        } else {
+          body = slice_buffer::make(s.sym, op->sym, std::move(rem_at), std::move(s_body));
+        }
+        break;
+      }
+    }
+
+    // If stripping exposed a block whose leading/trailing statements do not use `op->sym`,
+    // split them outside the allocation (inside `lifted`) so a second pass is idempotent.
+    stmt inner_before, inner_after;
+    if (stripped_any_iter) {
+      if (const block* b = body.as<block>()) {
+        const auto depends_on_alloc = [=](const stmt& s) { return depends_on(s, op->sym).any(); };
+        auto end_before = std::find_if(b->stmts.begin(), b->stmts.end(), depends_on_alloc);
+        if (end_before != b->stmts.end()) {
+          inner_before = block::make({b->stmts.begin(), end_before});
+          auto end_body = std::find_if(b->stmts.rbegin(), b->stmts.rend(), depends_on_alloc).base();
+          inner_after = block::make({end_body, b->stmts.end()});
+          body = block::make({end_before, end_body});
+        }
+      }
+    }
+
     if (is_zero(info.elem_size.value())) {
       // This buffer doesn't actually allocate any memory, we might be able to rewrite it as a constant.
       std::vector<slinky::dim> dims(info.dims.size());
@@ -1680,16 +2145,18 @@ public:
       }
       if (all_constants) {
         raw_buffer_ptr buf = raw_buffer::make(dims.size(), 0, dims.empty() ? nullptr : dims.data());
-        set_result(block::make({std::move(before),
-            let_stmt::make(op->sym, constant_buffer::make(std::move(buf)), std::move(body)), std::move(after)}));
+        stmt inner = block::make({std::move(inner_before),
+            let_stmt::make(op->sym, constant_buffer::make(std::move(buf)), std::move(body)), std::move(inner_after)});
+        set_result(block::make({std::move(before), rewrap_slices(lifted, std::move(inner)), std::move(after)}));
         return;
       }
     }
 
-    if (changed || !body.same_as(op->body)) {
-      set_result(block::make({std::move(before),
+    if (changed || !lifted.empty() || !body.same_as(op->body)) {
+      stmt inner = block::make({std::move(inner_before),
           allocate::make(op->sym, op->storage, info.elem_size.value(), info.dim_exprs(), std::move(body)),
-          std::move(after)}));
+          std::move(inner_after)});
+      set_result(block::make({std::move(before), rewrap_slices(lifted, std::move(inner)), std::move(after)}));
     } else {
       set_result(op);
     }
@@ -1946,6 +2413,11 @@ public:
     stmt body = mutate_with_buffer(op, op->body, op->sym, find_buffer_data_dependency(base), info);
     scoped_trace trace("visit(const make_buffer*)");
 
+    std::vector<lifted_slice> lifted;
+    lift_leading_slices(body, lifted, [&](const lifted_slice& s) {
+      return !slice_depends_on(s, op->sym) && !expr_depends_on(base, s.sym) && !buffer_info_depends_on(info, s.sym);
+    });
+
     changed = changed || !base.same_as(op->base);
     auto make_make_buffer = [&](stmt body) {
       auto deps = depends_on(body, op->sym);
@@ -1955,17 +2427,30 @@ public:
       } else if (can_substitute_buffer(deps)) {
         // We only needed the buffer meta, not the buffer itself.
         return mutate_with_buffer(nullptr, body, op->sym, find_buffer_data_dependency(base), info);
-      } else if (changed || !body.same_as(op->body)) {
+      } else if (changed || !lifted.empty() || !body.same_as(op->body)) {
         return make_buffer::make(op->sym, base, info.elem_size.value(), info.dim_exprs(), std::move(body));
       } else {
         return stmt(op);
       }
     };
 
-    set_result(lift_decl_invariants(body, op->sym, make_make_buffer));
+    set_result(rewrap_slices(lifted, lift_decl_invariants(body, op->sym, make_make_buffer)));
   }
 
-  void visit(const constant_buffer* op) override { set_result(op, {point(expr(op)), alignment_type()}); }
+  void visit(const constant_buffer* op) override {
+    if (op->value && op->value->rank > 0 && op->value->dims[op->value->rank - 1] == dim::broadcast()) {
+      std::size_t new_rank = op->value->rank;
+      while (new_rank > 0 && op->value->dims[new_rank - 1] == dim::broadcast()) {
+        --new_rank;
+      }
+      auto view = make_derived_constant_buffer(op->value, op->value->base, op->value->elem_size,
+          std::vector<slinky::dim>(op->value->dims, op->value->dims + new_rank));
+      expr res = constant_buffer::make(std::move(view));
+      set_result(res, {point(res), alignment_type()});
+      return;
+    }
+    set_result(op, {point(expr(op)), alignment_type()});
+  }
 
   std::optional<buffer_info> get_buffer_info(var buf) {
     std::optional<buffer_info> info = buffers[buf];
@@ -2186,6 +2671,9 @@ public:
       }
     }
 
+    const_raw_buffer_ptr src_constant = info ? info->constant : nullptr;
+    if (info) info->constant = nullptr;
+
     // If possible, rewrite crop_buffer of one dimension to crop_dim.
     bool changed = op == nullptr;
     box_expr bounds(op_bounds.size());
@@ -2224,6 +2712,42 @@ public:
       return;
     }
 
+    if (src_constant) {
+      bool all_constant = true;
+      for (const interval_expr& b : bounds) {
+        if ((b.min.defined() && !as_constant(b.min)) || (b.max.defined() && !as_constant(b.max))) {
+          all_constant = false;
+          break;
+        }
+      }
+      if (all_constant) {
+        raw_buffer tmp = *src_constant;
+        std::vector<slinky::dim> new_dims(src_constant->dims, src_constant->dims + src_constant->rank);
+        tmp.dims = new_dims.empty() ? nullptr : new_dims.data();
+        const std::size_t crop_rank = std::min(bounds.size(), new_dims.size());
+        for (std::size_t d = 0; d < crop_rank; ++d) {
+          if (bounds[d].min.defined() || bounds[d].max.defined()) {
+            const index_t lo = bounds[d].min.defined() ? *as_constant(bounds[d].min) : tmp.dims[d].min();
+            const index_t hi = bounds[d].max.defined() ? *as_constant(bounds[d].max) : tmp.dims[d].max();
+            tmp.crop(d, lo, hi);
+          }
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer(std::move(src_constant), tmp.base, tmp.elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op_body, op_sym, std::move(folded_info));
+        auto deps = depends_on(body, op_sym);
+        if (!deps.any()) {
+          set_result(std::move(body));
+        } else if (!crop_needed(deps)) {
+          set_result(substitute(body, op_sym, op_src));
+        } else {
+          set_result(let_stmt::make(op_sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
+      }
+    }
+
     stmt body = mutate_with_buffer(op, op_body, op_sym, op_src, std::move(info));
     scoped_trace trace("visit_crop");
     auto deps = depends_on(body, op_sym);
@@ -2233,6 +2757,62 @@ public:
     } else if (!crop_needed(deps)) {
       set_result(substitute(body, op_sym, op_src));
       return;
+    }
+
+    std::vector<lifted_slice> lifted;
+    lift_leading_slices(body, lifted, [&](const lifted_slice& s) {
+      return !slice_depends_on(s, op_sym) && s.sym != op_src && !bounds_depend_on(bounds, s.sym);
+    });
+
+    // Commute `y = crop(x, bounds) { z = slice(y, at) { inner } }` to `y = slice(x, at) { z = crop(y, new_bounds) }`
+    // when `y` has no other non-metadata uses (any remaining `buffer_dims` uses on unsliced dims are remapped to `z`)
+    // and every cropped sliced dim provably contains its slice coordinate.
+    {
+      lifted_slice s;
+      stmt s_body;
+      if (as_slice(body, s, s_body) && s.src == op_sym && slice_is_pure(s) && !slice_at_depends_on(s, op_sym)) {
+        depends_on_result s_body_deps = (s.sym == op_sym) ? depends_on_result{} : depends_on(s_body, op_sym);
+        if (!s_body_deps.buffer_data() && !s_body_deps.var) {
+          std::vector<expr> s_at = s.at_vector();
+          bool can_commute = !bounds_depend_on(bounds, op_sym);
+          for (std::size_t d = 0; can_commute && d < bounds.size(); ++d) {
+            if (d < s_at.size() && s_at[d].defined() && (bounds[d].min.defined() || bounds[d].max.defined())) {
+              if (expr_has_side_effects(bounds[d].min) || expr_has_side_effects(bounds[d].max) ||
+                  !prove_true(bounds[d].contains(s_at[d]))) {
+                can_commute = false;
+                break;
+              }
+            }
+          }
+          if (can_commute && s_body_deps.any()) {
+            stmt remapped = unsliced_buffer_dim_remapper(op_sym, s.sym, s_at).mutate(s_body);
+            if (depends_on(remapped, op_sym).any()) {
+              can_commute = false;
+            } else {
+              s_body = std::move(remapped);
+            }
+          }
+          if (can_commute) {
+            box_expr new_bounds;
+            new_bounds.reserve(bounds.size());
+            for (std::size_t d = 0; d < bounds.size(); ++d) {
+              if (d < s_at.size() && s_at[d].defined()) continue;
+              new_bounds.push_back(bounds[d]);
+            }
+            while (!new_bounds.empty() && !new_bounds.back().min.defined() && !new_bounds.back().max.defined()) {
+              new_bounds.pop_back();
+            }
+            stmt inner_crop = new_bounds.empty()
+                                  ? (s.sym == op_sym ? std::move(s_body) : substitute(s_body, s.sym, op_sym))
+                                  : crop_buffer::make(s.sym, op_sym, std::move(new_bounds), std::move(s_body));
+            lifted_slice outer_slice = s;
+            outer_slice.sym = op_sym;
+            outer_slice.src = op_src;
+            set_result(rewrap_slices(lifted, mutate(outer_slice.wrap(std::move(inner_crop)))));
+            return;
+          }
+        }
+      }
     }
 
     // If this was a crop_buffer, and we only have one dim, we're going to change it to a crop_dim.
@@ -2266,7 +2846,7 @@ public:
       }
     };
 
-    set_result(lift_decl_invariants(body, op_sym, make_crop));
+    set_result(rewrap_slices(lifted, lift_decl_invariants(body, op_sym, make_crop)));
   }
 
   void visit(const crop_buffer* op) override {
@@ -2326,6 +2906,9 @@ public:
 
     bool changed = op == nullptr;
 
+    const_raw_buffer_ptr src_constant = info ? info->constant : nullptr;
+    if (info) info->constant = nullptr;
+
     // Remove slices of trailing broadcast dimensions.
     const int src_rank = info ? info->rank : -1;
     if (src_rank >= 0 && static_cast<int>(at.size()) > src_rank) {
@@ -2336,12 +2919,17 @@ public:
       if (op_at[i].defined()) {
         if (info && i < static_cast<index_t>(info->dims.size()) &&
             prove_constant_true(info->dims[i].value().is_broadcast())) {
-          at[i] = expr();
+          // Slicing a non-trailing broadcast dimension still removes it and shifts
+          // higher dimensions down, though the slice coordinate does not matter.
+          at[i] = 0;
         } else {
           at[i] = mutate(op_at[i]);
         }
         changed = changed || !at[i].same_as(op_at[i]);
-        if (info && static_cast<index_t>(info->dims.size()) > i) info->dims.erase(info->dims.begin() + i);
+        if (info) {
+          if (static_cast<index_t>(info->dims.size()) > i) info->dims.erase(info->dims.begin() + i);
+          if (info->rank > i) --info->rank;
+        }
       }
     }
 
@@ -2356,11 +2944,61 @@ public:
       return;
     }
 
+    if (src_constant) {
+      bool all_constant = true;
+      for (const expr& e : at) {
+        if (e.defined() && !as_constant(e)) {
+          all_constant = false;
+          break;
+        }
+      }
+      if (all_constant) {
+        void* base = src_constant->base;
+        const std::size_t elem_size = src_constant->elem_size;
+        std::vector<slinky::dim> new_dims;
+        new_dims.reserve(src_constant->rank);
+        for (std::size_t d = 0; d < src_constant->rank; ++d) {
+          if (d < at.size() && at[d].defined()) {
+            const index_t c = *as_constant(at[d]);
+            if (base) {
+              if (src_constant->dims[d].contains(c)) {
+                base = offset_bytes_non_null(base, src_constant->dims[d].flat_offset_bytes(c));
+              } else {
+                base = nullptr;
+              }
+            }
+          } else {
+            new_dims.push_back(src_constant->dims[d]);
+          }
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer(std::move(src_constant), base, elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op_body, op_sym, std::move(folded_info));
+        if (!depends_on(body, op_sym).any()) {
+          set_result(std::move(body));
+        } else {
+          set_result(let_stmt::make(op_sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
+      }
+    }
+
     stmt body = mutate_with_buffer(op, op_body, op_sym, op_src, std::move(info));
     if (!depends_on(body, op_sym).any()) {
       set_result(std::move(body));
       return;
     }
+
+    // Lift slices of outer-declared buffers above this slice so nested slices
+    // follow a canonical `(decl_order(src), src.id)` order and can bubble up to
+    // their source declarations.
+    std::vector<lifted_slice> lifted;
+    const auto my_order = slice_order(op_src);
+    lift_leading_slices(body, lifted, [&](const lifted_slice& s) {
+      return !slice_depends_on(s, op_sym) && s.sym != op_src && !exprs_depend_on(at, s.sym) &&
+             slice_order(s.src) < my_order;
+    });
 
     changed = changed || at.size() != op_at.size() || !body.same_as(op_body);
 
@@ -2369,7 +3007,24 @@ public:
     changed = changed || (at_count == 1 && op->type != slice_dim::static_type);
 
     auto make_slice = [&](const stmt& body) -> stmt {
-      if (!changed && body.same_as(op)) {
+      if (op_sym != op_src) {
+        if (const slice_dim* s = body.as<slice_dim>()) {
+          if (at_count == 1 && static_cast<int>(at.size()) == s->dim + 1 && s->src == op_src &&
+              match(s->at, at.back())) {
+            // This is an identical slice, re-use the buffer.
+            return slice_dim::make(op_sym, s->src, s->dim, s->at, substitute(s->body, s->sym, op_sym));
+          }
+        } else if (const slice_buffer* s = body.as<slice_buffer>()) {
+          if (s->src == op_src && s->at.size() == at.size() &&
+              std::equal(
+                  s->at.begin(), s->at.end(), at.begin(), [](const expr& a, const expr& b) { return match(a, b); })) {
+            // This is an identical slice, re-use the buffer.
+            return slice_buffer::make(op_sym, s->src, s->at, substitute(s->body, s->sym, op_sym));
+          }
+        }
+      }
+
+      if (!changed && body.same_as(op_body)) {
         return stmt(op);
       } else if (at_count == 1) {
         // This slice is of one dimension, replace it with slice_dim.
@@ -2381,7 +3036,7 @@ public:
       }
     };
 
-    set_result(lift_decl_invariants(body, op_sym, make_slice));
+    set_result(rewrap_slices(lifted, sink_slice_past_block_barriers(std::move(body), op_sym, op_src, make_slice)));
   }
 
   void visit(const slice_buffer* op) override {
@@ -2438,10 +3093,36 @@ public:
 
         if (transpose::is_truncate(dims) && src_rank <= static_cast<int>(dims.size())) {
           // This truncate is a no-op.
-          auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
-          set_result(mutate(op->body));
+          if (src != op->sym) {
+            auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
+            set_result(mutate(op->body));
+          } else {
+            set_result(mutate(op->body));
+          }
           return;
         }
+      }
+
+      if ((*src_info)->constant) {
+        const raw_buffer& src_buf = *(*src_info)->constant;
+        std::vector<slinky::dim> new_dims(dims.size());
+        for (std::size_t i = 0; i < dims.size(); ++i) {
+          new_dims[i] = (0 <= dims[i] && dims[i] < static_cast<int>(src_buf.rank)) ? src_buf.dims[dims[i]]
+                                                                                   : slinky::dim::broadcast();
+        }
+        const_raw_buffer_ptr folded =
+            make_derived_constant_buffer((*src_info)->constant, src_buf.base, src_buf.elem_size, std::move(new_dims));
+        buffer_info folded_info(folded);
+        stmt body = mutate_with_buffer(nullptr, op->body, op->sym, std::move(folded_info));
+        auto deps = depends_on(body, op->sym);
+        if (!deps.any()) {
+          set_result(std::move(body));
+        } else if (!deps.buffer_dims && !deps.var) {
+          set_result(substitute(body, op->sym, src));
+        } else {
+          set_result(let_stmt::make(op->sym, constant_buffer::make(std::move(folded)), std::move(body)));
+        }
+        return;
       }
 
       sym_info.elem_size = (*src_info)->elem_size;
@@ -2460,6 +3141,61 @@ public:
 
     stmt body = mutate_with_buffer(op, op->body, op->sym, src, std::move(sym_info));
 
+    std::vector<lifted_slice> lifted;
+    lift_leading_slices(
+        body, lifted, [&](const lifted_slice& s) { return !slice_depends_on(s, op->sym) && s.sym != src; });
+
+    // Commute `y = transpose(x, dims) { z = slice(y, at) { inner } }` to slice `x` before transposing
+    // when `y` has no other uses and each sliced source dim appears only once in `dims`.
+    {
+      lifted_slice s;
+      stmt s_body;
+      if (as_slice(body, s, s_body) && s.src == op->sym && slice_is_pure(s) && !slice_at_depends_on(s, op->sym) &&
+          (s.sym == op->sym || !depends_on(s_body, op->sym).any())) {
+        std::vector<expr> s_at = s.at_vector();
+        bool can_commute = true;
+        std::vector<expr> src_at;
+        for (std::size_t d = 0; d < s_at.size() && d < dims.size(); ++d) {
+          if (!s_at[d].defined()) continue;
+          const int sd = dims[d];
+          if (sd == transpose::new_dim || sd < 0) continue;
+          if (std::count(dims.begin(), dims.end(), sd) != 1) {
+            can_commute = false;
+            break;
+          }
+          if (static_cast<std::size_t>(sd) >= src_at.size()) src_at.resize(sd + 1);
+          src_at[sd] = s_at[d];
+        }
+        if (can_commute) {
+          std::vector<int> new_dims;
+          new_dims.reserve(dims.size());
+          for (std::size_t d = 0; d < dims.size(); ++d) {
+            if (d < s_at.size() && s_at[d].defined()) continue;
+            int sd = dims[d];
+            if (sd >= 0 && sd != transpose::new_dim) {
+              int shift = 0;
+              for (int k = 0; k < sd && k < static_cast<int>(src_at.size()); ++k) {
+                if (src_at[k].defined()) ++shift;
+              }
+              sd -= shift;
+            }
+            new_dims.push_back(sd);
+          }
+          while (!src_at.empty() && !src_at.back().defined())
+            src_at.pop_back();
+          if (src_at.empty()) {
+            stmt tr = transpose::make(s.sym, src, std::move(new_dims), std::move(s_body));
+            set_result(rewrap_slices(lifted, mutate(std::move(tr))));
+          } else {
+            stmt tr = transpose::make(s.sym, op->sym, std::move(new_dims), std::move(s_body));
+            stmt sl = slice_buffer::make(op->sym, src, std::move(src_at), std::move(tr));
+            set_result(rewrap_slices(lifted, mutate(std::move(sl))));
+          }
+          return;
+        }
+      }
+    }
+
     auto make_transpose = [&](stmt body) {
       auto deps = depends_on(body, op->sym);
       if (!deps.any()) {
@@ -2474,15 +3210,19 @@ public:
       }
     };
 
-    set_result(lift_decl_invariants(body, op->sym, make_transpose));
+    set_result(rewrap_slices(lifted, lift_decl_invariants(body, op->sym, make_transpose)));
   }
 
   void visit(const clone_buffer* op) override {
     // Because we disallow shadowing (i.e. mutating buffers in place), clone_buffer can always be removed :)
     // Essentially, every operation is also a clone here.
     var src = visit_symbol(op->src);
-    auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
-    set_result(mutate(op->body));
+    if (src != op->sym) {
+      auto s = set_value_in_scope(vars, op->sym, expr_info::substitution(variable::make(src)));
+      set_result(mutate(op->body));
+    } else {
+      set_result(mutate(op->body));
+    }
   }
 
   void visit(const check* op) override {

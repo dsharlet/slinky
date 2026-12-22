@@ -113,6 +113,19 @@ void randomize_strides_and_padding(Rng& rng, buffer<T, N>& buf, const randomize_
   }
 }
 
+TEST(raw_buffer, make_alignment) {
+  std::vector<raw_buffer_ptr> bufs;
+  for (int i = 0; i < 64; ++i) {
+    for (std::size_t rank = 0; rank <= 4; ++rank) {
+      auto buf = raw_buffer::make(rank, /*elem_size=*/sizeof(int));
+      ASSERT_NE(buf, nullptr);
+      ASSERT_EQ(align_up(buf.get(), alignof(raw_buffer)), buf.get());
+      ASSERT_EQ(align_up(buf->dims, alignof(slinky::dim)), buf->dims);
+      bufs.push_back(std::move(buf));
+    }
+  }
+}
+
 TEST(raw_buffer, make_copy) {
   gtest_seeded_mt19937 rng;
 
@@ -133,6 +146,21 @@ TEST(raw_buffer, make_copy) {
     for (int j = 0; j < dst->dim(0).extent(); ++j) {
       ASSERT_EQ(src(j, i), dst->at<int>(j, i));
     }
+  }
+}
+
+TEST(buffer, copy_small_n_backward) {
+  for (std::size_t n = 0; n <= 6; ++n) {
+    // Shift right in-place (overlapping dst > src, as in shadowed slice_dim restore).
+    std::vector<int> buf(n + 2, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+      buf[i] = static_cast<int>(i + 10);
+    }
+    internal::copy_small_n_backward(buf.data(), n, buf.data() + 1);
+    for (std::size_t i = 0; i < n; ++i) {
+      ASSERT_EQ(buf[i + 1], static_cast<int>(i + 10)) << "n=" << n << " i=" << i;
+    }
+    ASSERT_EQ(buf[n + 1], -1);
   }
 }
 

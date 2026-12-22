@@ -286,7 +286,23 @@ TEST(evaluate, slice_dim) {
 
   auto buf_before = buf;
 
+  evaluate(slice_dim::make(x, x, 0, 3, make_check(x, {20, 30}, buf.address_at(3))), ctx);
+  ASSERT_EQ(buf_before, buf);
   evaluate(slice_dim::make(x, x, 1, 2, make_check(x, {10, 30}, buf.address_at(slinky::slice, 2))), ctx);
+  ASSERT_EQ(buf_before, buf);
+  evaluate(slice_dim::make(x, x, 2, 5, make_check(x, {10, 20}, buf.address_at(slinky::slice, slinky::slice, 5))), ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Out-of-bounds shadowed slice_dim must set base to nullptr and restore on exit.
+  evaluate(slice_dim::make(x, x, 2, 99, make_check(x, {10, 20}, nullptr)), ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Nested shadowed slice_dim (leading + middle + trailing).
+  evaluate(slice_dim::make(
+               x, x, 0, 3, slice_dim::make(x, x, 1, 5, make_check(x, {20}, buf.address_at(3, slinky::slice, 5)))),
+      ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_dim on a trailing broadcast dimension is a no-op.
+  evaluate(slice_dim::make(x, x, 3, 5, make_check(x, {10, 20, 30}, buf.base())), ctx);
+  ASSERT_EQ(buf_before, buf);
   evaluate(slice_dim::make(y, x, 1, 2,
                block::make({
                    make_check(x, {10, 20, 30}, buf.base()),
@@ -307,9 +323,32 @@ TEST(evaluate, slice_buffer) {
 
   auto buf_before = buf;
 
+  // Shadowed slice_buffer: middle + trailing.
   evaluate(slice_buffer::make(
                x, x, {{}, 4, {}, 2}, make_check(x, {10, 30}, buf.address_at(slinky::slice, 4, slinky::slice, 2))),
       ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_buffer: leading only.
+  evaluate(slice_buffer::make(x, x, {3, 4}, make_check(x, {30, 40}, buf.address_at(3, 4))), ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_buffer: trailing only.
+  evaluate(slice_buffer::make(
+               x, x, {{}, {}, 5, 2}, make_check(x, {10, 20}, buf.address_at(slinky::slice, slinky::slice, 5, 2))),
+      ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_buffer: leading + trailing.
+  evaluate(slice_buffer::make(
+               x, x, {3, {}, {}, 2}, make_check(x, {20, 30}, buf.address_at(3, slinky::slice, slinky::slice, 2))),
+      ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_buffer: out of bounds.
+  evaluate(slice_buffer::make(x, x, {{}, {}, 99, 2}, make_check(x, {10, 20}, nullptr)), ctx);
+  ASSERT_EQ(buf_before, buf);
+  // Shadowed slice_buffer: beyond rank.
+  evaluate(slice_buffer::make(x, x, {{}, {}, 5, 2, {}, 7},
+               make_check(x, {10, 20}, buf.address_at(slinky::slice, slinky::slice, 5, 2))),
+      ctx);
+  ASSERT_EQ(buf_before, buf);
   evaluate(slice_buffer::make(y, x, {{}, 4, {}, 2},
                block::make({
                    make_check(x, {10, 20, 30, 40}, buf.base()),
