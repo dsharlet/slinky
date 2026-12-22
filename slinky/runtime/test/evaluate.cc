@@ -327,6 +327,39 @@ TEST(evaluate, allocate_stack_overflow_and_pool) {
   eval_context ctx = make_context();
   ctx.config = &cfg;
 
+  // Zero-byte stack allocations do not allocate a stack buffer when `ctx.stack` is null or lacks alignment padding.
+  for (memory_type storage : {memory_type::automatic, memory_type::stack}) {
+    auto check_zero = call_stmt::make(
+        [&](const call_stmt*, eval_context& c) -> index_t {
+          EXPECT_EQ(c.lookup_buffer(x)->base, nullptr);
+          EXPECT_EQ(c.stack, nullptr);
+          EXPECT_EQ(c.stack_size, 0u);
+          return 0;
+        },
+        span<var>{}, span<var>{}, {}, {});
+    ASSERT_EQ(evaluate(allocate::make(x, storage, 0, {{{0, 3}, 0}}, check_zero), ctx), 0);
+  }
+  {
+    std::vector<char> tiny(64);
+    char* unaligned = align_up(tiny.data(), cfg.base_alignment) + 1;
+    ctx.stack = unaligned;
+    ctx.stack_size = 4;
+    auto check_zero_unaligned = call_stmt::make(
+        [&](const call_stmt*, eval_context& c) -> index_t {
+          EXPECT_EQ(c.lookup_buffer(x)->base, nullptr);
+          EXPECT_EQ(c.stack, unaligned);
+          EXPECT_EQ(c.stack_size, 4u);
+          return 0;
+        },
+        span<var>{}, span<var>{}, {}, {});
+    ASSERT_EQ(evaluate(allocate::make(x, memory_type::stack, 0, {{{0, 3}, 0}}, check_zero_unaligned), ctx), 0);
+    ctx.stack = nullptr;
+    ctx.stack_size = 0;
+  }
+  EXPECT_EQ(heap_allocs, 0u);
+  EXPECT_EQ(ctx.stack, nullptr);
+  EXPECT_EQ(ctx.stack_size, 0u);
+
   // Null stack checks out a pooled stack buffer (not `config.allocate`), installs its remainder into `ctx.stack` for
   // nested allocations, and restores `ctx.stack` on exit.
   const void* first_pooled = nullptr;
