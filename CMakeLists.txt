@@ -18,6 +18,11 @@ option(SLINKY_ENABLE_TESTS
     ${PROJECT_IS_TOP_LEVEL}
 )
 
+option(SLINKY_ENABLE_LEAN_DIFF_TESTS
+    "Enable building the C++ <-> Lean differential test runner under proofs/diff_test"
+    OFF
+)
+
 cmake_dependent_option(
     SLINKY_INSTALL_RULES "Include slinky's install() rules"
     ${PROJECT_IS_TOP_LEVEL} "NOT CMAKE_SKIP_INSTALL_RULES" OFF
@@ -69,6 +74,10 @@ add_subdirectory(slinky/builder)
 
 if (SLINKY_ENABLE_TESTS)
     add_subdirectory(slinky/apps)
+endif ()
+
+if (SLINKY_ENABLE_LEAN_DIFF_TESTS)
+    add_subdirectory(proofs/diff_test)
 endif ()
 
 if (SLINKY_INSTALL_RULES)

@@ -4,12 +4,18 @@ on:
   pull_request:
     paths:
       - 'proofs/**'
+      - 'slinky/builder/**'
+      - 'slinky/runtime/**'
+      - 'CMakeLists.txt'
       - '.github/workflows/proofs.yml'
   push:
     branches:
       - main
     paths:
       - 'proofs/**'
+      - 'slinky/builder/**'
+      - 'slinky/runtime/**'
+      - 'CMakeLists.txt'
       - '.github/workflows/proofs.yml'
   workflow_dispatch:
 
@@ -39,3 +45,41 @@ jobs:
       - name: Audit axioms (standard Lean axioms only)
         working-directory: proofs
         run: lake env lean --run scripts/check_axioms.lean
+
+  differential_tests:
+    name: C++ vs Lean differential tests and fuzzer
+    needs: verify_proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Lean toolchain and cache
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: proofs
+          build: false
+          test: false
+          lint: false
+
+      - name: Build and self-test Lean differential oracle
+        working-directory: proofs
+        run: |
+          lake build --wfail slinky_oracle
+          ./.lake/build/bin/slinky_oracle --mode=self-test
+
+      - name: Build C++ differential test runner
+        run: |
+          cmake -G Ninja -S . -B build-diff \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSLINKY_ENABLE_TESTS=OFF \
+            -DSLINKY_ENABLE_LEAN_DIFF_TESTS=ON
+          cmake --build build-diff --target run_diff_tests --parallel $(nproc)
+
+      - name: Run C++ vs Lean differential and fuzz suite
+        run: |
+          ./build-diff/proofs/diff_test/run_diff_tests \
+            --oracle proofs/.lake/build/bin/slinky_oracle \
+            --fuzz-cases 200 \
+            --seed 1337
