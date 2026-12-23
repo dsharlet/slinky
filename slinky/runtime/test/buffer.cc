@@ -1584,4 +1584,235 @@ TEST(buffer, validation_negative_strides_underflow) {
   ASSERT_FALSE(validate_buffer(buf));
 }
 
+TEST(buffer, max_rank_traits) {
+  static_assert(raw_buffer::max_rank == dynamic_extent);
+  static_assert(scalar<int>::max_rank == 0);
+  static_assert(buffer<int>::max_rank == dynamic_extent);
+  static_assert(buffer<const float>::max_rank == dynamic_extent);
+  static_assert(buffer<int, 0>::max_rank == 0);
+  static_assert(buffer<int, 1>::max_rank == 1);
+  static_assert(buffer<int, 4>::max_rank == 4);
+  static_assert(buffer<void, 8>::max_rank == 8);
+
+  // Verify raw_buffer::cast preserves dynamic_extent max_rank.
+  buffer<int, 2> buf({3, 4});
+  buf.allocate();
+  const raw_buffer& raw = buf;
+  const auto& typed = raw.cast<int>();
+  static_assert(std::decay_t<decltype(typed)>::max_rank == dynamic_extent);
+  ASSERT_EQ(typed.rank, 2);
+}
+
+TEST(buffer, for_each_element_rank0_with_higher_rank_extra) {
+  buffer<int, 0> dst({});
+  dst.allocate();
+  dst() = 0;
+
+  // Extra buffer contains index 0 in dim 0.
+  buffer<int, 1> in_bounds({5});
+  in_bounds.translate(-2);
+  in_bounds.allocate();
+  for (index_t i = -2; i <= 2; ++i)
+    in_bounds(i) = static_cast<int>(i + 100);
+
+  for_each_element([](int* d, const int* s) { *d = s ? *s : -1; }, dst, in_bounds);
+  ASSERT_EQ(dst(), 100);
+
+  // Same via explicit MaxRank on raw_buffer.
+  const raw_buffer& dst_raw = dst;
+  const raw_buffer& in_raw = in_bounds;
+  dst() = 0;
+  for_each_element<1>(
+      [](void* d, const void* s) { *static_cast<int*>(d) = s ? *static_cast<const int*>(s) : -1; }, dst_raw, in_raw);
+  ASSERT_EQ(dst(), 100);
+
+  // Extra buffer does NOT contain index 0 in dim 0.
+  buffer<int, 1> oob({5});
+  oob.translate(3);
+  oob.allocate();
+  dst() = 999;
+  for_each_element([](int* d, const int* s) { *d = s ? *s : -1; }, dst, oob);
+  ASSERT_EQ(dst(), -1);
+}
+
+TEST(buffer, for_each_element_extent1_between_contiguous) {
+  // dim 0: [0, 3], stride 4; dim 1: [0, 0] (extent 1), stride 999; dim 2: [0, 2], stride 16.
+  buffer<int, 3> buf({4, 1, 3});
+  buf.mutable_dim(0).set_stride(sizeof(int));
+  buf.mutable_dim(1).set_stride(999 * sizeof(int));
+  buf.mutable_dim(2).set_stride(4 * sizeof(int));
+  buf.allocate();
+
+  int slices = 0;
+  index_t total_extent = 0;
+  for_each_contiguous_slice(buf, [&](index_t slice_extent, int* p) {
+    for (index_t i = 0; i < slice_extent; ++i) {
+      p[i] = static_cast<int>(total_extent + i);
+    }
+    total_extent += slice_extent;
+    ++slices;
+  });
+  ASSERT_EQ(slices, 1);
+  ASSERT_EQ(total_extent, 12);
+  for (int z = 0; z < 3; ++z) {
+    for (int x = 0; x < 4; ++x) {
+      ASSERT_EQ(buf(x, 0, z), z * 4 + x);
+    }
+  }
+}
+
+TEST(buffer, for_each_element_multi_bufs_bounded_and_dynamic) {
+  // Test 5 and 7 buffers (exceeding max_bufs_size = 4) with non-contiguous 3D layout.
+  constexpr std::size_t kRank = 3;
+  auto make_padded = [](int seed) {
+    buffer<int, kRank> b({3, 2, 4});
+    b.mutable_dim(0).set_stride(sizeof(int) * 2);
+    b.mutable_dim(1).set_stride(sizeof(int) * 7);
+    b.mutable_dim(2).set_stride(sizeof(int) * 19);
+    b.allocate();
+    int v = seed;
+    for (int z = 0; z < 4; ++z) {
+      for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 3; ++x) {
+          b(x, y, z) = v++;
+        }
+      }
+    }
+    return b;
+  };
+
+  auto out_bounded = make_padded(0);
+  auto out_dynamic = make_padded(0);
+  auto a = make_padded(10);
+  auto b = make_padded(20);
+  auto c = make_padded(30);
+  auto d = make_padded(40);
+  auto e = make_padded(50);
+  auto f = make_padded(60);
+
+  auto fn = [](void* o, const void* p1, const void* p2, const void* p3, const void* p4, const void* p5,
+                const void* p6) {
+    *static_cast<int*>(o) = *static_cast<const int*>(p1) + *static_cast<const int*>(p2) + *static_cast<const int*>(p3) +
+                            *static_cast<const int*>(p4) + *static_cast<const int*>(p5) + *static_cast<const int*>(p6);
+  };
+
+  for_each_element<kRank>(fn, static_cast<const raw_buffer&>(out_bounded), static_cast<const raw_buffer&>(a),
+      static_cast<const raw_buffer&>(b), static_cast<const raw_buffer&>(c), static_cast<const raw_buffer&>(d),
+      static_cast<const raw_buffer&>(e), static_cast<const raw_buffer&>(f));
+
+  for_each_element(fn, static_cast<const raw_buffer&>(out_dynamic), static_cast<const raw_buffer&>(a),
+      static_cast<const raw_buffer&>(b), static_cast<const raw_buffer&>(c), static_cast<const raw_buffer&>(d),
+      static_cast<const raw_buffer&>(e), static_cast<const raw_buffer&>(f));
+
+  for (int z = 0; z < 4; ++z) {
+    for (int y = 0; y < 2; ++y) {
+      for (int x = 0; x < 3; ++x) {
+        ASSERT_EQ(out_bounded(x, y, z), out_dynamic(x, y, z));
+        ASSERT_EQ(out_bounded(x, y, z), a(x, y, z) + b(x, y, z) + c(x, y, z) + d(x, y, z) + e(x, y, z) + f(x, y, z));
+      }
+    }
+  }
+}
+
+template <std::size_t MaxRank>
+void test_bounded_vs_dynamic_equivalence(gtest_seeded_mt19937& rng, int iters) {
+  for (int iter = 0; iter < iters; ++iter) {
+    const std::size_t rank = random(rng, 0, static_cast<int>(MaxRank));
+    buffer<int, MaxRank> dst_bounded(rank);
+    buffer<int, MaxRank> dst_dynamic(rank);
+    buffer<int, MaxRank> src1(random(rng, 0, static_cast<int>(MaxRank)));
+    buffer<int, MaxRank> src2(random(rng, 0, static_cast<int>(MaxRank)));
+
+    for (std::size_t d = 0; d < dst_bounded.rank; ++d) {
+      dst_bounded.mutable_dim(d).set_min_extent(random(rng, -2, 2), random(rng, 0, 3));
+      dst_dynamic.mutable_dim(d) = dst_bounded.dim(d);
+    }
+    for (std::size_t d = 0; d < src1.rank; ++d) {
+      src1.mutable_dim(d).set_min_extent(random(rng, -3, 3), random(rng, 0, 4));
+    }
+    for (std::size_t d = 0; d < src2.rank; ++d) {
+      src2.mutable_dim(d).set_min_extent(random(rng, -3, 3), random(rng, 0, 4));
+    }
+
+    randomize_strides_and_padding(rng, src1, {-1, 1, true, true});
+    randomize_strides_and_padding(rng, src2, {-1, 1, true, true});
+    init_random(rng, src1);
+    init_random(rng, src2);
+
+    randomize_strides_and_padding(rng, dst_bounded, {-1, 1, false});
+    for (std::size_t d = 0; d < dst_bounded.rank; ++d) {
+      dst_dynamic.mutable_dim(d) = dst_bounded.dim(d);
+    }
+    dst_bounded.allocate();
+    dst_dynamic.allocate();
+    copy(scalar<int>(0), dst_bounded);
+    copy(scalar<int>(0), dst_dynamic);
+
+    auto elem_fn = [](void* d, const void* s1, const void* s2) {
+      uint32_t v1 = s1 ? static_cast<uint32_t>(*static_cast<const int*>(s1)) : 13u;
+      uint32_t v2 = s2 ? static_cast<uint32_t>(*static_cast<const int*>(s2)) : 29u;
+      *static_cast<int*>(d) = static_cast<int>(v1 * 3u + v2);
+    };
+
+    for_each_element<MaxRank>(elem_fn, dst_bounded, src1, src2);
+    for_each_element(elem_fn, static_cast<const raw_buffer&>(dst_dynamic), static_cast<const raw_buffer&>(src1),
+        static_cast<const raw_buffer&>(src2));
+
+    for_each_index(dst_bounded, [&](auto i) { ASSERT_EQ(dst_bounded(i), dst_dynamic(i)); });
+
+    // Also test for_each_contiguous_slice equivalence.
+    copy(scalar<int>(0), dst_bounded);
+    copy(scalar<int>(0), dst_dynamic);
+    auto slice_fn = [](index_t extent, void* d, const void* s1, const void* s2) {
+      int* dp = static_cast<int*>(d);
+      const int* p1 = static_cast<const int*>(s1);
+      const int* p2 = static_cast<const int*>(s2);
+      for (index_t k = 0; k < extent; ++k) {
+        uint32_t v1 = p1 ? static_cast<uint32_t>(p1[k]) : 13u;
+        uint32_t v2 = p2 ? static_cast<uint32_t>(p2[k]) : 29u;
+        dp[k] = static_cast<int>(v1 * 5u + v2);
+      }
+    };
+    for_each_contiguous_slice<MaxRank>(dst_bounded, slice_fn, src1, src2);
+    for_each_contiguous_slice(static_cast<const raw_buffer&>(dst_dynamic), slice_fn,
+        static_cast<const raw_buffer&>(src1), static_cast<const raw_buffer&>(src2));
+
+    for_each_index(dst_bounded, [&](auto i) { ASSERT_EQ(dst_bounded(i), dst_dynamic(i)); });
+  }
+}
+
+TEST(buffer, for_each_bounded_vs_dynamic_equivalence) {
+  gtest_seeded_mt19937 rng;
+  test_bounded_vs_dynamic_equivalence<0>(rng, 50);
+  test_bounded_vs_dynamic_equivalence<1>(rng, 100);
+  test_bounded_vs_dynamic_equivalence<2>(rng, 100);
+  test_bounded_vs_dynamic_equivalence<3>(rng, 100);
+  test_bounded_vs_dynamic_equivalence<4>(rng, 100);
+  test_bounded_vs_dynamic_equivalence<8>(rng, 50);
+}
+
+TEST(buffer, for_each_element_negative_strides_and_completely_oob) {
+  buffer<int, 2> dst({4, 3});
+  dst.mutable_dim(0).set_stride(-static_cast<index_t>(sizeof(int)));
+  dst.mutable_dim(1).set_stride(-static_cast<index_t>(4 * sizeof(int)));
+  std::vector<int> dst_mem(12, 0);
+  dst.raw_buffer::base = &dst_mem[11];
+
+  buffer<int, 2> src_oob({4, 3});
+  src_oob.translate(10, 0);  // Completely out of bounds in dim 0.
+  src_oob.allocate();
+
+  int count = 0;
+  for_each_element(
+      [&](int* d, const int* s) {
+        ASSERT_EQ(s, nullptr);
+        *d = ++count;
+      },
+      dst, src_oob);
+  ASSERT_EQ(count, 12);
+  for (int i = 0; i < 12; ++i) {
+    ASSERT_EQ(dst_mem[11 - i], i + 1);
+  }
+}
+
 }  // namespace slinky
