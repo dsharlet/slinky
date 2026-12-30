@@ -10,9 +10,11 @@
 #include "slinky/base/span.h"
 #include "slinky/builder/node_mutator.h"
 #include "slinky/builder/optimizations.h"
+#include "slinky/builder/simplify.h"
 #include "slinky/builder/substitute.h"
 #include "slinky/runtime/buffer.h"
 #include "slinky/runtime/expr.h"
+#include "slinky/runtime/print.h"
 #include "slinky/runtime/stmt.h"
 
 namespace slinky {
@@ -586,6 +588,38 @@ TEST(optimizations, lift_constants) {
   // If no constants, stmt is returned unchanged.
   stmt no_consts = loop::make(x, loop::serial, {0, 10}, expr(), dummy_call({x}, {}));
   ASSERT_THAT(lift_constants(no_consts), matches(no_consts));
+}
+
+TEST(optimizations, alias_copies_unshadowed_crop_preserves_expanded_bounds) {
+  node_context ctx;
+  var src(ctx, "src");
+  var src_crop(ctx, "src_crop");
+  var dst(ctx, "dst");
+  var pad(ctx, "pad");
+  var d0(ctx, "d0");
+  var loop_var(ctx, "loop_var");
+
+  // `src` is allocated at [0, 9]. Inside an unshadowed `crop_dim(src_crop, src, ...)`,
+  // a padded copy aliases `dst` (at [loop_var, loop_var] for loop_var in [0, 10]) to `src`
+  // with offset -1, which must expand `src`'s shared allocation to [-1, 9] rather than
+  // having the unexpanded `src_crop` entry overwrite `src`'s dims in `merge_buffer_info`.
+  stmt body = allocate::make(
+      dst, memory_type::automatic, 4, {{{loop_var, loop_var}, expr(), expr()}},
+      block::make({
+          copy_stmt::make(slinky::copy, src, {d0 - 1}, dst, {d0}, pad),
+          dummy_call({dst}, {}),
+      }));
+  body = crop_dim::make(src_crop, src, 0, {loop_var - 1, loop_var - 1}, body);
+  body = loop::make(loop_var, loop::serial, {0, 10}, 1, body);
+  stmt s = allocate::make(src, memory_type::automatic, 4, {{{0, 9}, expr(), expr()}}, body);
+
+  stmt aliased = simplify(alias_copies(s, ctx, {}, {}));
+
+  const allocate* alloc = aliased.as<allocate>();
+  ASSERT_NE(alloc, nullptr);
+  ASSERT_EQ(alloc->dims.size(), 1u);
+  EXPECT_TRUE(prove_true(alloc->dims[0].bounds.min <= -1)) << alloc->dims[0].bounds;
+  EXPECT_TRUE(prove_true(alloc->dims[0].bounds.max >= 9)) << alloc->dims[0].bounds;
 }
 
 }  // namespace slinky

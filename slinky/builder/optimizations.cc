@@ -914,21 +914,47 @@ public:
 
     // Add the old alias candidates back to the alias info.
     old_buffers.reserve(std::max(buffers.size(), old_buffers.size()));
+    const std::size_t orig_src_shared_size =
+        old_buffers[src] ? old_buffers[src]->shared_alloc_syms.size() : 0;
+    bool merged_src = false;
     for (std::size_t i = 0; i < buffers.size(); ++i) {
       if (!buffers[i]) continue;
       std::optional<buffer_info> info = std::move(buffers[i]);
-      std::optional<buffer_info>& old_info = old_buffers[var(i) != sym ? var(i) : src];
+      const var target_var = var(i) != sym ? var(i) : src;
+      const bool merging_second_src = (target_var == src && merged_src);
+      std::optional<buffer_info>& old_info = old_buffers[target_var];
       if (!old_info) {
         old_info = buffer_info(info->dims, info->elem_size, info->is_input, info->is_output);
+      } else if (merging_second_src) {
+        // Both `src` and `sym` (with `sym != src`) exist in `buffers` and map to `old_buffers[src]`.
+        // Merge their dims and shared_alloc_syms instead of overwriting the first with the second.
+        assert(old_info->dims.size() == info->dims.size());
+        for (std::size_t d = 0; d < old_info->dims.size(); ++d) {
+          if (!old_info->dims[d].bounds.same_as(info->dims[d].bounds)) {
+            old_info->dims[d].bounds = simplify(old_info->dims[d].bounds | info->dims[d].bounds);
+          }
+          if (!old_info->dims[d].stride.defined() && info->dims[d].stride.defined()) {
+            old_info->dims[d].stride = info->dims[d].stride;
+          }
+        }
+        old_info->producers += info->producers;
       } else {
         old_info->dims = std::move(info->dims);
         old_info->elem_size = std::move(info->elem_size);
         old_info->producers += info->producers;
       }
+      if (target_var == src) merged_src = true;
       if (!info->shared_alloc_syms.empty()) {
-        assert(old_info->shared_alloc_syms.empty() ||
-               old_info->shared_alloc_syms.back() == info->shared_alloc_syms.back());
-        old_info->shared_alloc_syms = std::move(info->shared_alloc_syms);
+        if (merging_second_src) {
+          for (std::size_t k = orig_src_shared_size; k < info->shared_alloc_syms.size(); ++k) {
+            if (std::find(old_info->shared_alloc_syms.begin(), old_info->shared_alloc_syms.end(),
+                          info->shared_alloc_syms[k]) == old_info->shared_alloc_syms.end()) {
+              old_info->shared_alloc_syms.push_back(info->shared_alloc_syms[k]);
+            }
+          }
+        } else {
+          old_info->shared_alloc_syms = std::move(info->shared_alloc_syms);
+        }
       }
       for (alias_info& a : info->aliases) {
         if (a.target == sym) {
